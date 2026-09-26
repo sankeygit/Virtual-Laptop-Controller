@@ -1,60 +1,331 @@
-import pyautogui
-import subprocess
-import time
-import os
-import shutil
-import threading
-import webbrowser
-import urllib.parse
-from google import genai
+"""
+QWEN COMPUTER AGENT - agent_step28.py
+=====================================
+
+A general-purpose Windows 11 computer-use agent.
+
+    VOICE -> COMMAND MANAGER -> GEMINI PLANNER -> TASK ENGINE
+          -> SCREEN OBSERVER -> QWEN3-VL DECISION -> ACTION VALIDATOR
+          -> WINDOWS EXECUTOR -> SCREEN VERIFIER -> (next step / recover / finish)
+
+PHASE 1 implemented in this file
+--------------------------------
+* Explicit task state machine (IDLE/PLANNING/EXECUTING/VERIFYING/RECOVERING/
+  WAITING/COMPLETED/FAILED/INTERRUPTED).
+* Explicit subgoal tracking driven by the Gemini plan.
+* Mandatory verification after every screen-changing action.
+* Expected-result bookkeeping for every action.
+* Bounded retries with an explicit recovery attempt.
+* Loop detection (same action, no screen change, repeated).
+* Screen-change detection as an extra signal next to Qwen's semantic check.
+* Newest-command-wins interruption wired into the task engine.
+* Structured, validated action vocabulary (Qwen never emits Python code).
+
+Every action function, the dispatcher, the voice system, the wake/sleep mode
+and the confirmation layer from the previous version are preserved.
+"""
+
+import datetime
 import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
-
-import torch
+import pyautogui
 import speech_recognition as sr
-from PIL import ImageGrab
+import torch
+from google import genai
+from PIL import Image, ImageGrab
 from transformers import (
     AutoProcessor,
-    Qwen3VLForConditionalGeneration,
-    BitsAndBytesConfig
+    BitsAndBytesConfig,
+    Qwen3VLForConditionalGeneration
 )
 
 pyautogui.FAILSAFE = True
 
 
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
 MODEL = r"C:\Users\LENOVO\.cache\huggingface\hub\models--Qwen--Qwen3-VL-2B-Instruct\snapshots\89644892e4d85e24eaac8bacfd4f463576704203"
 
-print("Loading Qwen...")
+# Phase 1 limits. Every limit exists to stop an infinite loop.
+MAX_AGENT_STEPS = int(os.environ.get("QWEN_AGENT_MAX_STEPS", "20"))
+MAX_ACTION_RETRIES = int(os.environ.get("QWEN_AGENT_MAX_RETRIES", "3"))
+MAX_STEPS_PER_SUBGOAL = 8
+MAX_IDENTICAL_ACTIONS = 3          # same action, no screen change -> loop
+MAX_REPEATED_PROPOSALS = 2         # model repeating itself in recovery -> stuck
+MAX_PARSE_REPAIRS = 2              # malformed Qwen output -> reformats
+MAX_CONSECUTIVE_WAITS = 4
 
-processor = AutoProcessor.from_pretrained(MODEL)
+# Screen observation.
+DECISION_IMAGE_SIZE = (1152, 648)  # image given to Qwen for a decision
+VERIFY_IMAGE_SIZE = (896, 504)     # smaller images for the 2-image verify call
+SIMILARITY_PROBE_SIZE = (160, 90)  # size used for cheap change detection
+SCREEN_CHANGE_THRESHOLD = 0.02     # mean pixel delta that counts as "changed"
+POST_ACTION_SETTLE = 0.5           # short settle before the first after-shot
+ADAPTIVE_SETTLE = 0.9              # extra wait when the screen did not change
 
-quant_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_compute_dtype=torch.float16,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_use_double_quant=True,
-)
-
-model = Qwen3VLForConditionalGeneration.from_pretrained(
-    MODEL,
-    device_map="auto",
-    quantization_config=quant_config,
-    torch_dtype=torch.float16,
-)
-
-model.eval()
-print("Qwen loaded successfully.")
-
-# Gemini reasoning brain
-gemini_client = genai.Client()
+# Gemini planning.
 GEMINI_MODEL = "gemini-3.8-flash"
+MAX_PLAN_STEPS = 14
+SIMPLE_OPEN_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:open|launch|start|show me|run)\s+(.+)$",
+    re.IGNORECASE
+)
+COMPOUND_MARKERS = (
+    " and ", " then ", " after ", " before ", " also ",
+    " search ", " find ", " play ", " type ", " click ", " press ",
+    " close ", " save ", " create ", " rename ", " copy ", " move ",
+    " download ", " upload ", " send ", " delete ", " go to ",
+    " navigate ", " tell ", " read ", " calculate ",
+    " compute ", " summarize ", " convert ", " install ", " set ",
+    " switch ", " minimize ", " maximize ", " lock ", " mute "
+)
+SPECIAL_FOLDERS = ("desktop", "documents", "downloads", "pictures", "music", "videos")
 
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(PROJECT_DIR, "logs")
+
+
+# ============================================================
+# 2. LOGGING
+# ============================================================
+
+_log_lock = threading.Lock()
+_log_file = None
+
+REDACTION_RULES = (
+    re.compile(r"AIza[0-9A-Za-z\-_]{10,}"),
+    re.compile(r"(?i)\b(api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*\S+"),
+)
+
+
+def redact(text):
+    """Never write API keys, tokens or passwords to the log or the console."""
+    text = str(text)
+    for rule in REDACTION_RULES:
+        text = rule.sub("[REDACTED]", text)
+    return text
+
+
+def init_logging():
+    """Open today's log file. Logging to a file is best-effort."""
+    global _log_file
+
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d")
+        _log_file = open(
+            os.path.join(LOG_DIR, f"agent_{stamp}.log"),
+            "a",
+            encoding="utf-8"
+        )
+    except Exception as error:
+        print("File logging disabled:", redact(error))
+        _log_file = None
+
+
+def log_event(tag, message):
+    """One timestamped line on the console and in the log file."""
+    stamp = datetime.datetime.now().strftime("%H:%M:%S")
+    line = f"[{stamp}] [{tag}] {redact(message)}"
+
+    with _log_lock:
+        print(line, flush=True)
+        if _log_file is not None:
+            try:
+                _log_file.write(line + "\n")
+                _log_file.flush()
+            except Exception:
+                pass
+
+
+def log_banner(title):
+    """Section separator so a transcript stays readable."""
+    print()
+    print("=" * 46)
+    print(title)
+    print("=" * 46, flush=True)
+
+
+# ============================================================
+# 3. LOCAL VISION / ACTION MODEL (loaded once, reused)
+# ============================================================
+
+processor = None
+model = None
+_model_lock = threading.Lock()
+
+
+def load_vision_model():
+    """Load Qwen3-VL exactly once and reuse it for every task."""
+    global processor, model
+
+    with _model_lock:
+        if model is not None:
+            return
+
+        print("Loading Qwen...")
+        processor = AutoProcessor.from_pretrained(MODEL)
+
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+        )
+
+        model = Qwen3VLForConditionalGeneration.from_pretrained(
+            MODEL,
+            device_map="auto",
+            quantization_config=quant_config,
+            torch_dtype=torch.float16,
+        )
+
+        model.eval()
+        print("Qwen loaded successfully.")
+
+
+def model_ready():
+    return model is not None and processor is not None
+
+
+def _generate(messages, max_new_tokens):
+    """Run one greedy generation through Qwen. The model is never reloaded."""
+    load_vision_model()
+
+    inputs = processor.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        return_dict=True,
+        return_tensors="pt"
+    )
+
+    inputs = {
+        key: value.to(model.device) if hasattr(value, "to") else value
+        for key, value in inputs.items()
+    }
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            use_cache=True
+        )
+
+    generated_ids = output_ids[:, inputs["input_ids"].shape[1]:]
+
+    return processor.batch_decode(
+        generated_ids,
+        skip_special_tokens=True,
+        clean_up_tokenization_spaces=False
+    )[0].strip()
+
+
+def _generate_with_images(image_blocks, prompt, max_new_tokens):
+    """Build a multimodal message list and generate. image_blocks is a list of PIL images."""
+    content = [{"type": "image", "image": image} for image in image_blocks]
+    content.append({"type": "text", "text": prompt})
+
+    messages = [{"role": "user", "content": content}]
+
+    try:
+        return _generate(messages, max_new_tokens)
+    except torch.cuda.OutOfMemoryError:
+        # 4 GB VRAM: shed the extra image and the cache, then retry once
+        # with a single smaller image so a task never dies on VRAM.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        log_event("QWEN", "Out of VRAM. Retrying with one smaller image.")
+        small = [image.resize(VERIFY_IMAGE_SIZE) for image in image_blocks[:1]]
+        small_content = [{"type": "image", "image": image} for image in small]
+        small_content.append({"type": "text", "text": prompt})
+        return _generate([{"role": "user", "content": small_content}], max_new_tokens)
+
+
+# ============================================================
+# 4. GEMINI - HIGH LEVEL PLANNING LAYER
+# ============================================================
+
+gemini_client = genai.Client()
 print("Gemini reasoning brain connected.")
 
-def gemini_plan_command(command):
-    """Use Gemini as the high-level reasoning/planning layer."""
 
-    prompt = f"""
+def extract_plan_json(text):
+    """Pull a plan object out of a Gemini reply that may contain code fences."""
+    if not text:
+        return None
+
+    candidate = text.strip()
+
+    fence = re.search(r"```(?:json)?\s*(.+?)```", candidate, re.DOTALL | re.IGNORECASE)
+    if fence:
+        candidate = fence.group(1).strip()
+
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end > start:
+        candidate = candidate[start:end + 1]
+
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        return None
+
+    return parsed if isinstance(parsed, dict) else None
+
+
+def normalize_plan(plan):
+    """Validate and clean a Gemini plan. Returns None when it is unusable."""
+    if not isinstance(plan, dict):
+        return None
+
+    steps = plan.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return None
+
+    clean_steps = []
+    for position, item in enumerate(steps[:MAX_PLAN_STEPS], start=1):
+        if isinstance(item, dict):
+            instruction = str(item.get("instruction", "")).strip()
+            step_number = item.get("step", position)
+        else:
+            instruction = str(item).strip()
+            step_number = position
+
+        if not instruction:
+            continue
+
+        try:
+            step_number = int(step_number)
+        except Exception:
+            step_number = position
+
+        clean_steps.append({"step": step_number, "instruction": instruction})
+
+    if not clean_steps:
+        return None
+
+    goal = str(plan.get("goal", "")).strip() or clean_steps[0]["instruction"]
+
+    return {"goal": goal, "steps": clean_steps}
+
+
+PLANNER_PROMPT = """
 You are the planning brain for a Windows computer-use agent.
 
 The user gave this command:
@@ -72,6 +343,7 @@ Rules:
 - The local Python agent will execute one low-level action at a time and verify the screen after each action.
 - A request may involve different applications, websites, files, searches, typing, clicking, media, settings, or other Windows operations in the same task.
 - Keep the plan general-purpose; never assume the task is only about a particular app.
+- Each step must be independently checkable, because the agent verifies it on screen.
 - Return ONLY valid JSON.
 
 JSON format:
@@ -86,30 +358,111 @@ JSON format:
 }}
 """
 
-    try:
-        response = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config={
-                "response_mime_type": "application/json"
-            }
-        )
 
-        plan = json.loads(response.text)
+def gemini_plan_command(command):
+    """Use Gemini as the high-level reasoning/planning layer."""
+    prompt = PLANNER_PROMPT.format(command=command)
 
-        print("\n===== GEMINI PLAN =====")
-        print(json.dumps(plan, indent=2, ensure_ascii=False))
-        print("=======================\n")
+    for attempt in range(2):
+        try:
+            response = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config={"response_mime_type": "application/json"}
+            )
 
-        return plan
+            plan = normalize_plan(extract_plan_json(response.text))
+            if plan is None:
+                log_event("GEMINI", "Plan was not usable JSON. Requesting a correction.")
+                prompt = (
+                    PLANNER_PROMPT.format(command=command)
+                    + "\nYour previous answer was invalid. Return ONLY the JSON object."
+                )
+                continue
 
-    except Exception as e:
-        print("Gemini planning error:", e)
+            log_banner("GEMINI PLAN")
+            print(json.dumps(plan, indent=2, ensure_ascii=False))
+            log_event("GEMINI", f"Plan created with {len(plan['steps'])} step(s).")
+
+            return plan
+
+        except Exception as error:
+            log_event("GEMINI", f"Planning error (attempt {attempt + 1}): {error}")
+            time.sleep(1.0)
+
+    return None
+
+
+def simple_local_plan(command):
+    """One-step plan for a trivially simple 'open X' command.
+
+    This keeps the previous fast path (no second model call for the easiest
+    commands) but the step is still executed and verified by the task engine.
+    """
+    match = SIMPLE_OPEN_PATTERN.match(command.strip())
+    if not match:
         return None
 
-# ==================================================
-# BASIC COMPUTER ACTIONS
-# ==================================================
+    padded = f" {command.lower()} "
+    if any(marker in padded for marker in COMPOUND_MARKERS):
+        return None
+
+    target = match.group(1).strip().strip("\"'").rstrip(".?!, ")
+    if not target or len(target) > 40:
+        return None
+
+    lowered = target.lower()
+    for folder in SPECIAL_FOLDERS:
+        if folder in lowered:
+            return {
+                "goal": f"Open the {folder} folder.",
+                "steps": [{
+                    "step": 1,
+                    "instruction": (
+                        f"Open the user's {folder} folder with "
+                        f"ACTION: OPEN_SPECIAL_FOLDER NAME: {folder}"
+                    )
+                }],
+                "source": "local_fast_path",
+            }
+
+    return {
+        "goal": f"Open {target}.",
+        "steps": [{
+            "step": 1,
+            "instruction": f"Open the application with ACTION: OPEN_APP APP: {target}"
+        }],
+        "source": "local_fast_path",
+    }
+
+
+def create_plan(command):
+    """Plan the task: local fast path first, then Gemini."""
+    local = simple_local_plan(command)
+    if local is not None:
+        log_event("GEMINI", "Simple single-action request: using the local one-step plan.")
+        return local
+
+    return gemini_plan_command(command)
+
+
+def build_task_plan(command):
+    """Human-readable plan text (kept for compatibility with the old code)."""
+    plan = create_plan(command)
+    if isinstance(plan, dict) and plan.get("steps"):
+        lines = [
+            f"{item.get('step', position + 1)}. {item['instruction']}"
+            for position, item in enumerate(plan["steps"])
+        ]
+        if lines:
+            return "\n".join(lines)
+
+    return "1. Complete the user's command."
+
+
+# ============================================================
+# 5. BASIC COMPUTER ACTIONS
+# ============================================================
 
 def move_mouse(x, y, duration=0.2):
     pyautogui.moveTo(x, y, duration=duration)
@@ -152,66 +505,85 @@ def wait(seconds):
     time.sleep(seconds)
 
 
-# ==================================================
-# COMMON COMPUTER / WINDOWS ACTIONS
-# ==================================================
+# ============================================================
+# 6. COMMON COMPUTER / WINDOWS ACTIONS
+# ============================================================
 
 def show_desktop():
     hotkey("win", "d")
 
+
 def open_start_menu():
     press_key("win")
+
 
 def open_task_manager():
     hotkey("ctrl", "shift", "esc")
 
+
 def show_run_dialog():
     hotkey("win", "r")
+
 
 def open_settings():
     hotkey("win", "i")
 
+
 def lock_pc():
     hotkey("win", "l")
+
 
 def copy_selection():
     hotkey("ctrl", "c")
 
+
 def paste_clipboard():
     hotkey("ctrl", "v")
+
 
 def cut_selection():
     hotkey("ctrl", "x")
 
+
 def select_all():
     hotkey("ctrl", "a")
+
 
 def undo_action():
     hotkey("ctrl", "z")
 
+
 def redo_action():
     hotkey("ctrl", "y")
+
 
 def save_current():
     hotkey("ctrl", "s")
 
+
 def find_text():
     hotkey("ctrl", "f")
+
 
 def volume_up():
     press_key("volumeup")
 
+
 def volume_down():
     press_key("volumedown")
+
 
 def volume_mute():
     press_key("volumemute")
 
+
 def media_play_pause():
     press_key("playpause")
 
+
 def media_next():
     press_key("nexttrack")
+
 
 def media_previous():
     press_key("prevtrack")
@@ -279,9 +651,9 @@ def browser_search(query):
     press_key("enter")
 
 
-# ==================================================
-# WINDOWS ACTIONS
-# ==================================================
+# ============================================================
+# 7. WINDOWS ACTIONS
+# ============================================================
 
 def open_app(app_name):
     """Open a Windows application by name, using direct launch then Windows Search."""
@@ -338,6 +710,7 @@ def open_app(app_name):
         print(f"Windows Search fallback failed: {e}")
         return False
 
+
 def close_window():
     hotkey("alt", "f4")
 
@@ -384,9 +757,27 @@ def run_command(command):
         return False
 
 
-# ==================================================
-# FRIENDLY FOLDER / WEB ACTIONS
-# ==================================================
+def shutdown_pc():
+    try:
+        subprocess.Popen(["shutdown", "/s", "/t", "0"])
+        return True
+    except Exception as error:
+        print("Shutdown failed:", error)
+        return False
+
+
+def restart_pc():
+    try:
+        subprocess.Popen(["shutdown", "/r", "/t", "0"])
+        return True
+    except Exception as error:
+        print("Restart failed:", error)
+        return False
+
+
+# ============================================================
+# 8. FRIENDLY FOLDER / WEB ACTIONS
+# ============================================================
 
 def open_special_folder(name):
     folders = {
@@ -414,9 +805,9 @@ def search_web(query):
     return True
 
 
-# ==================================================
-# FILE ACTIONS
-# ==================================================
+# ============================================================
+# 9. FILE ACTIONS
+# ============================================================
 
 def create_file(path):
     if os.path.exists(path):
@@ -431,6 +822,15 @@ def create_file(path):
     with open(path, "w", encoding="utf-8"):
         pass
 
+    return True
+
+
+def delete_file(path):
+    if not os.path.isfile(path):
+        print("File does not exist:", path)
+        return False
+
+    os.remove(path)
     return True
 
 
@@ -473,9 +873,9 @@ def move_file(source, destination):
     return True
 
 
-# ==================================================
-# BROWSER ACTIONS
-# ==================================================
+# ============================================================
+# 10. BROWSER ACTIONS
+# ============================================================
 
 def open_url(url):
     hotkey("ctrl", "l")
@@ -511,296 +911,1342 @@ def refresh_page():
     press_key("f5")
 
 
-# ==================================================
-# ACTION DISPATCHER
-# ==================================================
+# ============================================================
+# 11. ACTION REGISTRY
+# ============================================================
+# One table drives: the prompt shown to Qwen, argument validation, the
+# expected result used for verification, and the safety classification.
+# Qwen selects a name from this table. Python decides what it means.
+
+@dataclass
+class ActionSpec:
+    name: str
+    params: Tuple[Tuple[str, str], ...] = ()   # (PARAM_NAME, type)
+    example: str = ""
+    expect: str = "The screen should reflect the effect of the {action} action."
+    expects_change: bool = True
+    sensitive: bool = False
+    verify: bool = True
+    control: bool = False                       # engine control, not a Windows action
+
+
+ACTION_SPECS: Dict[str, ActionSpec] = {}
+
+
+def register_action(spec: ActionSpec):
+    ACTION_SPECS[spec.name] = spec
+
+
+def _simple(name, expect, **kwargs):
+    register_action(ActionSpec(name=name, example="", expect=expect, **kwargs))
+
+
+# --- mouse ---------------------------------------------------------------
+register_action(ActionSpec(
+    "MOVE_MOUSE", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
+    "The pointer should now rest on the element at ({X},{Y}).",
+    expects_change=False, verify=False,
+))
+register_action(ActionSpec(
+    "CLICK", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
+    "The element at ({X},{Y}) should have responded: a button pressed, a field "
+    "focused, a link opened, or an item selected.",
+))
+register_action(ActionSpec(
+    "DOUBLE_CLICK", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
+    "Double clicking ({X},{Y}) should have opened or activated that item.",
+))
+register_action(ActionSpec(
+    "RIGHT_CLICK", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
+    "A context menu for the item at ({X},{Y}) should be open.",
+))
+register_action(ActionSpec(
+    "DRAG", (("X1", "int"), ("Y1", "int"), ("X2", "int"), ("Y2", "int")),
+    "X1: 500 Y1: 300 X2: 700 Y2: 400",
+    "The item dragged from ({X1},{Y1}) to ({X2},{Y2}) should have moved.",
+))
+
+# --- keyboard ------------------------------------------------------------
+register_action(ActionSpec(
+    "TYPE", (("TEXT", "text"),), "TEXT: hello",
+    "The text '{TEXT}' should now be visible in the focused field.",
+))
+register_action(ActionSpec(
+    "PRESS", (("KEY", "key"),), "KEY: enter",
+    "The window should have reacted to the {KEY} key.",
+))
+register_action(ActionSpec(
+    "HOTKEY", (("KEYS", "keys"),), "KEYS: ctrl+l",
+    "The {KEYS} shortcut should have been applied.",
+))
+register_action(ActionSpec(
+    "SCROLL", (("AMOUNT", "int"), ("DIRECTION", "str")), "AMOUNT: -5",
+    "The view should have scrolled in the requested direction.",
+))
+register_action(ActionSpec(
+    "WAIT", (("SECONDS", "float"),), "SECONDS: 1",
+    "The application or page had extra time to finish loading.",
+    expects_change=False, verify=False,
+))
+
+# --- applications --------------------------------------------------------
+register_action(ActionSpec(
+    "OPEN_APP", (("APP", "app"),), "APP: chrome",
+    "The application '{APP}' should be open and visible on the screen.",
+))
+register_action(ActionSpec(
+    "OPEN_URL", (("URL", "url"),), "URL: https://example.com",
+    "The browser should be showing the page {URL}.",
+))
+register_action(ActionSpec(
+    "BROWSER_SEARCH", (("QUERY", "text"),), "QUERY: latest weather",
+    "Search results for '{QUERY}' should be visible in the browser.",
+))
+register_action(ActionSpec(
+    "SEARCH_WEB", (("QUERY", "text"),), "QUERY: latest weather",
+    "A web page showing results for '{QUERY}' should be visible.",
+))
+
+# --- windows shell -------------------------------------------------------
+_simple("SHOW_DESKTOP", "The Windows desktop should be visible.")
+_simple("OPEN_START", "The Start menu should be open.")
+_simple("OPEN_TASK_MANAGER", "Task Manager should be open and visible.")
+_simple("OPEN_RUN", "The Run dialog should be open.")
+_simple("OPEN_SETTINGS", "Windows Settings should be open and visible.")
+_simple("OPEN_FILE_EXPLORER", "File Explorer should be open and visible.")
+_simple("WINDOWS_SEARCH", "The Windows Search box should be open.")
+_simple("NOTIFICATION_CENTER", "The notification center should be visible.")
+_simple("QUICK_SETTINGS", "The quick settings panel should be visible.")
+_simple("OPEN_CONTROL_PANEL", "Control Panel should be open and visible.")
+_simple("LOCK_PC", "The screen should be locked with the Windows sign-in prompt.",
+        sensitive=True)
+
+# --- editing -------------------------------------------------------------
+_simple("COPY", "The selection should have been copied to the clipboard.",
+        expects_change=False)
+_simple("PASTE", "The clipboard content should now be pasted.")
+_simple("CUT", "The selection should have been cut to the clipboard.",
+        expects_change=False)
+_simple("SELECT_ALL", "Everything in the focused field should be selected.")
+_simple("UNDO", "The last change should have been undone.")
+_simple("REDO", "The last undone change should have been redone.")
+_simple("SAVE", "The document should have been saved.")
+_simple("FIND", "A find/search bar should be open in the focused application.")
+
+# --- media ---------------------------------------------------------------
+_simple("VOLUME_UP", "The system volume should have increased.",
+        expects_change=False, verify=False)
+_simple("VOLUME_DOWN", "The system volume should have decreased.",
+        expects_change=False, verify=False)
+_simple("VOLUME_MUTE", "The audio mute state should have changed.",
+        expects_change=False, verify=False)
+_simple("MEDIA_PLAY_PAUSE", "Playback should have toggled.",
+        expects_change=False, verify=False)
+_simple("MEDIA_NEXT", "The next track should have started.",
+        expects_change=False, verify=False)
+_simple("MEDIA_PREVIOUS", "The previous track should have started.",
+        expects_change=False, verify=False)
+
+# --- window management ---------------------------------------------------
+_simple("CLOSE_WINDOW", "The focused window should be closed.")
+_simple("MINIMIZE_WINDOW", "The focused window should be minimized.")
+_simple("MAXIMIZE_WINDOW", "The focused window should be maximized.")
+_simple("SWITCH_WINDOW", "A different window should now be in the foreground.")
+_simple("SNAP_LEFT", "The focused window should be snapped to the left half.")
+_simple("SNAP_RIGHT", "The focused window should be snapped to the right half.")
+_simple("SNAP_UP", "The focused window should be snapped to the top of the screen.")
+_simple("SNAP_DOWN", "The focused window should be snapped to the bottom.")
+
+# --- browser -------------------------------------------------------------
+_simple("NEW_TAB", "A new browser tab should be open and focused.")
+_simple("CLOSE_TAB", "The current browser tab should be closed.")
+_simple("SWITCH_TAB", "Another browser tab should now be active.")
+_simple("PREVIOUS_TAB", "The previous browser tab should now be active.")
+_simple("GO_BACK", "The page should have gone back to the previous location.")
+_simple("GO_FORWARD", "The page should have gone forward one location.")
+_simple("REFRESH", "The current page should have reloaded.")
+_simple("ZOOM_IN", "The page zoom should have increased.")
+_simple("ZOOM_OUT", "The page zoom should have decreased.")
+_simple("ZOOM_RESET", "The page zoom should be back to 100%.")
+_simple("PAGE_TOP", "The page should be scrolled to the top.")
+_simple("PAGE_BOTTOM", "The page should be scrolled to the bottom.")
+
+# --- files and folders ---------------------------------------------------
+register_action(ActionSpec(
+    "OPEN_FOLDER", (("PATH", "path"),), r"PATH: C:\Users\LENOVO\Downloads",
+    "File Explorer should be showing the folder {PATH}.",
+))
+register_action(ActionSpec(
+    "OPEN_FILE", (("PATH", "path"),), r"PATH: C:\Users\LENOVO\notes.txt",
+    "The file {PATH} should be open in its default application.",
+))
+register_action(ActionSpec(
+    "OPEN_SPECIAL_FOLDER", (("NAME", "name"),), "NAME: downloads",
+    "File Explorer should be showing the user's {NAME} folder.",
+))
+register_action(ActionSpec(
+    "CREATE_FILE", (("PATH", "path"),), r"PATH: C:\Users\LENOVO\notes.txt",
+    "The file {PATH} should now exist on disk.", sensitive=True,
+))
+register_action(ActionSpec(
+    "DELETE_FILE", (("PATH", "path"),), r"PATH: C:\Users\LENOVO\old.txt",
+    "The file {PATH} should no longer exist on disk.", sensitive=True,
+))
+register_action(ActionSpec(
+    "RENAME_FILE", (("OLD_PATH", "path"), ("NEW_PATH", "path")),
+    r"OLD_PATH: C:\Users\LENOVO\a.txt NEW_PATH: C:\Users\LENOVO\b.txt",
+    "The file should now be named {NEW_PATH} and {OLD_PATH} should be gone.",
+    sensitive=True,
+))
+register_action(ActionSpec(
+    "COPY_FILE", (("SOURCE", "path"), ("DESTINATION", "path")),
+    r"SOURCE: C:\Users\LENOVO\a.txt DESTINATION: C:\Users\LENOVO\a-copy.txt",
+    "A copy of the file should now exist at {DESTINATION}.", sensitive=True,
+))
+register_action(ActionSpec(
+    "MOVE_FILE", (("SOURCE", "path"), ("DESTINATION", "path")),
+    r"SOURCE: C:\Users\LENOVO\a.txt DESTINATION: C:\Users\LENOVO\Projects\a.txt",
+    "The file should now exist at {DESTINATION} and not at {SOURCE}.",
+    sensitive=True,
+))
+register_action(ActionSpec(
+    "RUN_COMMAND", (("COMMAND", "text"),), "COMMAND: <windows shell command>",
+    "The shell command should have been executed by Windows.", sensitive=True,
+))
+
+# --- system --------------------------------------------------------------
+_simple("SHUTDOWN_PC", "Windows should be shutting down.", sensitive=True)
+_simple("RESTART_PC", "Windows should be restarting.", sensitive=True)
+
+# --- engine control actions (never touch Windows) -----------------------
+register_action(ActionSpec(
+    "DONE", (), "",
+    "The complete user goal has been achieved.", control=True,
+    expects_change=False, verify=False,
+))
+register_action(ActionSpec(
+    "STEP_DONE", (), "",
+    "The current plan step has been achieved.", control=True,
+    expects_change=False, verify=False,
+))
+
+
+ACTION_NAME_LOOKUP: Dict[str, str] = {}
+
+for _name in ACTION_SPECS:
+    ACTION_NAME_LOOKUP[re.sub(r"[^A-Z0-9]", "", _name)] = _name
+
+ACTION_NAME_LOOKUP.update({
+    "SEARCH": "BROWSER_SEARCH",
+    "WEBSEARCH": "SEARCH_WEB",
+    "GOOGLESEARCH": "SEARCH_WEB",
+    "KEY": "PRESS",
+    "PRESSKEY": "PRESS",
+    "KEYPRESS": "PRESS",
+    "TYPETEXT": "TYPE",
+    "COMPLETE": "DONE",
+    "FINISH": "DONE",
+    "FINISHED": "DONE",
+    "ALLDONE": "DONE",
+    "EXPLORER": "OPEN_FILE_EXPLORER",
+    "FILEEXPLORER": "OPEN_FILE_EXPLORER",
+    "EXPLORERFILE": "OPEN_FILE_EXPLORER",
+    "SUBGOALDONE": "STEP_DONE",
+    "NEXTSTEP": "STEP_DONE",
+    "STEPFINISHED": "STEP_DONE",
+})
+
+# Kept for compatibility with the previous confirmation layer.
+SENSITIVE_ACTIONS = {
+    name for name, spec in ACTION_SPECS.items() if spec.sensitive
+}
+
+# Categories the safety spec wants guarded. Actions that do not exist yet in
+# the executor are still listed so a future action cannot slip in unconfirmed.
+REQUIRED_SENSITIVE_CATEGORIES = {
+    "LOCK_PC", "RUN_COMMAND", "CREATE_FILE", "RENAME_FILE", "COPY_FILE",
+    "MOVE_FILE", "DELETE_FILE", "SHUTDOWN_PC", "RESTART_PC",
+}
+
+
+def is_sensitive_action(action):
+    return action in SENSITIVE_ACTIONS
+
+
+def render_action_list():
+    """The exact action vocabulary handed to Qwen (kept in sync automatically)."""
+    lines = []
+    for name, spec in ACTION_SPECS.items():
+        if spec.control:
+            continue
+        if spec.example:
+            lines.append(f"{name}  {spec.example}")
+        else:
+            lines.append(name)
+
+    lines.append("DONE  (the complete user goal is finished)")
+    lines.append("STEP_DONE  (the current plan step is finished, more steps remain)")
+    return "\n".join(lines)
+
+
+def render_expected(spec: ActionSpec, params: Dict[str, Any]) -> str:
+    text = spec.expect.replace("{action}", spec.name)
+    for key, value in params.items():
+        text = text.replace("{" + key + "}", str(value))
+    return text
+
+
+# ============================================================
+# 12. ACTION DISPATCHER
+# ============================================================
+
+KEY_ALIASES = {
+    "return": "enter", "esc": "escape", "ctrl": "ctrl", "control": "ctrl",
+    "alt": "alt", "win": "win", "windows": "win", "cmd": "command",
+    "spacebar": "space", "del": "delete", "ins": "insert", "pgup": "pgup",
+    "pageup": "pgup", "pgdn": "pgdn", "pagedown": "pgdn", "backspace": "backspace",
+}
+
+
+def normalize_key(key):
+    key = str(key).strip().lower().replace(" ", "")
+    return KEY_ALIASES.get(key, key)
+
 
 def execute_action(action, **kwargs):
+    """Execute one validated action. Returns False only when nothing was attempted."""
+    try:
+        if action == "MOVE_MOUSE":
+            move_mouse(kwargs["x"], kwargs["y"])
+            return True
 
-    if action == "MOVE_MOUSE":
-        move_mouse(kwargs["x"], kwargs["y"])
+        if action == "CLICK":
+            click(kwargs["x"], kwargs["y"])
+            return True
 
-    elif action == "CLICK":
-        click(kwargs["x"], kwargs["y"])
+        if action == "DOUBLE_CLICK":
+            double_click(kwargs["x"], kwargs["y"])
+            return True
 
-    elif action == "DOUBLE_CLICK":
-        double_click(kwargs["x"], kwargs["y"])
+        if action == "RIGHT_CLICK":
+            right_click(kwargs["x"], kwargs["y"])
+            return True
 
-    elif action == "RIGHT_CLICK":
-        right_click(kwargs["x"], kwargs["y"])
+        if action == "DRAG":
+            drag(kwargs["x1"], kwargs["y1"], kwargs["x2"], kwargs["y2"])
+            return True
 
-    elif action == "DRAG":
-        drag(
-            kwargs["x1"],
-            kwargs["y1"],
-            kwargs["x2"],
-            kwargs["y2"]
-        )
+        if action == "TYPE":
+            type_text(kwargs["text"])
+            return True
 
-    elif action == "TYPE":
-        type_text(kwargs["text"])
+        if action == "PRESS":
+            press_key(normalize_key(kwargs["key"]))
+            return True
 
-    elif action == "PRESS":
-        press_key(kwargs["key"])
+        if action == "HOTKEY":
+            hotkey(*kwargs["keys"])
+            return True
 
-    elif action == "HOTKEY":
-        hotkey(*kwargs["keys"])
+        if action == "SCROLL":
+            scroll(kwargs["amount"])
+            return True
 
-    elif action == "SCROLL":
-        scroll(kwargs["amount"])
+        if action == "WAIT":
+            wait(kwargs["seconds"])
+            return True
 
-    elif action == "WAIT":
-        wait(kwargs["seconds"])
+        if action == "OPEN_APP":
+            return bool(open_app(kwargs["app"]))
 
-    elif action == "SHOW_DESKTOP":
-        show_desktop()
+        if action == "OPEN_URL":
+            open_url(kwargs["url"])
+            return True
 
-    elif action == "OPEN_START":
-        open_start_menu()
+        if action == "BROWSER_SEARCH":
+            browser_search(kwargs["query"])
+            return True
 
-    elif action == "OPEN_TASK_MANAGER":
-        open_task_manager()
+        if action == "SEARCH_WEB":
+            return bool(search_web(kwargs["query"]))
 
-    elif action == "OPEN_RUN":
-        show_run_dialog()
+        if action == "OPEN_SPECIAL_FOLDER":
+            return bool(open_special_folder(kwargs["name"]))
 
-    elif action == "OPEN_SETTINGS":
-        open_settings()
+        if action == "RUN_COMMAND":
+            return bool(run_command(kwargs["command"]))
 
-    elif action == "LOCK_PC":
-        lock_pc()
+        if action == "OPEN_FOLDER":
+            return bool(open_folder(kwargs["path"]))
 
-    elif action == "COPY":
-        copy_selection()
+        if action == "OPEN_FILE":
+            return bool(open_file(kwargs["path"]))
 
-    elif action == "PASTE":
-        paste_clipboard()
+        if action == "CREATE_FILE":
+            return bool(create_file(kwargs["path"]))
 
-    elif action == "CUT":
-        cut_selection()
+        if action == "DELETE_FILE":
+            return bool(delete_file(kwargs["path"]))
 
-    elif action == "SELECT_ALL":
-        select_all()
+        if action == "RENAME_FILE":
+            return bool(rename_file(kwargs["old_path"], kwargs["new_path"]))
 
-    elif action == "UNDO":
-        undo_action()
+        if action == "COPY_FILE":
+            return bool(copy_file(kwargs["source"], kwargs["destination"]))
 
-    elif action == "REDO":
-        redo_action()
+        if action == "MOVE_FILE":
+            return bool(move_file(kwargs["source"], kwargs["destination"]))
 
-    elif action == "SAVE":
-        save_current()
+        if action == "SHOW_DESKTOP":
+            show_desktop()
+            return True
 
-    elif action == "FIND":
-        find_text()
+        if action == "OPEN_START":
+            open_start_menu()
+            return True
 
-    elif action == "VOLUME_UP":
-        volume_up()
+        if action == "OPEN_TASK_MANAGER":
+            open_task_manager()
+            return True
 
-    elif action == "VOLUME_DOWN":
-        volume_down()
+        if action == "OPEN_RUN":
+            show_run_dialog()
+            return True
 
-    elif action == "VOLUME_MUTE":
-        volume_mute()
+        if action == "OPEN_SETTINGS":
+            open_settings()
+            return True
 
-    elif action == "MEDIA_PLAY_PAUSE":
-        media_play_pause()
+        if action == "LOCK_PC":
+            lock_pc()
+            return True
 
-    elif action == "MEDIA_NEXT":
-        media_next()
+        if action == "SHUTDOWN_PC":
+            return bool(shutdown_pc())
 
-    elif action == "MEDIA_PREVIOUS":
-        media_previous()
+        if action == "RESTART_PC":
+            return bool(restart_pc())
 
-    elif action == "SNAP_LEFT":
-        snap_left()
+        if action == "COPY":
+            copy_selection()
+            return True
 
-    elif action == "SNAP_RIGHT":
-        snap_right()
+        if action == "PASTE":
+            paste_clipboard()
+            return True
 
-    elif action == "SNAP_UP":
-        snap_up()
+        if action == "CUT":
+            cut_selection()
+            return True
 
-    elif action == "SNAP_DOWN":
-        snap_down()
+        if action == "SELECT_ALL":
+            select_all()
+            return True
 
-    elif action == "OPEN_FILE_EXPLORER":
-        open_file_explorer()
+        if action == "UNDO":
+            undo_action()
+            return True
 
-    elif action == "WINDOWS_SEARCH":
-        open_windows_search()
+        if action == "REDO":
+            redo_action()
+            return True
 
-    elif action == "NOTIFICATION_CENTER":
-        open_notification_center()
+        if action == "SAVE":
+            save_current()
+            return True
 
-    elif action == "QUICK_SETTINGS":
-        open_quick_settings()
+        if action == "FIND":
+            find_text()
+            return True
 
-    elif action == "OPEN_CONTROL_PANEL":
-        open_control_panel()
+        if action == "VOLUME_UP":
+            volume_up()
+            return True
 
-    elif action == "ZOOM_IN":
-        zoom_in()
+        if action == "VOLUME_DOWN":
+            volume_down()
+            return True
 
-    elif action == "ZOOM_OUT":
-        zoom_out()
+        if action == "VOLUME_MUTE":
+            volume_mute()
+            return True
 
-    elif action == "ZOOM_RESET":
-        zoom_reset()
+        if action == "MEDIA_PLAY_PAUSE":
+            media_play_pause()
+            return True
 
-    elif action == "PAGE_TOP":
-        page_top()
+        if action == "MEDIA_NEXT":
+            media_next()
+            return True
 
-    elif action == "PAGE_BOTTOM":
-        page_bottom()
+        if action == "MEDIA_PREVIOUS":
+            media_previous()
+            return True
 
-    elif action == "BROWSER_SEARCH":
-        browser_search(kwargs["query"])
+        if action == "SNAP_LEFT":
+            snap_left()
+            return True
 
-    elif action == "SEARCH_WEB":
-        search_web(kwargs["query"])
+        if action == "SNAP_RIGHT":
+            snap_right()
+            return True
 
-    elif action == "OPEN_SPECIAL_FOLDER":
-        open_special_folder(kwargs["name"])
+        if action == "SNAP_UP":
+            snap_up()
+            return True
 
-    elif action == "RUN_COMMAND":
-        run_command(kwargs["command"])
+        if action == "SNAP_DOWN":
+            snap_down()
+            return True
 
-    elif action == "OPEN_APP":
-        open_app(kwargs["app"])
+        if action == "OPEN_FILE_EXPLORER":
+            open_file_explorer()
+            return True
 
-    elif action == "CLOSE_WINDOW":
-        close_window()
+        if action == "WINDOWS_SEARCH":
+            open_windows_search()
+            return True
 
-    elif action == "MINIMIZE_WINDOW":
-        minimize_window()
+        if action == "NOTIFICATION_CENTER":
+            open_notification_center()
+            return True
 
-    elif action == "MAXIMIZE_WINDOW":
-        maximize_window()
+        if action == "QUICK_SETTINGS":
+            open_quick_settings()
+            return True
 
-    elif action == "SWITCH_WINDOW":
-        switch_window()
+        if action == "OPEN_CONTROL_PANEL":
+            open_control_panel()
+            return True
 
-    elif action == "OPEN_FOLDER":
-        open_folder(kwargs["path"])
+        if action == "ZOOM_IN":
+            zoom_in()
+            return True
 
-    elif action == "OPEN_FILE":
-        open_file(kwargs["path"])
+        if action == "ZOOM_OUT":
+            zoom_out()
+            return True
 
-    elif action == "CREATE_FILE":
-        create_file(kwargs["path"])
+        if action == "ZOOM_RESET":
+            zoom_reset()
+            return True
 
-    elif action == "RENAME_FILE":
-        rename_file(
-            kwargs["old_path"],
-            kwargs["new_path"]
-        )
+        if action == "PAGE_TOP":
+            page_top()
+            return True
 
-    elif action == "COPY_FILE":
-        copy_file(
-            kwargs["source"],
-            kwargs["destination"]
-        )
+        if action == "PAGE_BOTTOM":
+            page_bottom()
+            return True
 
-    elif action == "MOVE_FILE":
-        move_file(
-            kwargs["source"],
-            kwargs["destination"]
-        )
+        if action == "NEW_TAB":
+            new_tab()
+            return True
 
-    elif action == "OPEN_URL":
-        open_url(kwargs["url"])
+        if action == "CLOSE_TAB":
+            close_tab()
+            return True
 
-    elif action == "NEW_TAB":
-        new_tab()
+        if action == "SWITCH_TAB":
+            switch_tab()
+            return True
 
-    elif action == "CLOSE_TAB":
-        close_tab()
+        if action == "PREVIOUS_TAB":
+            previous_tab()
+            return True
 
-    elif action == "SWITCH_TAB":
-        switch_tab()
+        if action == "GO_BACK":
+            go_back()
+            return True
 
-    elif action == "PREVIOUS_TAB":
-        previous_tab()
+        if action == "GO_FORWARD":
+            go_forward()
+            return True
 
-    elif action == "GO_BACK":
-        go_back()
+        if action == "REFRESH":
+            refresh_page()
+            return True
 
-    elif action == "GO_FORWARD":
-        go_forward()
-
-    elif action == "REFRESH":
-        refresh_page()
-
-    else:
         print("UNKNOWN ACTION:", action)
         return False
 
-    return True
+    except Exception as error:
+        print(f"Action {action} failed: {redact(error)}")
+        return False
 
 
-# ==================================================
-# TEST
-# ==================================================
+# --- executor <-> registry mapping ---------------------------------------
+ACTION_EXECUTOR_ARGS = {
+    "MOVE_MOUSE": {"X": "x", "Y": "y"},
+    "CLICK": {"X": "x", "Y": "y"},
+    "DOUBLE_CLICK": {"X": "x", "Y": "y"},
+    "RIGHT_CLICK": {"X": "x", "Y": "y"},
+    "DRAG": {"X1": "x1", "Y1": "y1", "X2": "x2", "Y2": "y2"},
+    "TYPE": {"TEXT": "text"},
+    "PRESS": {"KEY": "key"},
+    "HOTKEY": {"KEYS": "keys"},
+    "SCROLL": {"AMOUNT": "amount"},
+    "WAIT": {"SECONDS": "seconds"},
+    "OPEN_APP": {"APP": "app"},
+    "OPEN_URL": {"URL": "url"},
+    "BROWSER_SEARCH": {"QUERY": "query"},
+    "SEARCH_WEB": {"QUERY": "query"},
+    "OPEN_SPECIAL_FOLDER": {"NAME": "name"},
+    "RUN_COMMAND": {"COMMAND": "command"},
+    "OPEN_FOLDER": {"PATH": "path"},
+    "OPEN_FILE": {"PATH": "path"},
+    "CREATE_FILE": {"PATH": "path"},
+    "DELETE_FILE": {"PATH": "path"},
+    "RENAME_FILE": {"OLD_PATH": "old_path", "NEW_PATH": "new_path"},
+    "COPY_FILE": {"SOURCE": "source", "DESTINATION": "destination"},
+    "MOVE_FILE": {"SOURCE": "source", "DESTINATION": "destination"},
+}
 
-
-def test_actions():
-
-    print("================================")
-    print("STEP 28 BROWSER TEST")
-    print("================================")
-
-    print("Opening Chrome...")
-
-    execute_action(
-        "OPEN_APP",
-        app="chrome"
-    )
-
-    wait(3)
-
-    print("Opening YouTube...")
-
-    execute_action(
-        "OPEN_URL",
-        url="https://www.youtube.com"
-    )
-
-    wait(5)
-
-    print("Browser test complete.")
 
 # ============================================================
-# CONTINUOUS VOICE LISTENER + NEWEST-COMMAND-WINS
+# 13. ACTION VALIDATOR  (Qwen output -> validated Action)
 # ============================================================
+
+ACTION_HEADER = re.compile(r"ACTION\s*:\s*([A-Za-z][A-Za-z0-9_]*)")
+
+
+@dataclass
+class Action:
+    name: str
+    params: Dict[str, Any] = field(default_factory=dict)
+    raw: str = ""
+
+    @property
+    def signature(self) -> str:
+        if not self.params:
+            return self.name
+        parts = ", ".join(f"{key}={self.params[key]}" for key in sorted(self.params))
+        return f"{self.name}({parts})"
+
+    def describe(self) -> str:
+        if not self.params:
+            return self.name
+        detail = ", ".join(f"{key}={self.params[key]}" for key, value in self.params.items())
+        return f"{self.name}: {detail}"
+
+    def executor_kwargs(self) -> Dict[str, Any]:
+        mapping = ACTION_EXECUTOR_ARGS.get(self.name, {})
+        return {argument: self.params[key] for key, argument in mapping.items()
+                if key in self.params}
+
+
+def extract_param(text: str, name: str, stop_names=()) -> Optional[str]:
+    """
+    Read 'NAME: value' from a model answer, per line or inline.
+
+    stop_names are the other parameters of the same action. A model often puts
+    two parameters on one line ("OLD_PATH: a.txt, NEW_PATH: b.txt"), so the
+    value is cut where the next parameter starts.
+    """
+    anchored = re.compile(
+        rf"^\s*{re.escape(name)}\s*:\s*(.+?)\s*$",
+        re.IGNORECASE | re.MULTILINE
+    )
+    match = anchored.search(text)
+    if match:
+        value = match.group(1)
+    else:
+        inline = re.compile(
+            rf"\b{re.escape(name)}\s*:\s*(.+?)\s*(?:\n|$)",
+            re.IGNORECASE
+        )
+        match = inline.search(text)
+        if not match:
+            return None
+        value = match.group(1)
+
+    for stop in stop_names:
+        if stop == name:
+            continue
+        following = re.search(rf"\b{re.escape(stop)}\s*:", value, re.IGNORECASE)
+        if following:
+            value = value[:following.start()]
+
+    return value.strip().strip('"').strip("'").rstrip(",").strip()
+
+
+def _clean_text(value):
+    value = value.strip().strip('"').strip("'")
+    return value
+
+
+def _coerce_int(value, name, low=None, high=None):
+    match = re.search(r"-?\d+(?:\.\d+)?", value.replace(",", ""))
+    if not match:
+        raise ValueError(f"{name} is not a number: {value!r}")
+    number = int(float(match.group(0)))
+    if low is not None and number < low:
+        number = low
+    if high is not None and number > high:
+        number = high
+    return number
+
+
+def _coerce_keys(value):
+    keys = [normalize_key(part) for part in re.split(r"[+,\s]+", value) if part.strip()]
+    if not keys:
+        raise ValueError("KEYS is empty")
+    return keys
+
+
+def _coerce_url(value):
+    url = _clean_text(value).rstrip(".,;")
+    if not url:
+        raise ValueError("URL is empty")
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:", url):
+        if "." in url and " " not in url:
+            url = "https://" + url
+        else:
+            raise ValueError(f"not a usable URL: {value!r}")
+    return url
+
+
+def coerce_params(spec: ActionSpec, text: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    params: Dict[str, Any] = {}
+    errors: List[str] = []
+
+    screen_width, screen_height = pyautogui.size()
+    other_params = tuple(key for key, _ in spec.params)
+
+    for name, kind in spec.params:
+        raw = extract_param(text, name, other_params)
+
+        if raw is None:
+            # SCROLL also accepts DIRECTION as an alternative to AMOUNT.
+            if spec.name == "SCROLL" and name == "AMOUNT":
+                direction = extract_param(text, "DIRECTION", other_params)
+                if direction:
+                    params["AMOUNT"] = (
+                        5 if direction.strip().lower().startswith("up") else -5
+                    )
+                    continue
+
+            if spec.name == "SCROLL" and name == "DIRECTION":
+                continue
+
+            errors.append(f"missing parameter {name}")
+            continue
+
+        try:
+            if kind == "int":
+                if name in ("X", "X1", "X2"):
+                    low, high = 0, max(1, screen_width - 1)
+                elif name in ("Y", "Y1", "Y2"):
+                    low, high = 0, max(1, screen_height - 1)
+                elif name == "AMOUNT":
+                    low, high = -25, 25
+                else:
+                    low = high = None
+                params[name] = _coerce_int(raw, name, low, high)
+
+            elif kind == "float":
+                number = re.search(r"[0-9]+(?:\.[0-9]+)?", raw)
+                if not number:
+                    raise ValueError(f"{name} is not a number: {raw!r}")
+                params[name] = max(0.2, min(float(number.group(0)), 10.0))
+
+            elif kind == "keys":
+                params[name] = _coerce_keys(raw)
+
+            elif kind == "url":
+                params[name] = _coerce_url(raw)
+
+            elif kind == "key":
+                params[name] = normalize_key(raw)
+
+            else:
+                params[name] = _clean_text(raw)
+
+        except ValueError as error:
+            errors.append(str(error))
+
+    if errors:
+        return params, "; ".join(errors)
+
+    return params, None
+
+
+def parse_qwen_action(text: str) -> Optional[Action]:
+    """Validate one model answer. Returns None when it is not a legal action."""
+    if not text:
+        return None
+
+    header = ACTION_HEADER.search(text)
+    if not header:
+        return None
+
+    raw_name = header.group(1).upper()
+    key = re.sub(r"[^A-Z0-9]", "", raw_name)
+    name = ACTION_NAME_LOOKUP.get(key)
+
+    if name is None:
+        return None
+
+    spec = ACTION_SPECS[name]
+
+    if spec.control:
+        return Action(name=name, params={}, raw=text.strip())
+
+    params, error = coerce_params(spec, text)
+    if error:
+        return None
+
+    if name == "TYPE" and not str(params.get("TEXT", "")):
+        return None
+
+    return Action(name=name, params=params, raw=text.strip())
+
+
+# ============================================================
+# 14. SCREEN OBSERVER
+# ============================================================
+
+def capture_screen(size=DECISION_IMAGE_SIZE) -> Optional[Image.Image]:
+    """Grab the screen and shrink it. A failed grab returns None instead of crashing."""
+    try:
+        screenshot = ImageGrab.grab()
+        if screenshot is None:
+            return None
+        screenshot = screenshot.convert("RGB")
+        screenshot.thumbnail(size)
+        return screenshot
+    except Exception as error:
+        log_event("SCREEN", f"Screenshot failed: {error}")
+        return None
+
+
+def _probe(image):
+    return image.convert("L").resize(SIMILARITY_PROBE_SIZE)
+
+
+def screen_change_score(before: Image.Image, after: Image.Image) -> float:
+    """Mean pixel difference between two screenshots, from 0.0 to 1.0."""
+    if before is None or after is None:
+        return 1.0
+
+    try:
+        left = _probe(before)
+        right = _probe(after)
+        if left.size != right.size:
+            right = right.resize(left.size)
+
+        total = 0.0
+        for channel_left, channel_right in zip(left.getdata(), right.getdata()):
+            total += abs(channel_left - channel_right)
+
+        return total / (left.size[0] * left.size[1] * 255.0)
+    except Exception:
+        return 1.0
+
+
+def screens_differ(before, after, threshold=SCREEN_CHANGE_THRESHOLD) -> bool:
+    return screen_change_score(before, after) > threshold
+
+
+def screen_change_note(before, after) -> str:
+    if before is None or after is None:
+        return "change unknown"
+    score = screen_change_score(before, after)
+    if score <= SCREEN_CHANGE_THRESHOLD:
+        return "no visible screen change"
+    if score < 0.15:
+        return "small screen change"
+    return "large screen change"
+
+
+# ============================================================
+# 15. QWEN VISION: DECISION, VERIFICATION, RECOVERY
+# ============================================================
+
+def build_context_block(state: "TaskState") -> str:
+    """Everything the model must remember, on every single call."""
+    lines = [
+        f"USER COMMAND: {state.command}",
+        f"USER GOAL: {state.goal}",
+    ]
+
+    if state.plan:
+        lines.append(f"TASK PLAN ({len(state.plan)} step(s), current is "
+                     f"step {state.current_step} of {len(state.plan)}):")
+        for subgoal in state.plan:
+            marker = {"DONE": "[x]", "FAILED": "[!]", "ACTIVE": "[>]"}.get(
+                subgoal.status, "[ ]"
+            )
+            lines.append(f"  {marker} {subgoal.index}. {subgoal.instruction}")
+    else:
+        lines.append("TASK PLAN: complete the user command directly.")
+
+    if state.completed_steps:
+        lines.append("COMPLETED: " + " | ".join(state.completed_steps))
+    if state.failed_steps:
+        lines.append("FAILED: " + " | ".join(state.failed_steps))
+
+    lines.append(f"LAST ACTION: {state.last_action}")
+    lines.append(f"EXPECTED: {state.expected_result or 'not set'}")
+    lines.append(f"LAST CHECK: {state.verification_summary()}")
+
+    if state.failed_routes:
+        recent = state.failed_routes[-4:]
+        lines.append("ROUTES THAT ALREADY FAILED: " + " || ".join(recent))
+
+    if state.cancelled_actions:
+        lines.append("CANCELLED BY USER: " + " || ".join(state.cancelled_actions[-3:]))
+
+    if state.loop_warning:
+        lines.append(state.loop_warning)
+
+    return "\n".join(lines)
+
+
+DECISION_TAIL = """
+The screenshot above is the source of truth.
+Decide the single next action for the CURRENT plan step.
+
+RULES:
+1. Look at the screenshot before deciding; never invent elements or coordinates.
+2. Return EXACTLY ONE action and nothing else.
+3. Never return Python code, shell text or explanations.
+4. Use only the action names listed above.
+5. One action per cycle; the next cycle verifies the result.
+6. If the previous check failed, choose a DIFFERENT route, do not repeat it.
+7. If the intended element is not visible, find another valid route.
+8. Use OPEN_APP for an application and OPEN_URL for a website.
+9. Use OPEN_SPECIAL_FOLDER for Desktop, Documents, Downloads, Pictures, Music, Videos.
+10. Use WAIT when a page or application is still loading.
+11. Use STEP_DONE only when the CURRENT plan step is genuinely finished.
+12. Use DONE only when the COMPLETE user goal is finished. Do not stop early.
+13. Preserve the order the user asked for; do not skip any requested operation.
+14. Verify with your own eyes that a search result, selection or file is really
+    there before you treat that part of the task as finished.
+15. Never assume an action worked; the previous check tells you what happened.
+
+ANSWER FORMAT - copy this shape exactly:
+ACTION: <NAME>
+<PARAMETER>: <value>
+
+AVAILABLE ACTIONS:
+{actions}
+"""
+
+REPAIR_TAIL = """
+Your previous answer could not be used:
+{previous}
+
+It was not a legal action from the list. Look at the screenshot again and answer
+with EXACTLY this shape and nothing else:
+ACTION: <NAME>
+<PARAMETER>: <value>
+
+Do not explain. Do not add extra lines.
+
+AVAILABLE ACTIONS:
+{actions}
+"""
+
+
+def build_decision_prompt(state: "TaskState") -> str:
+    return (
+        f"{build_context_block(state)}\n\n"
+        f"CURRENT SCREENSHOT: the image above shows the screen right now.\n"
+        + DECISION_TAIL.replace("{actions}", render_action_list())
+    )
+
+
+def build_repair_prompt(state: "TaskState", previous: str) -> str:
+    return (
+        f"{build_context_block(state)}\n\n"
+        + REPAIR_TAIL.replace("{previous}", previous[:200]).replace(
+            "{actions}", render_action_list())
+    )
+
+
+def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Optional[str]:
+    """Ask Qwen for the next single action based on the current screen."""
+    if screenshot is None:
+        return None
+
+    try:
+        response = _generate_with_images(
+            [screenshot],
+            build_decision_prompt(state),
+            max_new_tokens=96
+        )
+    except Exception as error:
+        log_event("QWEN", f"Screen decision failed: {redact(error)}")
+        return None
+
+    log_banner(f"QWEN DECISION (step {state.total_actions + 1})")
+    print(response)
+    return response
+
+
+def ask_qwen_to_repair(state: "TaskState", screenshot: Image.Image,
+                      previous: str) -> Optional[str]:
+    if screenshot is None:
+        return None
+    try:
+        return _generate_with_images(
+            [screenshot],
+            build_repair_prompt(state, previous),
+            max_new_tokens=96
+        )
+    except Exception as error:
+        log_event("QWEN", f"Output repair failed: {redact(error)}")
+        return None
+
+
+VERIFY_TAIL = """
+You see TWO screenshots of this Windows machine.
+The first image is the screen BEFORE the last action.
+The second image is the screen right AFTER the last action.
+
+Judge only what the images prove.
+- The action succeeded only if the second image shows the expected effect.
+- The action failed if the expected effect is missing or something else happened.
+- STEP_COMPLETE is YES only if the CURRENT plan step is fully finished and
+  verified on screen, not merely started.
+
+ANSWER FORMAT - exactly three lines:
+RESULT: SUCCESS or RESULT: FAILURE
+STEP_COMPLETE: YES or STEP_COMPLETE: NO
+REASON: one short sentence
+"""
+
+
+def build_verify_prompt(state: "TaskState", expected: str, action_label: str,
+                        has_before: bool = True) -> str:
+    if has_before:
+        images_note = ("The first image is the screen BEFORE the last action.\n"
+                       "The second image is the screen right AFTER the last action.")
+    else:
+        images_note = ("Only the CURRENT screen (right after the last action) is "
+                       "shown. No before-image is available.")
+
+    return (
+        f"{build_context_block(state)}\n\n"
+        f"VERIFYING THIS ACTION: {action_label}\n"
+        f"EXPECTED RESULT: {expected}\n\n"
+        f"{images_note}\n\n"
+        + VERIFY_TAIL
+    )
+
+
+def _parse_verify_response(response: str, changed: bool) -> Dict[str, Any]:
+    """Read the verification answer, or fall back to the screen-change signal."""
+    if not response:
+        return {
+            "success": bool(changed),
+            "verified": False,
+            "step_complete": False,
+            "reason": "Model gave no verification answer; used the screen-change signal.",
+            "next_route": "",
+        }
+
+    result_match = re.search(
+        r"RESULT\s*:\s*(SUCCESS|FAILURE|FAILED|SUCCESSFUL|OK|NO|FAILED)",
+        response,
+        re.IGNORECASE
+    )
+    reason_match = re.search(r"REASON\s*:\s*(.+)", response, re.IGNORECASE)
+    route_match = re.search(r"NEXT_ROUTE\s*:\s*(.+)", response, re.IGNORECASE)
+    step_match = re.search(
+        r"STEP_COMPLETE\s*:\s*(YES|NO|TRUE|FALSE)",
+        response,
+        re.IGNORECASE
+    )
+
+    reason = reason_match.group(1).strip() if reason_match else "No reason given."
+    next_route = route_match.group(1).strip() if route_match else ""
+    step_complete = bool(step_match) and step_match.group(1).upper() in ("YES", "TRUE")
+
+    if result_match:
+        verdict = result_match.group(1).upper()
+        success = verdict in ("SUCCESS", "SUCCESSFUL", "OK")
+        return {
+            "success": success,
+            "verified": True,
+            "step_complete": step_complete,
+            "reason": reason,
+            "next_route": next_route,
+        }
+
+    return {
+        "success": bool(changed),
+        "verified": False,
+        "step_complete": False,
+        "reason": "Unreadable verification answer; used the screen-change signal.",
+        "next_route": "",
+    }
+
+
+def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
+                       action_label: str, changed: bool) -> Dict[str, Any]:
+    """The mandatory verification stage after an action."""
+    if after is None:
+        return {
+            "success": False, "verified": False, "step_complete": False,
+            "reason": "Could not capture the screen after the action.",
+            "next_route": "",
+        }
+
+    prompt = build_verify_prompt(state, expected, action_label)
+    images = [image for image in (before, after) if image is not None]
+
+    try:
+        if before is None:
+            response = _generate_with_images(
+                [after.resize(VERIFY_IMAGE_SIZE)], prompt, max_new_tokens=80)
+        else:
+            response = _generate_with_images(
+                [before.resize(VERIFY_IMAGE_SIZE),
+                 after.resize(VERIFY_IMAGE_SIZE)],
+                prompt,
+                max_new_tokens=80,
+            )
+    except Exception as error:
+        log_event("QWEN", f"Verification failed: {redact(error)}")
+        return {
+            "success": bool(changed),
+            "verified": False,
+            "step_complete": False,
+            "reason": f"Verification call failed: {error}",
+            "next_route": "",
+        }
+
+    result = _parse_verify_response(response, changed)
+
+    verdict = "SUCCESS" if result["success"] else "FAILURE"
+    log_banner(f"VERIFY [{verdict}] {action_label}")
+    print(f"Reason: {result['reason']}")
+    print(f"Plan step complete: {'yes' if result['step_complete'] else 'no'}")
+    print(f"Screen signal: {screen_change_note(before, after)}")
+
+    return result
+
+
+RECOVERY_TAIL = """
+The previous route FAILED. It was: {action_label}
+Reason it failed: {reason}
+What was expected: {expected}
+Hint from the failed attempt: {next_route}
+
+The screenshot is the screen right after the failure.
+Choose a DIFFERENT way to reach the same CURRENT plan step.
+Do not repeat the failed action.
+Answer with EXACTLY ONE action, using exactly this shape:
+ACTION: <NAME>
+<PARAMETER>: <value>
+
+AVAILABLE ACTIONS:
+{actions}
+"""
+
+
+def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
+                          expected: str, action_label: str,
+                          next_route: str) -> Optional[Action]:
+    """Understand the screen again and propose an alternative route."""
+    if screenshot is None:
+        return None
+
+    prompt = (
+        f"{build_context_block(state)}\n\n"
+        + RECOVERY_TAIL.replace("{action_label}", action_label)
+        .replace("{reason}", reason or "unknown")
+        .replace("{expected}", expected or "not set")
+        .replace("{next_route}", next_route or "no hint given")
+        .replace("{actions}", render_action_list())
+    )
+
+    try:
+        response = _generate_with_images([screenshot], prompt, max_new_tokens=96)
+    except Exception as error:
+        log_event("RECOVERY", f"Recovery question failed: {redact(error)}")
+        return None
+
+    log_banner("RECOVERY CHOICE")
+    print(response)
+
+    return parse_qwen_action(response)
+
+
+# ============================================================
+# 16. SAFETY / CONFIRMATION LAYER
+# ============================================================
+
+CONFIRMATION_WORDS = {
+    "yes", "yeah", "yep", "confirm", "confirmed", "do it",
+    "okay", "ok", "proceed"
+}
+
+CANCEL_WORDS = {
+    "no", "nope", "cancel", "stop", "don't", "do not",
+    "abort"
+}
+
+# The user can relax the confirmation layer here without touching code.
+CONFIRM_ALL_SENSITIVE_ACTIONS = os.environ.get(
+    "QWEN_AGENT_SKIP_CONFIRMATION", ""
+).strip().lower() in ("1", "true", "yes")
+
+
+def wait_for_confirmation(action_description, interruption_event=None) -> bool:
+    """
+    Wait for one voice response while a sensitive action is pending.
+    Only an explicit yes/confirmation proceeds. Everything else cancels.
+    A new real command cancels the action and becomes the active command.
+    """
+    global latest_command, task_active
+
+    log_banner("CONFIRMATION REQUIRED")
+    print(action_description)
+    print("Say YES to continue or NO to cancel.")
+
+    while True:
+        command = get_latest_command()
+
+        if not command:
+            if interruption_event is not None and interruption_event.is_set():
+                return False
+            continue
+
+        answer = normalize_voice_text(command)
+
+        if answer in CONFIRMATION_WORDS:
+            log_event("SAFETY", "Confirmation received.")
+            return True
+
+        if answer in CANCEL_WORDS:
+            log_event("SAFETY", "Action cancelled by the user.")
+            return False
+
+        # Not a yes/no: the user said something else entirely. Cancel the
+        # sensitive action and let that newer command become the active task.
+        log_event("SAFETY", "New command received during confirmation. "
+                            "Cancelling the action and switching to the new command.")
+        requeue_command(command)
+        return False
+
+
+# ============================================================
+# 17. TASK STATE
+# ============================================================
+
+class TaskStatus:
+    IDLE = "IDLE"
+    PLANNING = "PLANNING"
+    EXECUTING = "EXECUTING"
+    VERIFYING = "VERIFYING"
+    RECOVERING = "RECOVERING"
+    WAITING = "WAITING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    INTERRUPTED = "INTERRUPTED"
+
+
+@dataclass
+class Subgoal:
+    index: int
+    instruction: str
+    status: str = "PENDING"      # PENDING / ACTIVE / DONE / FAILED
+    attempts: int = 0
+    note: str = ""
+
+
+@dataclass
+class TaskState:
+    command: str
+    goal: str = ""
+    plan: List[Subgoal] = field(default_factory=list)
+    current_step: int = 1
+    status: str = TaskStatus.IDLE
+
+    completed_steps: List[str] = field(default_factory=list)
+    failed_steps: List[str] = field(default_factory=list)
+    retry_count: int = 0
+    last_action: str = "NONE"
+    expected_result: str = ""
+    last_verification: Dict[str, Any] = field(default_factory=dict)
+    current_screen: Any = None
+    total_actions: int = 0
+    failed_routes: List[str] = field(default_factory=list)
+    cancelled_actions: List[str] = field(default_factory=list)
+    loop_warning: str = ""
+    started_at: float = field(default_factory=time.time)
+    finished_at: float = 0.0
+
+    @property
+    def current_subgoal(self) -> Optional[Subgoal]:
+        for subgoal in self.plan:
+            if subgoal.index == self.current_step:
+                return subgoal
+        return None
+
+    def next_pending(self) -> Optional[Subgoal]:
+        for subgoal in self.plan:
+            if subgoal.status == "PENDING":
+                return subgoal
+        return None
+
+    def verification_summary(self) -> str:
+        if not self.last_verification:
+            return "nothing verified yet"
+        verdict = "success" if self.last_verification.get("success") else "failure"
+        reason = self.last_verification.get("reason", "")
+        return f"{verdict} - {reason}"
+
+    def summary(self) -> str:
+        return (
+            f"status={self.status} step={self.current_step}/{len(self.plan)} "
+            f"actions={self.total_actions} retries={self.retry_count}"
+        )
+
+
+# ============================================================
+# 18. COMMAND MANAGER (voice) - NEWEST COMMAND WINS
+# ============================================================
+
 command_lock = threading.Lock()
 latest_command = None
 command_event = threading.Event()
 stop_event = threading.Event()
 task_active = False
 
-# ==================================================
-# GLOBAL WAKE / SLEEP MODE
-# ==================================================
-# The microphone remains available so the agent can hear the wake phrase,
-# but computer commands are ignored while the agent is asleep.
 WAKE_PHRASE = "wake up"
 SLEEP_PHRASES = (
     "go to sleep",
     "sleep mode",
-    "shut down listening",
     "stop listening",
+    "shut down listening",
 )
-agent_awake = False
+STOP_ONLY_PHRASES = (
+    "stop",
+    "cancel",
+    "abort",
+    "halt",
+    "stop it",
+    "stop that",
+    "cancel that",
+)
+agent_awake = True
 
 
 def normalize_voice_text(text):
-    return " ".join(text.lower().strip().split())
+    return " ".join(str(text).lower().strip().split())
 
 
 def is_sleep_command(text):
     normalized = normalize_voice_text(text)
     return normalized in SLEEP_PHRASES
+
+
+def is_stop_only_command(text):
+    return normalize_voice_text(text) in STOP_ONLY_PHRASES
 
 
 def extract_wake_command(text):
@@ -815,6 +2261,19 @@ def extract_wake_command(text):
         return True, normalized[len(prefix):].strip()
 
     return False, normalized
+
+
+def requeue_command(command):
+    """Put a command back as the newest active command and stop the current task."""
+    global latest_command
+
+    with command_lock:
+        latest_command = command
+        if task_active:
+            stop_event.set()
+
+    command_event.set()
+    log_event("VOICE", f"Newest command re-activated: {command}")
 
 
 def submit_latest_command(command):
@@ -842,6 +2301,7 @@ def submit_latest_command(command):
 
         elif not agent_awake:
             # Sleeping means ordinary speech cannot control the computer.
+            log_event("VOICE", f"Ignored while asleep: {command}")
             return
 
         # One global sleep command returns the agent to sleep mode.
@@ -849,10 +2309,19 @@ def submit_latest_command(command):
             agent_awake = False
             latest_command = None
             print("\nSLEEP MODE: microphone is waiting for 'Wake up'.")
+            log_event("VOICE", "Sleep mode active.")
 
             if task_active:
                 stop_event.set()
 
+            command_event.clear()
+            return
+
+        # A bare "stop" cancels the current task without creating a new one.
+        if is_stop_only_command(command):
+            log_event("VOICE", "Stop requested by voice.")
+            if task_active:
+                stop_event.set()
             command_event.clear()
             return
 
@@ -861,6 +2330,7 @@ def submit_latest_command(command):
         if task_active:
             # Tell the running task to stop at its next safe checkpoint.
             stop_event.set()
+            log_event("VOICE", "New command arrived: interrupting the running task.")
 
     command_event.set()
 
@@ -876,12 +2346,10 @@ def voice_listener():
 
     try:
         with sr.Microphone() as source:
-            print()
-            print("================================")
-            print("VOICE LISTENER STARTED")
+            log_banner("VOICE LISTENER STARTED")
             print("Say any computer command.")
             print("Newest command replaces the current task.")
-            print("================================")
+            print("Wake: 'Wake up'   Sleep: 'Go to sleep'")
 
             recognizer.adjust_for_ambient_noise(source, duration=0.5)
 
@@ -896,10 +2364,7 @@ def voice_listener():
                     command = recognizer.recognize_google(audio).strip()
 
                     if command:
-                        print()
-                        print("VOICE INPUT:")
-                        print(command)
-                        print("--------------------------------")
+                        log_event("VOICE", f"User: {command}")
                         submit_latest_command(command)
 
                 except sr.WaitTimeoutError:
@@ -907,7 +2372,8 @@ def voice_listener():
                     continue
 
                 except sr.UnknownValueError:
-                    print("Could not understand the speech. Please speak again. Listening again...")
+                    print("Could not understand the speech. Please speak again. "
+                          "Listening again...")
                     continue
 
                 except sr.RequestError as e:
@@ -951,833 +2417,792 @@ def finish_current_task():
         stop_event.clear()
 
 
-def build_task_plan(command):
-    """Create a short high-level plan using Gemini so simple commands avoid a second local Qwen generation."""
-    plan = gemini_plan_command(command)
-    if isinstance(plan, dict):
-        steps = plan.get("steps") or []
-        if steps:
-            lines = []
-            for item in steps[:10]:
-                instruction = str(item.get("instruction", "")).strip()
-                if instruction:
-                    lines.append(f"{item.get('step', len(lines) + 1)}. {instruction}")
-            if lines:
-                return "\n".join(lines)
-    return "1. Complete the user's command."
-
-def ask_qwen_about_screen(command, previous_action="NONE", step_number=1, task_plan=""):
-    screenshot = ImageGrab.grab()
-    screenshot = screenshot.copy()
-    screenshot.thumbnail((1152, 648))
-
-    prompt = rf"""
-You are an autonomous Windows computer-use agent.
-
-USER'S GOAL:
-{command}
-
-HIGH-LEVEL TASK PLAN:
-{task_plan}
-
-CURRENT AGENT STEP:
-{step_number}
-
-PREVIOUS ACTION:
-{previous_action}
-
-You can see the CURRENT Windows screen in the image.
-Accomplish the user's goal, not merely the wording of the command.
-
-Think about what is visible, what has already happened, what the next useful
-operation is, and how the result should be verified. If an application is
-unknown, use Windows Search, Start, or Run. If a file is unknown, use File
-Explorer or Windows Search. For websites, use the browser. For text entry,
-use the keyboard. For clicks, use coordinates from the CURRENT screenshot.
-For multi-step tasks, DO NOT stop after completing the first subgoal.
-Perform exactly one low-level action now; the next screenshot will be used
-to verify the result and continue with the remaining subgoals. Track the
-COMPLETE USER'S GOAL and the HIGH-LEVEL TASK PLAN across all steps. If one
-subgoal is complete, immediately continue toward the next requested subgoal.
-If the previous action failed, recover another way.
-
-AVAILABLE LOW-LEVEL ACTIONS:
-ACTION: OPEN_APP, APP: application name
-ACTION: OPEN_URL, URL: https://example.com
-ACTION: CLICK, X: 500, Y: 300
-ACTION: DOUBLE_CLICK, X: 500, Y: 300
-ACTION: RIGHT_CLICK, X: 500, Y: 300
-ACTION: MOVE_MOUSE, X: 500, Y: 300
-ACTION: DRAG, X1: 500, Y1: 300, X2: 700, Y2: 400
-ACTION: TYPE, TEXT: hello
-ACTION: PRESS, KEY: enter
-ACTION: HOTKEY, KEYS: ctrl+shift+esc
-ACTION: SCROLL, DIRECTION: up
-ACTION: SCROLL, DIRECTION: down
-ACTION: WAIT, SECONDS: 1
-ACTION: CLOSE_WINDOW
-ACTION: MINIMIZE_WINDOW
-ACTION: MAXIMIZE_WINDOW
-ACTION: SWITCH_WINDOW
-ACTION: SHOW_DESKTOP
-ACTION: OPEN_START
-ACTION: OPEN_TASK_MANAGER
-ACTION: OPEN_RUN
-ACTION: OPEN_SETTINGS
-ACTION: LOCK_PC
-ACTION: COPY
-ACTION: PASTE
-ACTION: CUT
-ACTION: SELECT_ALL
-ACTION: UNDO
-ACTION: REDO
-ACTION: SAVE
-ACTION: FIND
-ACTION: VOLUME_UP
-ACTION: VOLUME_DOWN
-ACTION: VOLUME_MUTE
-ACTION: MEDIA_PLAY_PAUSE
-ACTION: MEDIA_NEXT
-ACTION: MEDIA_PREVIOUS
-ACTION: SNAP_LEFT
-ACTION: SNAP_RIGHT
-ACTION: SNAP_UP
-ACTION: SNAP_DOWN
-ACTION: OPEN_FILE_EXPLORER
-ACTION: WINDOWS_SEARCH
-ACTION: NOTIFICATION_CENTER
-ACTION: QUICK_SETTINGS
-ACTION: OPEN_CONTROL_PANEL
-ACTION: ZOOM_IN
-ACTION: ZOOM_OUT
-ACTION: ZOOM_RESET
-ACTION: PAGE_TOP
-ACTION: PAGE_BOTTOM
-ACTION: BROWSER_SEARCH, QUERY: text to search
-ACTION: SEARCH_WEB, QUERY: text to search
-ACTION: RUN_COMMAND, COMMAND: command
-ACTION: OPEN_FOLDER, PATH: C:\Users\...
-ACTION: OPEN_FILE, PATH: C:\Users\...
-ACTION: CREATE_FILE, PATH: C:\Users\...
-ACTION: RENAME_FILE, OLD_PATH: ..., NEW_PATH: ...
-ACTION: COPY_FILE, SOURCE: ..., DESTINATION: ...
-ACTION: MOVE_FILE, SOURCE: ..., DESTINATION: ...
-ACTION: OPEN_SPECIAL_FOLDER, NAME: downloads
-ACTION: NEW_TAB
-ACTION: CLOSE_TAB
-ACTION: SWITCH_TAB
-ACTION: PREVIOUS_TAB
-ACTION: GO_BACK
-ACTION: GO_FORWARD
-ACTION: REFRESH
-ACTION: DONE
-
-RULES:
-1. Look at the current screenshot before deciding.
-2. Return EXACTLY ONE next action and no explanation.
-3. Never invent screen coordinates.
-4. Use OPEN_APP for applications and OPEN_URL for websites.
-5. Use OPEN_SPECIAL_FOLDER for Desktop, Documents, Downloads, Pictures, Music, or Videos.
-6. Use SEARCH_WEB for a web search when a browser does not need to be reused.
-7. Use BROWSER_SEARCH when a browser is already open and a normal search is needed.
-8. Use RUN_COMMAND only when the user's goal genuinely requires a Windows shell command.
-9. Use LOCK_PC only when the user explicitly asks to lock the computer.
-10. Return WAIT when the screen needs time to change.
-11. Return DONE only when the user's actual goal is complete.
-12. Do not return ACTION: NONE.
-13. Do not assume an unknown app, file, button, or window exists without evidence.
-14. Sensitive file/system actions are confirmed by the local agent before execution.
-15. For compound commands, preserve the user's requested order and complete EVERY subgoal.
-16. Do not return DONE merely because one application was opened, one search was performed, or one intermediate result appeared.
-17. When a search is requested, verify that the intended search/result is visible before moving to the next requested operation.
-18. When the user asks for an operation on an item (file, website, app, message, media, etc.), verify that the intended item is actually selected/affected before DONE.
-19. Use the current screen as the source of truth; recover from unexpected screens instead of guessing.
-20. DONE means the COMPLETE USER'S GOAL has been fulfilled.
-"""
-
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": screenshot},
-                {"type": "text", "text": prompt},
-            ],
-        }
-    ]
-
-    inputs = processor.apply_chat_template(
-        messages,
-        tokenize=True,
-        add_generation_prompt=True,
-        return_dict=True,
-        return_tensors="pt"
-    )
-
-    inputs = {
-        key: value.to(model.device) if hasattr(value, "to") else value
-        for key, value in inputs.items()
-    }
-
-    with torch.no_grad():
-        output_ids = model.generate(
-            **inputs,
-            max_new_tokens=64,
-            do_sample=False,
-            use_cache=True
-        )
-
-    generated_ids = output_ids[:, inputs["input_ids"].shape[1]:]
-
-    response = processor.batch_decode(
-        generated_ids,
-        skip_special_tokens=True,
-        clean_up_tokenization_spaces=False
-    )[0].strip()
-
-    print()
-    print("===== QWEN SCREEN DECISION =====")
-    print(response)
-    print("=================================")
-
-    return response
-
-
 # ============================================================
-# SAFETY / CONFIRMATION LAYER
+# 19. TASK ENGINE
 # ============================================================
 
-CONFIRMATION_WORDS = {
-    "yes", "yeah", "yep", "confirm", "confirmed", "do it",
-    "okay", "ok", "proceed"
-}
+def interruptible_sleep(seconds, event=None) -> bool:
+    """Sleep in small slices. Returns False as soon as an interruption arrives."""
+    deadline = time.time() + float(seconds)
+    while time.time() < deadline:
+        if event is not None and event.is_set():
+            return False
+        time.sleep(0.05)
+    return True
 
-CANCEL_WORDS = {
-    "no", "nope", "cancel", "stop", "don't", "do not",
-    "abort"
-}
 
-SENSITIVE_ACTIONS = {
-    "LOCK_PC",
-    "RUN_COMMAND",
-    "CREATE_FILE",
-    "RENAME_FILE",
-    "COPY_FILE",
-    "MOVE_FILE",
-}
-
-def is_sensitive_action(action):
-    return action in SENSITIVE_ACTIONS
-
-def wait_for_confirmation(action_description):
+class TaskEngine:
     """
-    Wait for one voice response while a sensitive action is pending.
-    Only an explicit yes/confirmation proceeds. Everything else cancels.
+    Runs one task: plan -> act -> verify -> continue / recover / finish.
+
+    The engine never assumes an action worked. Every screen-changing action is
+    followed by a fresh screenshot and a Qwen verification, and every failure
+    goes through a bounded recovery attempt before the subgoal is given up.
     """
-    print()
-    print("================================")
-    print("CONFIRMATION REQUIRED")
-    print(action_description)
-    print("Say YES to continue or NO to cancel.")
-    print("================================")
 
-    while True:
-        command = get_latest_command()
+    def __init__(self, interruption_event=None):
+        self.interruption_event = interruption_event
+        self.state: Optional[TaskState] = None
+        self._last_screenshot = None
+        self._no_change_signature: Optional[str] = None
+        self._no_change_count = 0
+        self.loop_warnings = 0
 
-        if not command:
-            continue
+    # ---------- small helpers ----------
 
-        answer = command.lower().strip()
+    def interrupted(self) -> bool:
+        return self.interruption_event is not None and self.interruption_event.is_set()
 
-        if answer in CONFIRMATION_WORDS:
-            print("Confirmation received.")
-            return True
+    def sleep(self, seconds) -> bool:
+        return interruptible_sleep(seconds, self.interruption_event)
 
-        if answer in CANCEL_WORDS:
-            print("Action cancelled.")
+    def _mark_running(self):
+        if self.state is not None:
+            self.state.finished_at = time.time()
+
+    # ---------- loop detection ----------
+
+    def _record_progress(self, action: Action, changed: bool):
+        """Track repeated actions that produce no screen change."""
+        state = self.state
+
+        if changed or not ACTION_SPECS[action.name].expects_change:
+            self._no_change_signature = None
+            self._no_change_count = 0
+            state.loop_warning = ""
+            return
+
+        if action.signature == self._no_change_signature:
+            self._no_change_count += 1
+        else:
+            self._no_change_signature = action.signature
+            self._no_change_count = 1
+
+        if self._no_change_count >= MAX_IDENTICAL_ACTIONS:
+            self.loop_warnings += 1
+            log_event("RECOVERY",
+                      f"Loop detected: {action.signature} repeated "
+                      f"{self._no_change_count} times with no screen change.")
+            state.loop_warning = (
+                f"WARNING: you already tried {action.signature} "
+                f"{self._no_change_count} times and the screen never changed. "
+                "Do NOT repeat it. Choose a different route."
+            )
+        elif self._no_change_count == 2:
+            state.loop_warning = (
+                f"WARNING: {action.signature} already produced no screen change "
+                "once. If it does not work now, use a different route."
+            )
+
+    def _loop_detected(self) -> bool:
+        return self._no_change_count >= MAX_IDENTICAL_ACTIONS
+
+    # ---------- subgoal bookkeeping ----------
+
+    def _activate_next_subgoal(self):
+        """Move to the next subgoal.
+
+        The retry budget is per subgoal, but loop detection is per task: a route
+        that produced no screen change stays known even after a subgoal ends.
+        """
+        state = self.state
+        nxt = state.next_pending()
+        if nxt is None:
+            state.current_step = len(state.plan) + 1
             return False
 
-        print("Please say YES to continue or NO to cancel.")
+        nxt.status = "ACTIVE"
+        state.current_step = nxt.index
+        state.retry_count = 0
+        state.loop_warning = ""
+        return True
+
+    def _complete_subgoal(self, status: str, note: str):
+        state = self.state
+        current = state.current_subgoal
+
+        if current is not None and current.status == "ACTIVE":
+            current.status = status
+            current.note = note
+            if status == "DONE":
+                state.completed_steps.append(f"{current.index}. {current.instruction}")
+            else:
+                state.failed_steps.append(f"{current.index}. {current.instruction} ({note})")
+            log_event("TASK", f"Subgoal {current.index} {status}: {current.instruction}"
+                               + (f" - {note}" if note else ""))
+
+        self._activate_next_subgoal()
+
+    # ---------- action execution ----------
+
+    def _execute_action(self, action: Action) -> Tuple[bool, str]:
+        spec = ACTION_SPECS[action.name]
+
+        if spec.sensitive:
+            if CONFIRM_ALL_SENSITIVE_ACTIONS:
+                log_event("SAFETY",
+                          f"Confirmation layer disabled by configuration: {action.describe()}")
+            else:
+                approved = wait_for_confirmation(
+                    f"Qwen wants to execute: {action.describe()}\n"
+                    f"Expected: {self.state.expected_result}",
+                    self.interruption_event
+                )
+                if self.interrupted():
+                    return False, "interrupted during confirmation"
+                if not approved:
+                    self.state.cancelled_actions.append(action.signature)
+                    return False, "cancelled by the user"
+
+        log_event("EXECUTOR", f"Executing {action.describe()}")
+        started = time.time()
+        ok = execute_action(action.name, **action.executor_kwargs())
+        elapsed = time.time() - started
+
+        if ok is False:
+            log_event("EXECUTOR", f"{action.name} reported failure after {elapsed:.2f}s")
+            return False, "the executor could not perform the action"
+
+        log_event("EXECUTOR", f"{action.name} sent after {elapsed:.2f}s")
+        return True, ""
+
+    def _observe_after(self, action: Action, before) -> Tuple[Any, bool]:
+        """Wait for the UI, then take the after-screenshot (adaptive waiting)."""
+        spec = ACTION_SPECS[action.name]
+
+        self.sleep(POST_ACTION_SETTLE)
+
+        after = capture_screen()
+        if after is None:
+            return None, False
+
+        if before is None:
+            return after, True
+
+        changed = screens_differ(before, after)
+
+        if spec.expects_change and not changed:
+            # The UI has not reacted yet: give it one more adaptive beat.
+            self.sleep(ADAPTIVE_SETTLE)
+            retry_after = capture_screen()
+            if retry_after is not None:
+                after = retry_after
+                changed = screens_differ(before, after)
+
+        return after, changed
+
+    def _perform_action(self, action: Action, before) -> Tuple[Dict[str, Any], bool]:
+        """Execute one action and verify it. Never assumes success."""
+        state = self.state
+        spec = ACTION_SPECS[action.name]
+        state.total_actions += 1
+        state.last_action = action.describe()
+
+        ok, error = self._execute_action(action)
+
+        if not ok:
+            result = {
+                "success": False,
+                "verified": False,
+                "step_complete": False,
+                "reason": error,
+                "next_route": "",
+            }
+            log_event("VERIFY", f"[FAILURE] {action.describe()} - {error}")
+            state.last_verification = result
+            self._record_progress(action, False)
+            return result, False
+
+        after, changed = self._observe_after(action, before)
+        self._last_screenshot = after
+        state.current_screen = after
+
+        if spec.verify:
+            state.status = TaskStatus.VERIFYING
+            result = ask_qwen_to_verify(
+                state,
+                before,
+                after,
+                state.expected_result,
+                action.describe(),
+                changed
+            )
+        else:
+            result = {
+                "success": True,
+                "verified": False,
+                "step_complete": False,
+                "reason": "no visual result to check for this action",
+                "next_route": "",
+            }
+            log_event("VERIFY", f"[SKIPPED] {action.describe()} needs no screen check")
+
+        state.last_verification = result
+        self._record_progress(action, changed)
+        return result, changed
+
+    def _decide(self, screenshot) -> Optional[Action]:
+        """One decision, with bounded repair of malformed model output."""
+        state = self.state
+
+        response = ask_qwen_about_screen(state, screenshot)
+        if response is None:
+            return None
+
+        action = parse_qwen_action(response)
+
+        for _ in range(MAX_PARSE_REPAIRS):
+            if action is not None:
+                return action
+
+            log_event("QWEN", f"Unusable action output: {response[:160]}")
+            response = ask_qwen_to_repair(state, screenshot, response)
+            if response is None:
+                return None
+            action = parse_qwen_action(response)
+
+        log_event("QWEN", "Still no legal action after repair attempts.")
+        return None
+
+    # ---------- failure handling ----------
+
+    def _handle_failure(self, action: Action, before, after, result: Dict[str, Any]):
+        """
+        One failure, up to MAX_ACTION_RETRIES recovery attempts.
+
+        Each attempt asks the model for a DIFFERENT route, executes it and
+        verifies it. The loop ends when a route works, when the retry budget is
+        spent, when the model keeps repeating the failed action, or when the
+        screen shows the same action is looping.
+        """
+        state = self.state
+        first_reason = result.get("reason", "unknown failure")
+        identical_proposals = 0
+
+        while True:
+            reason = result.get("reason", "unknown failure")
+            expected = state.expected_result
+
+            state.failed_routes.append(f"{action.signature} -> {reason}")
+
+            if reason.startswith("cancelled"):
+                log_event("RECOVERY", "The user cancelled that action. Moving on.")
+                self._complete_subgoal("FAILED", "cancelled by the user")
+                return
+
+            if self._loop_detected():
+                log_event("RECOVERY",
+                          f"Stopping recovery: the screen is looping on "
+                          f"{action.signature}.")
+                self._complete_subgoal("FAILED", first_reason)
+                return
+
+            if state.retry_count >= MAX_ACTION_RETRIES:
+                log_event("RECOVERY",
+                          f"Retry limit reached ({MAX_ACTION_RETRIES}). "
+                          f"First failure: {first_reason}")
+                self._complete_subgoal("FAILED", first_reason)
+                return
+
+            state.retry_count += 1
+            state.status = TaskStatus.RECOVERING
+            log_event("RECOVERY",
+                      f"Attempt {state.retry_count}/{MAX_ACTION_RETRIES}: "
+                      f"{action.signature} did not achieve the expected result ({reason})")
+
+            recovery_action = ask_qwen_for_recovery(
+                state,
+                after,
+                reason,
+                expected,
+                action.describe(),
+                result.get("next_route", "")
+            )
+
+            if recovery_action is None:
+                log_event("RECOVERY", "No alternative route could be read.")
+                self._complete_subgoal("FAILED", first_reason)
+                return
+
+            if recovery_action.name in ("DONE", "STEP_DONE"):
+                log_event("RECOVERY", f"Alternative was {recovery_action.name}, "
+                                      "which cannot repair a failure.")
+                self._complete_subgoal("FAILED", first_reason)
+                return
+
+            if recovery_action.signature == action.signature:
+                identical_proposals += 1
+                if identical_proposals >= MAX_REPEATED_PROPOSALS:
+                    log_event("RECOVERY",
+                              f"The model proposed the same action "
+                              f"({action.signature}) {identical_proposals} times. "
+                              "It has no alternative route; giving up on this subgoal.")
+                    self._complete_subgoal(
+                        "FAILED",
+                        f"{first_reason}; the model had no alternative route")
+                    return
+
+                log_event("RECOVERY",
+                          "The model repeated the failed action. Rejected. "
+                          "Asking again for a different route.")
+                result = {
+                    "success": False,
+                    "verified": True,
+                    "step_complete": False,
+                    "reason": "the model repeated the failed action",
+                    "next_route": result.get("next_route", ""),
+                }
+                action = recovery_action
+                continue
+
+            state.expected_result = render_expected(
+                ACTION_SPECS[recovery_action.name],
+                recovery_action.params
+            )
+            log_event("RECOVERY",
+                      f"Trying alternative: {recovery_action.describe()} "
+                      f"(expected: {state.expected_result})")
+
+            result, _ = self._perform_action(recovery_action, after)
+
+            if result["success"]:
+                log_event("RECOVERY", "The alternative route worked.")
+                state.retry_count = 0
+                if result.get("step_complete"):
+                    self._complete_subgoal("DONE", "recovered on an alternative route")
+                return
+
+            log_event("RECOVERY", "The alternative route also failed.")
+
+            # The failed action is now the recovery action itself, so the next
+            # round is forbidden from proposing the same thing twice.
+            action = recovery_action
+            after = self._last_screenshot
+            if self.interrupted():
+                return
+
+    # ---------- terminal states ----------
+
+    def _finish_done(self) -> bool:
+        state = self.state
+        state.last_action = "DONE"
+
+        failed = [goal for goal in state.plan if goal.status == "FAILED"]
+        unfinished = [goal for goal in state.plan
+                      if goal.status in ("PENDING", "ACTIVE")]
+
+        if failed:
+            state.status = TaskStatus.FAILED
+            self._mark_running()
+            log_event("TASK", "FAILED - some requested operations did not succeed:")
+            for goal in failed:
+                log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
+            return False
+
+        if unfinished:
+            log_event("TASK", "NOTE: the model reported the goal complete with these "
+                              "plan steps not explicitly finished: "
+                              + ", ".join(goal.instruction for goal in unfinished))
+
+        state.status = TaskStatus.COMPLETED
+        self._mark_running()
+        log_event("TASK", f"COMPLETED in {state.total_actions} action(s) - goal: {state.goal}")
+        return True
+
+    def _finish_interrupted(self) -> bool:
+        state = self.state
+        state.status = TaskStatus.INTERRUPTED
+        self._mark_running()
+        log_event("TASK", f"INTERRUPTED at step {state.current_step}/{len(state.plan)} "
+                          f"after {state.total_actions} action(s). "
+                          "Remaining steps were discarded.")
+        return False
+
+    def _finish_from_subgoals(self) -> bool:
+        state = self.state
+        failed = [goal for goal in state.plan if goal.status == "FAILED"]
+        self._mark_running()
+
+        if failed:
+            state.status = TaskStatus.FAILED
+            log_event("TASK", "FAILED - unfinished operations:")
+            for goal in failed:
+                log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
+            return False
+
+        state.status = TaskStatus.COMPLETED
+        log_event("TASK", f"COMPLETED in {state.total_actions} action(s) - goal: {state.goal}")
+        return True
+
+    def _finish_max_steps(self) -> bool:
+        state = self.state
+        state.status = TaskStatus.FAILED
+        self._mark_running()
+        log_event("TASK", f"FAILED - reached the step limit ({MAX_AGENT_STEPS}) "
+                          f"with {len(state.completed_steps)} of "
+                          f"{len(state.plan)} steps finished.")
+        return False
+
+    # ---------- main loop ----------
+
+    def run(self, command: str) -> bool:
+        state = self.state = TaskState(command=command)
+        log_event("TASK", f"Task started: {command}")
+
+        state.status = TaskStatus.PLANNING
+        plan = create_plan(command)
+
+        if not plan or not plan.get("steps"):
+            state.status = TaskStatus.FAILED
+            self._mark_running()
+            log_event("TASK", "FAILED - no usable plan was created.")
+            return False
+
+        state.goal = str(plan.get("goal") or command)
+        state.plan = [
+            Subgoal(index=position, instruction=item["instruction"])
+            for position, item in enumerate(plan["steps"], start=1)
+        ]
+        self._activate_next_subgoal()
+
+        log_event("TASK", f"Plan has {len(state.plan)} step(s). {state.summary()}")
+        state.status = TaskStatus.EXECUTING
+
+        consecutive_waits = 0
+
+        for step in range(1, MAX_AGENT_STEPS + 1):
+            if self.interrupted():
+                return self._finish_interrupted()
+
+            current = state.current_subgoal
+            if current is None or current.status != "ACTIVE":
+                return self._finish_from_subgoals()
+
+            if current.attempts >= MAX_STEPS_PER_SUBGOAL:
+                log_event("TASK", f"Subgoal {current.index} used "
+                                  f"{current.attempts} action(s) without finishing. Moving on.")
+                self._complete_subgoal("FAILED", "step limit for this subgoal")
+                continue
+
+            current.attempts += 1
+            log_banner(f"STEP {step}/{MAX_AGENT_STEPS} | subgoal "
+                       f"{current.index}/{len(state.plan)} | {state.summary()}")
+
+            screenshot = capture_screen()
+            if screenshot is None:
+                state.status = TaskStatus.WAITING
+                log_event("SCREEN", "Screenshot unavailable. Retrying after a pause.")
+                if not self.sleep(1.5):
+                    return self._finish_interrupted()
+                continue
+
+            state.current_screen = screenshot
+            before = self._last_screenshot
+            self._last_screenshot = screenshot
+
+            state.status = TaskStatus.EXECUTING
+            action = self._decide(screenshot)
+
+            if self.interrupted():
+                return self._finish_interrupted()
+
+            if action is None:
+                state.status = TaskStatus.FAILED
+                self._mark_running()
+                log_event("TASK", "FAILED - the model never produced a legal action.")
+                return False
+
+            log_event("QWEN", f"Chosen action: {action.describe()}")
+
+            if action.name == "DONE":
+                return self._finish_done()
+
+            if action.name == "STEP_DONE":
+                log_event("TASK", f"Model marked subgoal {current.index} complete.")
+                self._complete_subgoal("DONE", "model reported the step complete")
+                continue
+
+            if action.name == "WAIT":
+                seconds = float(action.params.get("SECONDS", 1.0))
+                state.status = TaskStatus.WAITING
+                state.last_action = f"WAIT {seconds}s"
+                state.total_actions += 1
+                log_event("EXECUTOR", f"Waiting {seconds}s")
+                self._record_progress(Action("WAIT", {}), False)
+                consecutive_waits += 1
+                if consecutive_waits >= MAX_CONSECUTIVE_WAITS:
+                    log_event("RECOVERY",
+                              f"{consecutive_waits} waits in a row with no change. "
+                              "Asking the model to act instead of waiting.")
+                    state.loop_warning = (
+                        f"WARNING: you have waited {consecutive_waits} times and the "
+                        "screen still does not show the result. Do not wait again. "
+                        "Take a different action or report the problem."
+                    )
+                if not self.sleep(seconds):
+                    return self._finish_interrupted()
+                continue
+
+            consecutive_waits = 0
+
+            state.expected_result = render_expected(
+                ACTION_SPECS[action.name], action.params
+            )
+            state.status = TaskStatus.EXECUTING
+
+            result, _ = self._perform_action(action, before)
+
+            if self.interrupted():
+                return self._finish_interrupted()
+
+            if result["success"]:
+                # Spec rule 9: the same action repeated with no screen change is
+                # a loop, even when the model claims the action worked. Stop
+                # repeating, reassess, and let recovery pick a different route.
+                if self._loop_detected() and not result.get("step_complete"):
+                    log_event("RECOVERY",
+                              f"Verification passed but {action.signature} is looping "
+                              "with no screen change. Treating it as not achieved.")
+                    result = {
+                        "success": False,
+                        "verified": True,
+                        "step_complete": False,
+                        "reason": "the same action was repeated with no screen change",
+                        "next_route": result.get("next_route", ""),
+                    }
+                    state.last_verification = result
+                    self._handle_failure(action, before, self._last_screenshot, result)
+                    continue
+
+                state.retry_count = 0
+                if result.get("step_complete"):
+                    self._complete_subgoal("DONE", "verified on screen")
+            else:
+                after = self._last_screenshot
+                self._handle_failure(action, before, after, result)
+
+        return self._finish_max_steps()
 
 
 def run_qwen_action(command, interruption_event=None):
-    import re
+    """Entry point kept from the previous version: run one command end to end."""
+    engine = TaskEngine(interruption_event=interruption_event)
+    return engine.run(command)
 
-    # FAST PATH: ONLY truly simple open commands are handled directly.
-    # Compound requests such as "open X and search Y" stay in the full
-    # planning + vision loop so every requested operation is completed.
-    command_clean = " ".join(command.strip().split())
 
-    open_match = re.match(
-        r"^(?:open|launch|start)\s+(.+)$",
-        command_clean,
-        re.IGNORECASE
-    )
+# ============================================================
+# 20. MANUAL TEST HELPER (kept from the previous version)
+# ============================================================
 
-    compound_markers = (
-        " and ", " then ", " after ", " before ", " also ",
-        " search ", " find ", " play ", " type ", " click ",
-        " close ", " save ", " create ", " rename ",
-        " copy ", " move ", " download ", " upload ", " send ",
-        " delete ", " go to ", " navigate "
-    )
+def test_actions():
+    log_banner("STEP 28 BROWSER TEST")
 
-    if open_match and not any(marker in f" {command_clean.lower()} " for marker in compound_markers):
-        target = open_match.group(1).strip()
-        special_folders = {
-            "desktop", "documents", "downloads", "pictures",
-            "music", "videos"
-        }
+    print("Opening Chrome...")
+    execute_action("OPEN_APP", app="chrome")
+    wait(3)
 
-        if target.lower() in special_folders:
-            print(f"FAST PATH: Opening {target}")
-            if execute_action("OPEN_SPECIAL_FOLDER", name=target.lower()):
-                return True
+    print("Opening YouTube...")
+    execute_action("OPEN_URL", url="https://www.youtube.com")
+    wait(5)
+
+    print("Browser test complete.")
+
+
+# ============================================================
+# 21. OFFLINE SELF TEST
+# ============================================================
+# Runs without the model, without Gemini and without the microphone.
+#   python agent_step28.py --selftest
+
+def run_self_test() -> int:
+    failures = []
+
+    def check(name, condition, detail=""):
+        if condition:
+            print(f"PASS  {name}")
         else:
-            print(f"FAST PATH: Opening application: {target}")
-            if open_app(target):
-                print("FAST PATH: Application launch sent.")
-                return True
-            print("FAST PATH failed. Falling back to full task mode.")
+            print(f"FAIL  {name} {detail}")
+            failures.append(name)
 
-    MAX_STEPS = 20
-    previous_action = "NONE"
+    print("=" * 46)
+    print("AGENT SELF TEST (no model, no API, no microphone)")
+    print("=" * 46)
 
-    # Plan the complete request once, then let the existing vision/action loop
-    # execute and verify the individual steps.
-    task_plan = build_task_plan(command)
+    # 1. every registered action parses from its own documented example
+    for name, spec in ACTION_SPECS.items():
+        if spec.control:
+            text = f"ACTION: {name}"
+        else:
+            text = f"ACTION: {name} {spec.example}".strip()
 
-    for step in range(1, MAX_STEPS + 1):
-        # Newest-command-wins: stop the current task before its next model/action cycle.
-        if interruption_event is not None and interruption_event.is_set():
-            print("New command received. Interrupting current task...")
-            return False
+        action = parse_qwen_action(text)
+        check(f"parse {name}", action is not None and action.name == name,
+              f"-> {action}")
 
-        print()
-        print("================================")
-        print(f"AGENT STEP {step}/{MAX_STEPS}")
-        print("================================")
+    # 2. aliases and formatting quirks
+    check("alias DOUBLECLICK",
+          (parse_qwen_action("ACTION: DOUBLECLICK X: 10 Y: 20") or Action("x")).name
+          == "DOUBLE_CLICK")
+    check("alias SEARCH",
+          (parse_qwen_action("ACTION: SEARCH QUERY: cats") or Action("x")).name
+          == "BROWSER_SEARCH")
+    check("one-line answer",
+          parse_qwen_action("ACTION: CLICK X: 10 Y: 20") is not None)
+    check("comma separated rename",
+          parse_qwen_action("ACTION: RENAME_FILE OLD_PATH: a.txt, NEW_PATH: b.txt")
+          is not None)
+    check("scroll direction",
+          (parse_qwen_action("ACTION: SCROLL DIRECTION: down") or Action("x")).params
+          .get("AMOUNT") == -5)
+    check("url without scheme",
+          (parse_qwen_action("ACTION: OPEN_URL URL: example.com") or Action("x"))
+          .params.get("URL") == "https://example.com")
+    check("coordinates clamped",
+          (parse_qwen_action("ACTION: CLICK X: 999999 Y: 5") or Action("x"))
+          .params.get("X") < pyautogui.size()[0])
+    check("wait clamped",
+          (parse_qwen_action("ACTION: WAIT SECONDS: 99") or Action("x"))
+          .params.get("SECONDS") <= 10.0)
 
-        response = ask_qwen_about_screen(
-            command,
-            previous_action=previous_action,
-            step_number=step,
-            task_plan=task_plan
-        )
+    # 3. malformed output must be rejected, never executed
+    for bad in ("", "I will click the button", "ACTION: LAUNCH_ROCKET",
+                "ACTION: CLICK", "ACTION: TYPE", "ACTION: RUN_COMMAND"):
+        check(f"reject {bad!r}", parse_qwen_action(bad) is None)
 
-        print()
-        print("Qwen returned:")
-        print(response)
+    # 4. no arbitrary code can pass the validator
+    check("reject python", parse_qwen_action("ACTION: CLICK import os") is None)
+    check("reject unknown param", parse_qwen_action("ACTION: BROWSER_SEARCH") is None)
 
-        if interruption_event is not None and interruption_event.is_set():
-            print("New command received while Qwen was processing. Discarding old task.")
-            return False
+    # 5. screen change detection
+    base = Image.new("RGB", (400, 300), (10, 10, 10))
+    same = base.copy()
+    other = Image.new("RGB", (400, 300), (250, 250, 250))
+    check("identical screens", not screens_differ(base, same))
+    check("different screens", screens_differ(base, other))
+    check("score in range", 0.0 <= screen_change_score(base, other) <= 1.0)
+    check("missing screen counts as changed", screens_differ(None, other))
 
-        response_upper = response.upper()
+    # 6. task state and subgoal tracking
+    state = TaskState(command="test")
+    state.plan = [Subgoal(index=1, instruction="open chrome"),
+                  Subgoal(index=2, instruction="search youtube")]
 
-        # ------------------------------------------
-        # TASK COMPLETED
-        # ------------------------------------------
-        if re.search(r"ACTION\s*:\s*DONE\b", response_upper):
-            print("Task completed.")
-            return True
+    engine = TaskEngine()
+    engine.state = state
+    engine._activate_next_subgoal()
+    check("first subgoal active", state.current_subgoal.status == "ACTIVE")
 
-        # ------------------------------------------
-        # WAIT
-        # ------------------------------------------
-        if "ACTION: WAIT" in response_upper:
-            match = re.search(
-                r"SECONDS:\s*([0-9]+(?:\.[0-9]+)?)",
-                response,
-                re.IGNORECASE
-            )
+    engine._complete_subgoal("DONE", "verified")
+    check("advanced to step 2", state.current_step == 2)
+    check("completed recorded", len(state.completed_steps) == 1)
 
-            seconds = float(match.group(1)) if match else 1.0
-            seconds = max(0.2, min(seconds, 10.0))
+    engine._complete_subgoal("FAILED", "not found")
+    check("failure recorded", len(state.failed_steps) == 1)
+    check("no next subgoal", state.next_pending() is None)
 
-            print(f"Executing WAIT: {seconds} seconds")
-            execute_action("WAIT", seconds=seconds)
-            previous_action = f"WAIT {seconds}s"
+    # 7. loop detection
+    engine.state = TaskState(command="loop test")
+    engine.state.plan = [Subgoal(index=1, instruction="click forever")]
+    engine._activate_next_subgoal()
+    engine.state.expected_result = "something should change"
+
+    for _ in range(2):
+        engine._record_progress(Action("CLICK", {"X": 500, "Y": 300}), False)
+    check("loop warning before limit", not engine._loop_detected())
+    engine._record_progress(Action("CLICK", {"X": 500, "Y": 300}), False)
+    check("loop detected", engine._loop_detected())
+
+    engine._record_progress(Action("CLICK", {"X": 500, "Y": 300}), True)
+    check("loop cleared by a screen change", not engine._loop_detected())
+
+    # 8. safety layer
+    for name in REQUIRED_SENSITIVE_CATEGORIES:
+        check(f"sensitive {name}", is_sensitive_action(name))
+    for name in ("CLICK", "TYPE", "SCROLL", "OPEN_APP", "BROWSER_SEARCH",
+                 "SWITCH_WINDOW", "REFRESH", "DONE"):
+        check(f"not sensitive {name}", not is_sensitive_action(name))
+
+    # 9. planner JSON robustness
+    check("plan from fenced json",
+          normalize_plan(extract_plan_json(
+              '```json\n{"goal":"g","steps":[{"step":1,"instruction":"i"}]}\n```'))
+          is not None)
+    check("plan from noisy json",
+          normalize_plan(extract_plan_json(
+              'Sure!\n{"goal":"g","steps":[{"step":1,"instruction":"i"}]}\nDone'))
+          is not None)
+    check("reject empty steps", normalize_plan({"steps": []}) is None)
+    check("reject broken json", normalize_plan(extract_plan_json("{oops")) is None)
+
+    # 10. plans
+    check("simple plan for open chrome",
+          (simple_local_plan("open chrome") or {}).get("steps") is not None)
+    check("simple plan for downloads",
+          "OPEN_SPECIAL_FOLDER" in str(simple_local_plan("open my downloads folder")))
+    check("no fast plan for a compound command",
+          simple_local_plan("open chrome and search for youtube") is None)
+
+    # 11. verification parsing
+    good = _parse_verify_response(
+        "RESULT: SUCCESS\nSTEP_COMPLETE: YES\nREASON: Chrome is open.", True)
+    check("verify success", good["success"] and good["step_complete"])
+    bad = _parse_verify_response(
+        "RESULT: FAILURE\nSTEP_COMPLETE: NO\nREASON: still the desktop.", True)
+    check("verify failure", not bad["success"] and not bad["step_complete"])
+    fallback = _parse_verify_response("total nonsense", True)
+    check("verify falls back to screen signal",
+          fallback["success"] and not fallback["verified"])
+
+    # 12. every registry action is executable
+    optional_params = {("SCROLL", "DIRECTION")}   # alternative spelling, not required
+    for name, spec in ACTION_SPECS.items():
+        if spec.control:
             continue
+        required = {key for key, _ in spec.params} - {
+            key for key, _ in spec.params if (name, key) in optional_params
+        }
+        mapped = set(ACTION_EXECUTOR_ARGS.get(name, {}))
+        check(f"executor handles {name}", required.issubset(mapped),
+              f"missing {required - mapped}")
 
-        # ------------------------------------------
-        # DOUBLE CLICK
-        # ------------------------------------------
-        if "ACTION: DOUBLE_CLICK" in response_upper:
-            match = re.search(
-                r"X:\s*(\d+).*?Y:\s*(\d+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                x, y = int(match.group(1)), int(match.group(2))
-                print(f"Executing DOUBLE_CLICK: ({x}, {y})")
-                execute_action("DOUBLE_CLICK", x=x, y=y)
-                previous_action = f"DOUBLE_CLICK ({x},{y})"
-                time.sleep(0.35)
-                continue
+    # 13. redaction
+    check("redacts api key",
+          "AIza" not in redact("key=AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123456"))
+    check("redacts labelled secret",
+          "hunter2" not in redact("password: hunter2"))
 
-        # ------------------------------------------
-        # RIGHT CLICK
-        # ------------------------------------------
-        if "ACTION: RIGHT_CLICK" in response_upper:
-            match = re.search(
-                r"X:\s*(\d+).*?Y:\s*(\d+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                x, y = int(match.group(1)), int(match.group(2))
-                print(f"Executing RIGHT_CLICK: ({x}, {y})")
-                execute_action("RIGHT_CLICK", x=x, y=y)
-                previous_action = f"RIGHT_CLICK ({x},{y})"
-                time.sleep(0.35)
-                continue
+    print("=" * 46)
+    if failures:
+        print(f"{len(failures)} check(s) failed: {failures}")
+        return 1
 
-        # ------------------------------------------
-        # DRAG
-        # ------------------------------------------
-        if "ACTION: DRAG" in response_upper:
-            match = re.search(
-                r"X1:\s*(\d+).*?Y1:\s*(\d+).*?"
-                r"X2:\s*(\d+).*?Y2:\s*(\d+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                x1, y1, x2, y2 = map(int, match.groups())
-                print(f"Executing DRAG: ({x1},{y1}) -> ({x2},{y2})")
-                execute_action(
-                    "DRAG", x1=x1, y1=y1, x2=x2, y2=y2
-                )
-                previous_action = f"DRAG ({x1},{y1})->({x2},{y2})"
-                time.sleep(0.35)
-                continue
-
-        # ------------------------------------------
-        # MOVE MOUSE
-        # ------------------------------------------
-        if "ACTION: MOVE_MOUSE" in response_upper:
-            match = re.search(
-                r"X:\s*(\d+).*?Y:\s*(\d+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                x, y = int(match.group(1)), int(match.group(2))
-                print(f"Executing MOVE_MOUSE: ({x}, {y})")
-                execute_action("MOVE_MOUSE", x=x, y=y)
-                previous_action = f"MOVE_MOUSE ({x},{y})"
-                time.sleep(0.3)
-                continue
-
-        # ------------------------------------------
-        # CLICK
-        # ------------------------------------------
-        if "ACTION: CLICK" in response_upper:
-            match = re.search(
-                r"X:\s*(\d+).*?Y:\s*(\d+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                x, y = int(match.group(1)), int(match.group(2))
-                print(f"Executing CLICK: ({x}, {y})")
-                execute_action("CLICK", x=x, y=y)
-                previous_action = f"CLICK ({x},{y})"
-                time.sleep(0.35)
-                continue
-
-        # ------------------------------------------
-        # OPEN APP
-        # ------------------------------------------
-        if "ACTION: OPEN_APP" in response_upper:
-            match = re.search(
-                r"APP:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                app = match.group(1).strip()
-                print(f"Executing OPEN_APP: {app}")
-                execute_action("OPEN_APP", app=app)
-                previous_action = f"OPEN_APP {app}"
-                time.sleep(0.8)
-                continue
-
-        # ------------------------------------------
-        # OPEN URL
-        # ------------------------------------------
-        if "ACTION: OPEN_URL" in response_upper:
-            match = re.search(
-                r"URL:\s*(\S+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                url = match.group(1).strip()
-                print(f"Executing OPEN_URL: {url}")
-                execute_action("OPEN_URL", url=url)
-                previous_action = f"OPEN_URL {url}"
-                time.sleep(0.8)
-                continue
-
-        # ------------------------------------------
-        # BROWSER SEARCH
-        # ------------------------------------------
-        if "ACTION: BROWSER_SEARCH" in response_upper:
-            match = re.search(
-                r"QUERY:\s*(.*)",
-                response, re.IGNORECASE
-            )
-            if match:
-                query = match.group(1).strip()
-                print(f"Executing BROWSER_SEARCH: {query}")
-                execute_action("BROWSER_SEARCH", query=query)
-                previous_action = f"BROWSER_SEARCH {query}"
-                time.sleep(0.8)
-                continue
-
-        # ------------------------------------------
-        # SEARCH WEB
-        # ------------------------------------------
-        if "ACTION: SEARCH_WEB" in response_upper:
-            match = re.search(
-                r"QUERY:\s*(.*)",
-                response, re.IGNORECASE
-            )
-            if match:
-                query = match.group(1).strip()
-                print(f"Executing SEARCH_WEB: {query}")
-                execute_action("SEARCH_WEB", query=query)
-                previous_action = f"SEARCH_WEB {query}"
-                time.sleep(0.8)
-                continue
-
-        # ------------------------------------------
-        # OPEN SPECIAL FOLDER
-        # ------------------------------------------
-        if "ACTION: OPEN_SPECIAL_FOLDER" in response_upper:
-            match = re.search(
-                r"NAME:\s*(.*)",
-                response, re.IGNORECASE
-            )
-            if match:
-                name = match.group(1).strip()
-                print(f"Executing OPEN_SPECIAL_FOLDER: {name}")
-                execute_action("OPEN_SPECIAL_FOLDER", name=name)
-                previous_action = f"OPEN_SPECIAL_FOLDER {name}"
-                time.sleep(0.8)
-                continue
-
-        # ------------------------------------------
-        # RUN WINDOWS COMMAND
-        # ------------------------------------------
-        if "ACTION: RUN_COMMAND" in response_upper:
-            match = re.search(
-                r"COMMAND:\s*(.*)",
-                response, re.IGNORECASE
-            )
-            if match:
-                command_text = match.group(1).strip()
-                approved = wait_for_confirmation(
-                    f"Qwen wants to run this Windows command:\n{command_text}"
-                )
-                if not approved:
-                    previous_action = "RUN_COMMAND CANCELLED"
-                    continue
-                print(f"Executing RUN_COMMAND: {command_text}")
-                execute_action("RUN_COMMAND", command=command_text)
-                previous_action = "RUN_COMMAND"
-                time.sleep(0.8)
-                continue
-
-        # ------------------------------------------
-        # TYPE
-        # ------------------------------------------
-        if "ACTION: TYPE" in response_upper:
-            match = re.search(
-                r"TEXT:\s*(.*)",
-                response, re.IGNORECASE
-            )
-            if match:
-                text = match.group(1).strip()
-                print(f"Executing TYPE: {text}")
-                execute_action("TYPE", text=text)
-                previous_action = "TYPE"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # PRESS
-        # ------------------------------------------
-        if "ACTION: PRESS" in response_upper:
-            match = re.search(
-                r"KEY:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                key = match.group(1).strip()
-                print(f"Executing PRESS: {key}")
-                execute_action("PRESS", key=key)
-                previous_action = f"PRESS {key}"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # HOTKEY
-        # ------------------------------------------
-        if "ACTION: HOTKEY" in response_upper:
-            match = re.search(
-                r"KEYS:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                keys = [
-                    key.strip()
-                    for key in match.group(1).split("+")
-                    if key.strip()
-                ]
-                print(f"Executing HOTKEY: {keys}")
-                execute_action("HOTKEY", keys=keys)
-                previous_action = f"HOTKEY {'+'.join(keys)}"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # SCROLL
-        # ------------------------------------------
-        if "ACTION: SCROLL" in response_upper:
-            match = re.search(
-                r"DIRECTION:\s*(up|down)",
-                response, re.IGNORECASE
-            )
-            if match:
-                direction = match.group(1).lower()
-                amount = 5 if direction == "up" else -5
-                print(f"Executing SCROLL: {direction}")
-                execute_action("SCROLL", amount=amount)
-                previous_action = f"SCROLL {direction}"
-                time.sleep(0.35)
-                continue
-
-        # ------------------------------------------
-        # OPEN FOLDER / FILE
-        # ------------------------------------------
-        if "ACTION: OPEN_FOLDER" in response_upper:
-            match = re.search(
-                r"PATH:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                path = match.group(1).strip().strip('"')
-                print(f"Executing OPEN_FOLDER: {path}")
-                execute_action("OPEN_FOLDER", path=path)
-                previous_action = f"OPEN_FOLDER {path}"
-                time.sleep(1)
-                continue
-
-        if "ACTION: OPEN_FILE" in response_upper:
-            match = re.search(
-                r"PATH:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                path = match.group(1).strip().strip('"')
-                print(f"Executing OPEN_FILE: {path}")
-                execute_action("OPEN_FILE", path=path)
-                previous_action = f"OPEN_FILE {path}"
-                time.sleep(1)
-                continue
-
-        # ------------------------------------------
-        # CREATE FILE
-        # ------------------------------------------
-        if "ACTION: CREATE_FILE" in response_upper:
-            match = re.search(
-                r"PATH:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                path = match.group(1).strip().strip('"')
-                approved = wait_for_confirmation(
-                    f"Qwen wants to create this file: {path}"
-                )
-                if not approved:
-                    previous_action = "CREATE_FILE CANCELLED"
-                    continue
-                print(f"Executing CREATE_FILE: {path}")
-                execute_action("CREATE_FILE", path=path)
-                previous_action = f"CREATE_FILE {path}"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # RENAME FILE
-        # ------------------------------------------
-        if "ACTION: RENAME_FILE" in response_upper:
-            match = re.search(
-                r"OLD_PATH:\s*(.*?)\s*,\s*NEW_PATH:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                old_path = match.group(1).strip().strip('"')
-                new_path = match.group(2).strip().strip('"')
-                approved = wait_for_confirmation(
-                    f"Qwen wants to rename:\n{old_path}\n→ {new_path}"
-                )
-                if not approved:
-                    previous_action = "RENAME_FILE CANCELLED"
-                    continue
-                print(f"Executing RENAME_FILE: {old_path} -> {new_path}")
-                execute_action(
-                    "RENAME_FILE",
-                    old_path=old_path,
-                    new_path=new_path
-                )
-                previous_action = "RENAME_FILE"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # COPY FILE
-        # ------------------------------------------
-        if "ACTION: COPY_FILE" in response_upper:
-            match = re.search(
-                r"SOURCE:\s*(.*?)\s*,\s*DESTINATION:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                source = match.group(1).strip().strip('"')
-                destination = match.group(2).strip().strip('"')
-                approved = wait_for_confirmation(
-                    f"Qwen wants to copy:\n{source}\n→ {destination}"
-                )
-                if not approved:
-                    previous_action = "COPY_FILE CANCELLED"
-                    continue
-                print(f"Executing COPY_FILE: {source} -> {destination}")
-                execute_action(
-                    "COPY_FILE",
-                    source=source,
-                    destination=destination
-                )
-                previous_action = "COPY_FILE"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # MOVE FILE
-        # ------------------------------------------
-        if "ACTION: MOVE_FILE" in response_upper:
-            match = re.search(
-                r"SOURCE:\s*(.*?)\s*,\s*DESTINATION:\s*(.+)",
-                response, re.IGNORECASE
-            )
-            if match:
-                source = match.group(1).strip().strip('"')
-                destination = match.group(2).strip().strip('"')
-                approved = wait_for_confirmation(
-                    f"Qwen wants to move:\n{source}\n→ {destination}"
-                )
-                if not approved:
-                    previous_action = "MOVE_FILE CANCELLED"
-                    continue
-                print(f"Executing MOVE_FILE: {source} -> {destination}")
-                execute_action(
-                    "MOVE_FILE",
-                    source=source,
-                    destination=destination
-                )
-                previous_action = "MOVE_FILE"
-                time.sleep(0.25)
-                continue
-
-        # ------------------------------------------
-        # SIMPLE ACTIONS
-        # ------------------------------------------
-        simple_actions = [
-            "CLOSE_WINDOW",
-            "MINIMIZE_WINDOW",
-            "MAXIMIZE_WINDOW",
-            "SWITCH_WINDOW",
-            "SHOW_DESKTOP",
-            "OPEN_START",
-            "OPEN_TASK_MANAGER",
-            "OPEN_RUN",
-            "OPEN_SETTINGS",
-            "LOCK_PC",
-            "COPY",
-            "PASTE",
-            "CUT",
-            "SELECT_ALL",
-            "UNDO",
-            "REDO",
-            "SAVE",
-            "FIND",
-            "VOLUME_UP",
-            "VOLUME_DOWN",
-            "VOLUME_MUTE",
-            "MEDIA_PLAY_PAUSE",
-            "MEDIA_NEXT",
-            "MEDIA_PREVIOUS",
-            "SNAP_LEFT",
-            "SNAP_RIGHT",
-            "SNAP_UP",
-            "SNAP_DOWN",
-            "OPEN_FILE_EXPLORER",
-            "WINDOWS_SEARCH",
-            "NOTIFICATION_CENTER",
-            "QUICK_SETTINGS",
-            "OPEN_CONTROL_PANEL",
-            "ZOOM_IN",
-            "ZOOM_OUT",
-            "ZOOM_RESET",
-            "PAGE_TOP",
-            "PAGE_BOTTOM",
-            "NEW_TAB",
-            "CLOSE_TAB",
-            "SWITCH_TAB",
-            "PREVIOUS_TAB",
-            "GO_BACK",
-            "GO_FORWARD",
-            "REFRESH",
-        ]
-
-        action_found = False
-
-        for action in simple_actions:
-            if f"ACTION: {action}" in response_upper:
-                if is_sensitive_action(action):
-                    approved = wait_for_confirmation(
-                        f"Qwen wants to execute: {action}"
-                    )
-                    if not approved:
-                        previous_action = f"{action} CANCELLED"
-                        action_found = True
-                        break
-
-                print(f"Executing {action}")
-                execute_action(action)
-                previous_action = action
-                action_found = True
-                time.sleep(0.25)
-                break
-
-        if action_found:
-            continue
-
-        print("Qwen returned an unsupported action.")
-        print(response)
-        return False
-
-    print()
-    print("Maximum agent steps reached.")
-    print("Returning to voice listening.")
-    return False
+    print("All self tests passed.")
+    return 0
 
 
-if __name__ == "__main__":
+# ============================================================
+# 22. MAIN LOOP
+# ============================================================
 
-    print("================================")
-    print("QWEN COMPUTER AGENT")
+def main() -> int:
+    init_logging()
+
+    log_banner("QWEN COMPUTER AGENT")
     print("NEWEST-COMMAND-WINS MODE")
     print("GLOBAL WAKE/SLEEP MODE")
-    print("Wake: Wake up")
-    print("Sleep: Go to sleep")
-    print("================================")
+    print("Wake: 'Wake up'")
+    print("Sleep: 'Go to sleep'")
+    log_event("TASK", "Starting up. Loading the local vision model once.")
+
+    try:
+        load_vision_model()
+    except Exception as error:
+        print()
+        print("FATAL: the local Qwen3-VL model could not be loaded.")
+        print(redact(error))
+        print("Check the model path and that bitsandbytes/transformers are installed.")
+        return 1
+
     print("SLEEP MODE: say 'Wake up' to activate the agent.")
 
     # One microphone listener runs continuously in the background while Qwen
@@ -1795,31 +3220,31 @@ if __name__ == "__main__":
             finish_current_task()
             continue
 
-        print()
-        print("================================")
-        print("STARTING COMMAND")
+        log_banner("STARTING COMMAND")
         print(command)
-        print("================================")
 
         try:
-            run_qwen_action(
-                command,
-                interruption_event=stop_event
-            )
+            run_qwen_action(command, interruption_event=stop_event)
         except KeyboardInterrupt:
-            print("Agent stopped by keyboard.")
+            log_event("TASK", "Agent stopped by keyboard.")
             break
-        except Exception as e:
-            print("Agent error:", e)
+        except Exception as error:
+            # The agent must survive any failure and go back to listening.
+            log_event("TASK", f"Agent error: {redact(error)}")
 
         finish_current_task()
+        log_event("TASK", "READY FOR NEXT COMMAND")
 
-        print()
-        print("READY FOR NEXT COMMAND")
+    return 0
 
-        test_plan = gemini_plan_command(
-    "open Chrome and search YouTube for relaxing music"
-)
 
-print("TEST PLAN:")
-print(test_plan)
+if __name__ == "__main__":
+
+    if "--selftest" in sys.argv:
+        sys.exit(run_self_test())
+
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nAgent stopped by keyboard.")
+        sys.exit(0)
