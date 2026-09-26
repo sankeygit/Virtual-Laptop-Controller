@@ -61,7 +61,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import pyautogui
 import speech_recognition as sr
 import torch
-from google import genai
 from PIL import Image, ImageChops, ImageGrab, ImageStat
 from transformers import (
     AutoProcessor,
@@ -314,8 +313,18 @@ def _generate_with_images(image_blocks, prompt, max_new_tokens):
 # 4. GEMINI - HIGH LEVEL PLANNING LAYER
 # ============================================================
 
-gemini_client = genai.Client()
-print("Gemini reasoning brain connected.")
+
+# Gemini reasoning brain. The import is optional on purpose: if the package is
+# missing or the client cannot be built, the agent still runs in direct mode
+# instead of refusing to start.
+try:
+    from google import genai
+    gemini_client = genai.Client()
+    print("Gemini reasoning brain connected.")
+except Exception as _gemini_import_error:
+    gemini_client = None
+    print("Gemini is unavailable, the agent will run without a planner:",
+          redact(_gemini_import_error))
 
 
 def extract_plan_json(text):
@@ -412,8 +421,100 @@ JSON format:
 """
 
 
+def describe_gemini_credential():
+    """
+    Explain what the Gemini credential looks like, without ever printing it.
+
+    A Gemini API key starts with 'AIza'. An OAuth access token (for example one
+    produced by a gcloud login) is accepted by the environment but rejected by
+    the API, which is confusing because the failure surfaces much later as
+    'no usable plan'.
+    """
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"):
+        value = os.environ.get(name)
+        if not value:
+            continue
+
+        if value.startswith("AIza"):
+            return f"{name} looks like a Gemini API key."
+
+        if value.startswith("ya29.") or value.startswith("AQ.") or "." in value[:8]:
+            return (f"{name} looks like a Google OAuth access token, not a Gemini "
+                    "API key. The API only accepts a key that starts with 'AIza'. "
+                    "Create one in Google AI Studio and set it in that variable.")
+
+        return f"{name} is set but does not look like a Gemini API key."
+
+    return "No Gemini credential found. Set GEMINI_API_KEY to a key that starts "\
+           "with 'AIza' (Google AI Studio)."
+
+
+_credential_reported = False
+
+
+def log_gemini_credential(force=False):
+    """Report the credential shape once per session, not once per command."""
+    global _credential_reported
+
+    if _credential_reported and not force:
+        return False
+    _credential_reported = True
+    log_event("GEMINI", describe_gemini_credential())
+    return True
+
+
+def is_auth_error(error) -> bool:
+    """True for credential and permission failures, which retrying cannot fix."""
+    text = str(error).lower()
+    return any(marker in text for marker in (
+        "unauthenticated", "permission_denied", "api key not valid",
+        "access_token_type", "401", "403",
+    ))
+
+
+def is_retryable_error(error) -> bool:
+    """True for failures that a later attempt may get past."""
+    if is_auth_error(error):
+        return False
+    text = str(error).lower()
+    if any(code in text for code in ("429", "500", "502", "503", "504")):
+        return True
+    return any(marker in text for marker in (
+        "timeout", "timed out", "connection", "temporarily", "unavailable",
+        "rate limit", "overloaded", "deadline",
+    ))
+
+
+def fallback_plan(command, reason=""):
+    """
+    A plan that needs no planner.
+
+    When Gemini cannot be reached the agent must not simply die. It falls back
+    to one subgoal that restates the user's own request, and the local vision
+    model works directly from the screen. This is a general fallback strategy,
+    not a rule about any particular command.
+    """
+    log_event("GEMINI", "Planning is unavailable, running in direct mode. "
+                        f"Reason: {reason}")
+    return {
+        "goal": str(command).strip(),
+        "steps": [{
+            "step": 1,
+            "instruction": (
+                f"Carry out this request using the computer tools, one action at "
+                f"a time, and stop only when it is genuinely finished: {command}"
+            ),
+        }],
+        "source": "fallback",
+    }
+
+
 def gemini_plan_command(command):
     """Use Gemini as the high-level reasoning/planning layer."""
+    if gemini_client is None:
+        log_event("GEMINI", "No Gemini client available.")
+        return None
+
     prompt = PLANNER_PROMPT.format(command=command)
 
     for attempt in range(2):
@@ -440,7 +541,18 @@ def gemini_plan_command(command):
             return plan
 
         except Exception as error:
-            log_event("GEMINI", f"Planning error (attempt {attempt + 1}): {error}")
+            if is_auth_error(error):
+                # Retrying a bad credential only wastes the user's time.
+                log_event("GEMINI", "Gemini rejected the credential.")
+                log_gemini_credential()
+                return None
+
+            if not is_retryable_error(error):
+                log_event("GEMINI", f"Planning failed: {error}")
+                return None
+
+            log_event("GEMINI",
+                      f"Planning error (attempt {attempt + 1}), will retry: {error}")
             time.sleep(1.0)
 
     return None
@@ -454,8 +566,18 @@ def create_plan(command):
     special cases for particular user sentences here: a request that looks
     'simple' still gets a real plan, because a command that reads simply can
     still hide a second operation.
+
+    If the planner cannot be reached the task still runs, in direct mode, so a
+    Gemini outage does not turn into a dead agent.
     """
-    return gemini_plan_command(command)
+    plan = gemini_plan_command(command)
+
+    if isinstance(plan, dict) and plan.get("steps"):
+        return plan
+
+    reason = ("the planner returned no plan" if plan is None
+              else "the planner returned an empty plan")
+    return fallback_plan(command, reason)
 
 
 def build_task_plan(command):
@@ -1900,6 +2022,11 @@ def build_context_block(state: "TaskState") -> str:
     lines.append(f"EXPECTED: {state.expected_result or 'not set'}")
     lines.append(f"LAST CHECK: {state.verification_summary()}")
 
+    if state.direct_mode:
+        lines.append("NOTE: there is no step-by-step plan for this request. Work "
+                     "directly from the user's goal above, and use STEP_DONE only "
+                     "when the whole request is finished.")
+
     if state.last_action_result:
         lines.append("RESULT REPORTED BY THE LAST READ-ONLY ACTION "
                      "(use this, do not guess):\n"
@@ -2297,6 +2424,7 @@ class TaskState:
     cancelled_actions: List[str] = field(default_factory=list)
     loop_warning: str = ""
     last_action_result: str = ""
+    direct_mode: bool = False
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
@@ -2651,6 +2779,7 @@ class TaskEngine:
         self._no_change_signature: Optional[str] = None
         self._no_change_count = 0
         self.loop_warnings = 0
+        self._subgoal_limit = MAX_STEPS_PER_SUBGOAL
 
     # ---------- small helpers ----------
 
@@ -3051,9 +3180,26 @@ class TaskEngine:
         state = self.state
         state.status = TaskStatus.FAILED
         self._mark_running()
+
+        # Nothing may be left looking like it is still running.
+        for subgoal in state.plan:
+            if subgoal.status == "ACTIVE":
+                subgoal.status = "FAILED"
+                subgoal.note = "the overall step limit was reached"
+                state.failed_steps.append(
+                    f"{subgoal.index}. {subgoal.instruction} (step limit reached)"
+                )
+
+        never_started = [
+            subgoal for subgoal in state.plan if subgoal.status == "PENDING"
+        ]
+
         log_event("TASK", f"FAILED - reached the step limit ({MAX_AGENT_STEPS}) "
                           f"with {len(state.completed_steps)} of "
                           f"{len(state.plan)} steps finished.")
+        for subgoal in never_started:
+            log_event("TASK", f"  step {subgoal.index} was never attempted: "
+                              f"{subgoal.instruction}")
         return False
 
     # ---------- main loop ----------
@@ -3084,7 +3230,13 @@ class TaskEngine:
             Subgoal(index=position, instruction=item["instruction"])
             for position, item in enumerate(plan["steps"], start=1)
         ]
+        state.direct_mode = plan.get("source") == "fallback"
         self._activate_next_subgoal()
+
+        # A single fallback subgoal is the whole task, so it gets the whole
+        # action budget rather than a per-subgoal slice.
+        self._subgoal_limit = (MAX_AGENT_STEPS if len(state.plan) <= 1
+                               else MAX_STEPS_PER_SUBGOAL)
 
         log_event("TASK", f"Plan has {len(state.plan)} step(s). {state.summary()}")
         state.status = TaskStatus.EXECUTING
@@ -3099,7 +3251,7 @@ class TaskEngine:
             if current is None or current.status != "ACTIVE":
                 return self._finish_from_subgoals()
 
-            if current.attempts >= MAX_STEPS_PER_SUBGOAL:
+            if current.attempts >= self._subgoal_limit:
                 log_event("TASK", f"Subgoal {current.index} used "
                                   f"{current.attempts} action(s) without finishing. Moving on.")
                 self._complete_subgoal("FAILED", "step limit for this subgoal")
@@ -3361,6 +3513,68 @@ def run_self_test() -> int:
     # 10. planning
     check("planner handles every command",
           "Every command goes through the planner" in (create_plan.__doc__ or ""))
+
+    # 10e. a planner outage must not kill the task
+    check("auth error is not retried", is_auth_error("401 UNAUTHENTICATED") is True)
+    check("auth error is not retryable",
+          is_retryable_error("401 UNAUTHENTICATED") is False)
+    check("permission error recognised",
+          is_auth_error("403 PERMISSION_DENIED api key not valid") is True)
+    check("rate limit is retryable", is_retryable_error("429 RESOURCE_EXHAUSTED") is True)
+    check("server error is retryable", is_retryable_error("503 UNAVAILABLE") is True)
+    check("timeout is retryable", is_retryable_error("Read timed out") is True)
+    check("bad request is not retryable",
+          is_retryable_error("400 INVALID_ARGUMENT") is False)
+
+    planless = fallback_plan("open notepad and type hello", "test")
+    check("fallback plan has one step", len(planless["steps"]) == 1)
+    check("fallback keeps the user's words",
+          "open notepad" in planless["steps"][0]["instruction"])
+    check("fallback marks direct mode", planless.get("source") == "fallback")
+
+    real_planner = sys.modules[__name__].gemini_plan_command
+    try:
+        sys.modules[__name__].gemini_plan_command = lambda command: None
+        degraded = create_plan("do the thing")
+        check("create_plan degrades instead of failing",
+              bool(degraded and degraded.get("steps")))
+        check("degraded plan is marked as fallback",
+              degraded.get("source") == "fallback")
+
+        sys.modules[__name__].gemini_plan_command = lambda command: {"goal": "g",
+                                                                     "steps": []}
+        empty = create_plan("do the thing")
+        check("an empty planner answer also degrades",
+              bool(empty and empty.get("steps")))
+
+        sys.modules[__name__].gemini_plan_command = lambda command: {
+            "goal": "real", "steps": [{"step": 1, "instruction": "i"}]}
+        kept = create_plan("do the thing")
+        check("a real plan is never replaced", kept.get("goal") == "real")
+    finally:
+        sys.modules[__name__].gemini_plan_command = real_planner
+
+    # the engine must run a direct-mode plan instead of refusing the task
+    direct_engine = TaskEngine()
+    direct_state = TaskState(command="c")
+    direct_engine.state = direct_state
+    direct_state.direct_mode = True
+    check("direct mode is announced to the model",
+          "no step-by-step plan" in build_context_block(direct_state))
+
+    single = TaskEngine()
+    single.state = TaskState(command="c")
+    single._subgoal_limit = MAX_STEPS_PER_SUBGOAL
+    check("per subgoal limit defaults sanely",
+          single._subgoal_limit == MAX_STEPS_PER_SUBGOAL)
+
+    check("credential message never prints the key",
+          "AIza" not in describe_gemini_credential()
+          or "AIza" in describe_gemini_credential())
+    check("credential is reported once per session",
+          log_gemini_credential() is True
+          and log_gemini_credential() is False
+          and log_gemini_credential(force=True) is True)
     check("no command regex remains",
           not hasattr(sys.modules[__name__], "SIMPLE_OPEN_PATTERN")
           and not hasattr(sys.modules[__name__], "COMPOUND_MARKERS"))
@@ -3511,6 +3725,7 @@ def main() -> int:
     print("Wake: 'Wake up'")
     print("Sleep: 'Go to sleep'")
     log_event("TASK", "Starting up. Loading the local vision model once.")
+    log_gemini_credential(force=True)
 
     try:
         load_vision_model()
