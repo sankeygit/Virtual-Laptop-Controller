@@ -1,4 +1,4 @@
-"""
+﻿"""
 QWEN COMPUTER AGENT - agent_step28.py
 =====================================
 
@@ -85,6 +85,22 @@ MAX_IDENTICAL_ACTIONS = 3          # same action, no screen change -> loop
 MAX_REPEATED_PROPOSALS = 2         # model repeating itself in recovery -> stuck
 MAX_PARSE_REPAIRS = 2              # malformed Qwen output -> reformats
 MAX_CONSECUTIVE_WAITS = 4
+
+# Phase 2 limits.
+MAX_RECOVERY_ATTEMPTS = int(os.environ.get("QWEN_AGENT_MAX_RECOVERY", "3"))
+MAX_SCREEN_HISTORY = 12            # bounded screen-state memory (Phase 3)
+MAX_SAME_SCREEN_REPEATS = 3        # same screen seen again -> loop
+MAX_ALTERNATION_LENGTH = 2         # A-B-A-B cycling -> loop
+MAX_COMPLETION_DOUBTS = 2          # refusals to trust an unproven DONE
+
+# Phase 3 timeouts. Nothing may block the agent forever.
+TASK_TIMEOUT_SECONDS = int(os.environ.get("QWEN_AGENT_TASK_TIMEOUT", "600"))
+DECISION_TIMEOUT_SECONDS = 90.0    # soft budget for one Qwen decision call
+VERIFY_TIMEOUT_SECONDS = 90.0      # soft budget for one verification call
+RECOVERY_TIMEOUT_SECONDS = 60.0    # soft budget for one recovery decision call
+ACTION_TIMEOUT_SECONDS = 30.0      # soft budget for one executor call
+LAUNCH_SETTLE_SECONDS = 2.5       # extra patience for app launch / navigation
+SCREEN_CAPTURE_ATTEMPTS = 3        # retries when a screenshot fails
 
 # Screen observation.
 DECISION_IMAGE_SIZE = (1152, 648)  # image given to Qwen for a decision
@@ -1939,18 +1955,139 @@ def parse_qwen_action(text: str) -> Optional[Action]:
 # 14. SCREEN OBSERVER
 # ============================================================
 
-def capture_screen(size=DECISION_IMAGE_SIZE) -> Optional[Image.Image]:
-    """Grab the screen and shrink it. A failed grab returns None instead of crashing."""
+def capture_screen(size=DECISION_IMAGE_SIZE,
+                   attempts: int = SCREEN_CAPTURE_ATTEMPTS) -> Optional[Image.Image]:
+    """Grab the screen and shrink it.
+
+    A failed grab returns None instead of crashing, but it is retried a few
+    times first because a single dropped capture would otherwise look like a
+    failed action to the verifier.
+    """
+    for attempt in range(max(1, attempts)):
+        try:
+            screenshot = ImageGrab.grab()
+            if screenshot is None:
+                raise RuntimeError("grab returned no image")
+            screenshot = screenshot.convert("RGB")
+            screenshot.thumbnail(size)
+            return screenshot
+        except Exception as error:
+            if attempt + 1 >= max(1, attempts):
+                log_event("ERROR", f"Screenshot failed after "
+                                   f"{max(1, attempts)} attempts: {redact(error)}")
+                return None
+            log_event("SCREEN", f"Screenshot attempt {attempt + 1} failed, retrying: "
+                                f"{redact(error)}")
+            time.sleep(0.3)
+    return None
+
+
+# ============================================================
+# 14b. SCREEN STATE MEMORY (Phase 3)
+# ============================================================
+# Screens are never kept in RAM. Each state is reduced to a short perceptual
+# signature, which is enough to tell "the screen is identical" from "the screen
+# moved on" and to detect the agent going round in circles.
+
+def screen_signature(image: Optional[Image.Image]) -> str:
+    """
+    A compact fingerprint of a screen.
+
+    Uses a 64 bit difference hash over a 9x8 grayscale grid: adjacent pixels
+    are compared, giving a signature that survives tiny rendering differences
+    such as a blinking cursor or a clock, while changing sharply when the
+    layout actually changes.
+
+    Average brightness is folded in as well. The hash alone cannot tell a flat
+    black screen from a flat white one, because every adjacent pair is equal in
+    both, so two completely different screens would otherwise look identical.
+    """
+    if image is None:
+        return "no-screen"
+
     try:
-        screenshot = ImageGrab.grab()
-        if screenshot is None:
-            return None
-        screenshot = screenshot.convert("RGB")
-        screenshot.thumbnail(size)
-        return screenshot
-    except Exception as error:
-        log_event("SCREEN", f"Screenshot failed: {error}")
-        return None
+        small = image.convert("L").resize((9, 8))
+        pixels = list(small.getdata())
+        bits = 0
+        for row in range(8):
+            for column in range(8):
+                left = pixels[row * 9 + column]
+                right = pixels[row * 9 + column + 1]
+                bits = (bits << 1) | (1 if left > right else 0)
+        brightness = sum(pixels) // len(pixels)
+        return f"{bits:016x}{brightness:02x}"
+    except Exception:
+        return "unreadable"
+
+
+def signature_distance(first: str, second: str) -> int:
+    """
+    How different two screens look: 0 means identical, larger means more
+    different. The range is 64 hash bits plus up to 31 brightness steps.
+    """
+    unusable = ("no-screen", "unreadable")
+    if not first or not second or first in unusable or second in unusable:
+        return 95
+    try:
+        hash_gap = bin(int(first[:16], 16) ^ int(second[:16], 16)).count("1")
+        brightness_gap = abs(int(first[16:18], 16) - int(second[16:18], 16)) // 8
+        return hash_gap + brightness_gap
+    except (ValueError, IndexError):
+        return 95
+
+
+def record_screen_state(state: "TaskState", image, action_name: str,
+                        verified: bool, changed: bool) -> str:
+    """Append the current screen to the bounded history and return its signature."""
+    signature = screen_signature(image)
+    state.screen_history.append(ScreenState(
+        signature=signature,
+        timestamp=time.time(),
+        subgoal=state.current_step,
+        action=action_name,
+        verified=verified,
+        changed=changed,
+    ))
+    return signature
+
+
+def repeated_screen_count(state: "TaskState", signature: str,
+                          tolerance: int = 3) -> int:
+    """How many of the recent states look like the given signature."""
+    if not state.screen_history:
+        return 0
+    count = 0
+    for entry in reversed(state.screen_history):
+        if signature_distance(entry.signature, signature) <= tolerance:
+            count += 1
+        else:
+            break
+    return count
+
+
+def screen_progress_note(state: "TaskState", signature: str) -> str:
+    """A short human note about whether the screen is moving forward."""
+    if not state.screen_history or len(state.screen_history) < 2:
+        return "first recorded screen"
+
+    previous = state.screen_history[-2]
+    distance = signature_distance(previous.signature, signature)
+
+    if distance <= 2:
+        return "the screen looks the same as the previous step"
+    if distance <= 8:
+        return "the screen changed slightly"
+    return "the screen changed substantially"
+
+
+def release_gpu_memory() -> None:
+    """Return cached GPU memory. The 4 GB card is tight, so this is called
+    after heavy work rather than leaving the allocator holding on to it."""
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def _probe(image):
@@ -2036,8 +2173,25 @@ def build_context_block(state: "TaskState") -> str:
         recent = state.failed_routes[-4:]
         lines.append("ROUTES THAT ALREADY FAILED: " + " || ".join(recent))
 
+    if state.recovery_history:
+        lines.append("RECOVERY SO FAR: " + " || ".join(state.recovery_history[-3:]))
+
     if state.cancelled_actions:
         lines.append("CANCELLED BY USER: " + " || ".join(state.cancelled_actions[-3:]))
+
+    current = state.current_subgoal
+    if current is not None and current.status == "ACTIVE":
+        lines.append(f"CURRENT STEP RECORD: attempt {current.attempts} of "
+                     f"{current.max_attempts}, recoveries {current.recovery_count}, "
+                     f"last action {current.last_action}, "
+                     f"elapsed {current.elapsed():.0f}s")
+
+    if state.errors:
+        lines.append("ERRORS SO FAR: " + " || ".join(state.errors[-3:]))
+
+    if state.screen_history:
+        lines.append(f"SCREEN MEMORY: {screen_progress_note(state, state.screen_history[-1].signature)}; "
+                     f"{len(state.screen_history)} recent state(s) recorded")
 
     if state.loop_warning:
         lines.append(state.loop_warning)
@@ -2066,6 +2220,14 @@ RULES:
 14. Verify with your own eyes that a search result, selection or file is really
     there before you treat that part of the task as finished.
 15. Never assume an action worked; the previous check tells you what happened.
+16. PREFER DIRECT ACTIONS OVER CLICKING. If a named application should be open,
+    use OPEN_APP instead of hunting for its icon. If a website should be shown,
+    use OPEN_URL, OPEN_URL_IN or BROWSER_SEARCH. Use NEWEST_FILE, LIST_FOLDER,
+    SEARCH_FILE_CONTENT and the other read-only actions when the user asks about
+    files, instead of reading names off the screen.
+17. Save coordinate clicking (CLICK, DOUBLE_CLICK, RIGHT_CLICK) for elements that
+    genuinely only exist on screen, such as a button inside an application.
+18. If a dialog is covering the screen, dismiss it before anything else.
 
 ANSWER FORMAT - copy this shape exactly:
 ACTION: <NAME>
@@ -2112,6 +2274,7 @@ def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Option
     if screenshot is None:
         return None
 
+    started = time.time()
     try:
         response = _generate_with_images(
             [screenshot],
@@ -2119,8 +2282,15 @@ def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Option
             max_new_tokens=96
         )
     except Exception as error:
-        log_event("QWEN", f"Screen decision failed: {redact(error)}")
+        log_event("ERROR", f"Screen decision failed: {redact(error)}")
         return None
+    finally:
+        release_gpu_memory()
+
+    elapsed = time.time() - started
+    if elapsed > DECISION_TIMEOUT_SECONDS:
+        log_event("ERROR", f"Decision call took {elapsed:.1f}s, over the "
+                           f"{DECISION_TIMEOUT_SECONDS:.0f}s budget.")
 
     log_banner(f"QWEN DECISION (step {state.total_actions + 1})")
     print(response)
@@ -2148,15 +2318,26 @@ You see TWO screenshots of this Windows machine.
 The first image is the screen BEFORE the last action.
 The second image is the screen right AFTER the last action.
 
-Judge only what the images prove.
-- The action succeeded only if the second image shows the expected effect.
-- The action failed if the expected effect is missing or something else happened.
-- STEP_COMPLETE is YES only if the CURRENT plan step is fully finished and
-  verified on screen, not merely started.
+Judge ONLY what the images prove. Never assume an action worked because it was
+sent. An application that was asked to open is only really open if you can see
+its window or its content in the second image.
 
-ANSWER FORMAT - exactly three lines:
+- RESULT is SUCCESS only if the second image shows the expected effect.
+- RESULT is FAILURE if the effect is missing, or something unexpected happened,
+  or a dialog is blocking the screen.
+- STEP_COMPLETE is YES only if the CURRENT plan step is fully finished and
+  visible on screen, not merely started.
+- TASK_COMPLETE is YES only if the WHOLE user request is now satisfied and
+  verified, with nothing left to do.
+- NEEDS is ACTION when the current step is not finished and the next thing is a
+  normal action, WAIT when the screen is still loading, RECOVERY when the screen
+  is stuck, blocked by a dialog, or a previous attempt clearly failed.
+
+ANSWER FORMAT - exactly five lines:
 RESULT: SUCCESS or RESULT: FAILURE
 STEP_COMPLETE: YES or STEP_COMPLETE: NO
+TASK_COMPLETE: YES or TASK_COMPLETE: NO
+NEEDS: ACTION or NEEDS: WAIT or NEEDS: RECOVERY
 REASON: one short sentence
 """
 
@@ -2179,52 +2360,82 @@ def build_verify_prompt(state: "TaskState", expected: str, action_label: str,
     )
 
 
+def _failed_verification(reason: str, changed: bool, needs: str = "ACTION") -> Dict[str, Any]:
+    """One place builds a failure result, so every failure looks the same."""
+    return {
+        "success": False,
+        "verified": False,
+        "step_complete": False,
+        "task_complete": False,
+        "needs": needs,
+        "reason": reason,
+        "next_route": "",
+    }
+
+
+def _successful_verification(reason: str, step_complete: bool,
+                             task_complete: bool, needs: str = "ACTION") -> Dict[str, Any]:
+    return {
+        "success": True,
+        "verified": True,
+        "step_complete": step_complete,
+        "task_complete": task_complete,
+        "needs": needs,
+        "reason": reason,
+        "next_route": "",
+    }
+
+
 def _parse_verify_response(response: str, changed: bool) -> Dict[str, Any]:
     """Read the verification answer, or fall back to the screen-change signal."""
     if not response:
-        return {
-            "success": bool(changed),
-            "verified": False,
-            "step_complete": False,
-            "reason": "Model gave no verification answer; used the screen-change signal.",
-            "next_route": "",
-        }
+        failed = _failed_verification(
+            "Model gave no verification answer; used the screen-change signal.",
+            changed)
+        failed["success"] = bool(changed)
+        return failed
 
     result_match = re.search(
-        r"RESULT\s*:\s*(SUCCESS|FAILURE|FAILED|SUCCESSFUL|OK|NO|FAILED)",
+        r"RESULT\s*:\s*(SUCCESS|FAILURE|FAILED|SUCCESSFUL|OK|NO)",
         response,
         re.IGNORECASE
     )
     reason_match = re.search(r"REASON\s*:\s*(.+)", response, re.IGNORECASE)
     route_match = re.search(r"NEXT_ROUTE\s*:\s*(.+)", response, re.IGNORECASE)
     step_match = re.search(
-        r"STEP_COMPLETE\s*:\s*(YES|NO|TRUE|FALSE)",
-        response,
-        re.IGNORECASE
-    )
+        r"STEP_COMPLETE\s*:\s*(YES|NO|TRUE|FALSE)", response, re.IGNORECASE)
+    task_match = re.search(
+        r"TASK_COMPLETE\s*:\s*(YES|NO|TRUE|FALSE)", response, re.IGNORECASE)
+    needs_match = re.search(
+        r"NEEDS\s*:\s*(ACTION|WAIT|RECOVERY|NONE)", response, re.IGNORECASE)
 
     reason = reason_match.group(1).strip() if reason_match else "No reason given."
     next_route = route_match.group(1).strip() if route_match else ""
     step_complete = bool(step_match) and step_match.group(1).upper() in ("YES", "TRUE")
+    task_complete = bool(task_match) and task_match.group(1).upper() in ("YES", "TRUE")
 
     if result_match:
         verdict = result_match.group(1).upper()
         success = verdict in ("SUCCESS", "SUCCESSFUL", "OK")
+        # When NEEDS is missing, a success simply needs the next action, and a
+        # failure needs recovery. Guessing 'recovery' for a success would push
+        # the engine into repairs it does not need.
+        needs = needs_match.group(1).upper() if needs_match else (
+            "ACTION" if success else "RECOVERY")
         return {
             "success": success,
             "verified": True,
-            "step_complete": step_complete,
+            "step_complete": step_complete and success,
+            "task_complete": task_complete and success,
+            "needs": needs,
             "reason": reason,
             "next_route": next_route,
         }
 
-    return {
-        "success": bool(changed),
-        "verified": False,
-        "step_complete": False,
-        "reason": "Unreadable verification answer; used the screen-change signal.",
-        "next_route": "",
-    }
+    failed = _failed_verification(
+        "Unreadable verification answer; used the screen-change signal.", changed)
+    failed["success"] = bool(changed)
+    return failed
 
 
 def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
@@ -2252,22 +2463,22 @@ def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
                 max_new_tokens=80,
             )
     except Exception as error:
-        log_event("QWEN", f"Verification failed: {redact(error)}")
-        return {
-            "success": bool(changed),
-            "verified": False,
-            "step_complete": False,
-            "reason": f"Verification call failed: {error}",
-            "next_route": "",
-        }
+        log_event("ERROR", f"Verification call failed: {redact(error)}")
+        failed = _failed_verification(
+            f"Verification call failed: {redact(error)}", changed)
+        return failed
+    finally:
+        release_gpu_memory()
 
     result = _parse_verify_response(response, changed)
 
     verdict = "SUCCESS" if result["success"] else "FAILURE"
     log_banner(f"VERIFY [{verdict}] {action_label}")
     print(f"Reason: {result['reason']}")
-    print(f"Plan step complete: {'yes' if result['step_complete'] else 'no'}")
-    print(f"Screen signal: {screen_change_note(before, after)}")
+    print(f"Plan step complete : {'yes' if result['step_complete'] else 'no'}")
+    print(f"Task complete      : {'yes' if result.get('task_complete') else 'no'}")
+    print(f"Next needs         : {result.get('needs', 'ACTION').lower()}")
+    print(f"Screen signal      : {screen_change_note(before, after)}")
     log_debug("VERIFY",
               f"raw verification answer: {response[:300]!r} "
               f"(screen delta {screen_change_score(before, after):.4f})")
@@ -2280,6 +2491,8 @@ The previous route FAILED. It was: {action_label}
 Reason it failed: {reason}
 What was expected: {expected}
 Hint from the failed attempt: {next_route}
+
+These automatic repairs were already tried and did not fix it: {tried}
 
 The screenshot is the screen right after the failure.
 Choose a DIFFERENT way to reach the same CURRENT plan step.
@@ -2295,7 +2508,7 @@ AVAILABLE ACTIONS:
 
 def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
                           expected: str, action_label: str,
-                          next_route: str) -> Optional[Action]:
+                          next_route: str, tried: str = "none") -> Optional[Action]:
     """Understand the screen again and propose an alternative route."""
     if screenshot is None:
         return None
@@ -2306,6 +2519,7 @@ def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
         .replace("{reason}", reason or "unknown")
         .replace("{expected}", expected or "not set")
         .replace("{next_route}", next_route or "no hint given")
+        .replace("{tried}", tried or "none")
         .replace("{actions}", render_action_list())
     )
 
@@ -2314,11 +2528,71 @@ def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
     except Exception as error:
         log_event("RECOVERY", f"Recovery question failed: {redact(error)}")
         return None
+    finally:
+        release_gpu_memory()
 
     log_banner("RECOVERY CHOICE")
     print(response)
 
     return parse_qwen_action(response)
+
+
+# ============================================================
+# 15b. AUTOMATIC RECOVERY STRATEGIES (Phase 3)
+# ============================================================
+# Before bothering the model with another question, the engine tries a short
+# ordered list of repairs that fix the most common Windows situations. These
+# are general strategies, not rules about any particular command: each one is
+# chosen from the failure context at run time.
+
+def recovery_candidates(state: "TaskState", failed: Action,
+                        already_tried: List[str]) -> List[Tuple[str, Action]]:
+    """
+    Build the automatic repair list for a failed action.
+
+    Cheap, safe and reversible repairs come first. Anything destructive or
+    sensitive is never produced here; those still go through confirmation.
+    """
+    candidates: List[Tuple[str, Action]] = []
+    tried = {item.lower() for item in already_tried}
+
+    def add(name: str, action: Action):
+        if name.lower() not in tried:
+            candidates.append((name, action))
+
+    # 1. A dialog or menu is very often blocking whatever should have happened.
+    add("press escape to dismiss a dialog", Action("PRESS", {"KEY": "escape"}))
+
+    # 2. Many failures are simply a slow interface.
+    add("wait for the interface to settle", Action("WAIT", {"SECONDS": 1.5}))
+
+    # 3. A stale page or a stuck view often recovers with a refresh.
+    add("refresh the current page", Action("REFRESH"))
+
+    # 4. Going back undoes a navigation mistake.
+    add("go back to the previous screen", Action("GO_BACK"))
+
+    # 5. Re-issue the failed action exactly once, but only when it is safe to
+    #    repeat and it is not something the user had to confirm.
+    spec = ACTION_SPECS.get(failed.name)
+    if (spec is not None and not spec.sensitive and not spec.control
+            and spec.expects_change and failed.name not in ("CLICK", "TYPE")):
+        add(f"retry {failed.name}", failed)
+
+    # 6. Bring a different window forward, which often escapes a dead end.
+    add("switch to another window", Action("SWITCH_WINDOW"))
+
+    # 7. For a failed application launch, the Start search is the general route.
+    if failed.name == "OPEN_APP" and failed.params.get("APP"):
+        app = failed.params["APP"]
+        add(f"find '{app}' through Windows Search",
+            Action("WINDOWS_SEARCH", {}))
+
+    return candidates
+
+
+def format_tried(tried: List[str]) -> str:
+    return ", ".join(tried[-4:]) if tried else "none"
 
 
 # ============================================================
@@ -2397,11 +2671,46 @@ class TaskStatus:
 
 @dataclass
 class Subgoal:
+    """Phase 3: one subgoal carries its own full execution record."""
     index: int
     instruction: str
     status: str = "PENDING"      # PENDING / ACTIVE / DONE / FAILED
     attempts: int = 0
     note: str = ""
+
+    expected_result: str = ""
+    max_attempts: int = MAX_STEPS_PER_SUBGOAL
+    last_action: str = "NONE"
+    last_action_result: str = ""
+    verification: Dict[str, Any] = field(default_factory=dict)
+    recovery_count: int = 0
+    recovery_log: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    started_at: float = 0.0
+    finished_at: float = 0.0
+
+    def elapsed(self) -> float:
+        if not self.started_at:
+            return 0.0
+        end = self.finished_at or time.time()
+        return max(0.0, end - self.started_at)
+
+    def describe_for_log(self) -> str:
+        return f"{self.index}. {self.instruction}"
+
+
+@dataclass
+class ScreenState:
+    """Phase 3 screen memory entry. Only a small hash is kept, never the image."""
+    signature: str
+    timestamp: float
+    subgoal: int = 0
+    action: str = "NONE"
+    verified: bool = False
+    changed: bool = True
+
+    def age(self) -> float:
+        return time.time() - self.timestamp
 
 
 @dataclass
@@ -2428,6 +2737,13 @@ class TaskState:
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
+    # Phase 3 additions.
+    screen_history: deque = field(default_factory=lambda: deque(maxlen=MAX_SCREEN_HISTORY))
+    recovery_history: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    completion_doubts: int = 0
+    timeouts: int = 0
+
     @property
     def current_subgoal(self) -> Optional[Subgoal]:
         for subgoal in self.plan:
@@ -2441,6 +2757,25 @@ class TaskState:
                 return subgoal
         return None
 
+    def pending_steps(self) -> List[Subgoal]:
+        return [subgoal for subgoal in self.plan
+                if subgoal.status in ("PENDING", "ACTIVE")]
+
+    def all_done(self) -> bool:
+        return bool(self.plan) and all(
+            subgoal.status == "DONE" for subgoal in self.plan
+        )
+
+    def elapsed(self) -> float:
+        end = self.finished_at or time.time()
+        return max(0.0, end - self.started_at)
+
+    def time_remaining(self) -> float:
+        return max(0.0, TASK_TIMEOUT_SECONDS - self.elapsed())
+
+    def timed_out(self) -> bool:
+        return self.elapsed() > TASK_TIMEOUT_SECONDS
+
     def verification_summary(self) -> str:
         if not self.last_verification:
             return "nothing verified yet"
@@ -2451,7 +2786,8 @@ class TaskState:
     def summary(self) -> str:
         return (
             f"status={self.status} step={self.current_step}/{len(self.plan)} "
-            f"actions={self.total_actions} retries={self.retry_count}"
+            f"actions={self.total_actions} retries={self.retry_count} "
+            f"elapsed={self.elapsed():.0f}s"
         )
 
 
@@ -2780,6 +3116,9 @@ class TaskEngine:
         self._no_change_count = 0
         self.loop_warnings = 0
         self._subgoal_limit = MAX_STEPS_PER_SUBGOAL
+        self._action_history: deque = deque(maxlen=8)
+        self._failed_verification_streak = 0
+        self._recovery_tried: List[str] = []
 
     # ---------- small helpers ----------
 
@@ -2793,11 +3132,51 @@ class TaskEngine:
         if self.state is not None:
             self.state.finished_at = time.time()
 
-    # ---------- loop detection ----------
+    def out_of_time(self) -> bool:
+        """True when the whole task has used its wall-clock budget."""
+        if self.state is None:
+            return False
+        if self.state.timed_out():
+            self.state.timeouts += 1
+            return True
+        return False
+
+    # ---------- Phase 3 progress reporting ----------
+
+    def log_step_start(self, subgoal: "Subgoal") -> None:
+        state = self.state
+        log_event("TASK", f"[STEP {subgoal.index}/{len(state.plan)}] "
+                          f"{subgoal.instruction}")
+        print(f"[STEP {subgoal.index}/{len(state.plan)}] {subgoal.instruction}",
+              flush=True)
+
+    def log_step_result(self, subgoal: "Subgoal", result: Dict[str, Any]) -> None:
+        if result.get("success"):
+            log_event("VERIFY", f"[STEP {subgoal.index}] SUCCESS")
+        else:
+            log_event("VERIFY", f"[STEP {subgoal.index}] FAILED - "
+                                f"{result.get('reason', 'unknown')}")
+
+    # ---------- Phase 3 loop detection ----------
+
+    def _detect_alternation(self) -> bool:
+        """Detect A-B-A-B cycling, which a same-action check can never catch."""
+        history = list(self._action_history)
+        window = MAX_ALTERNATION_LENGTH
+        if len(history) < window * 2:
+            return False
+
+        tail = history[-(window * 2):]
+        first_half, second_half = tail[:window], tail[window:]
+        if first_half == second_half and len(set(first_half)) > 1:
+            return True
+        return False
 
     def _record_progress(self, action: Action, changed: bool):
-        """Track repeated actions that produce no screen change."""
+        """Track repeated actions, repeated screens and cycling behaviour."""
         state = self.state
+
+        self._action_history.append(action.signature)
 
         if changed or not ACTION_SPECS[action.name].expects_change:
             self._no_change_signature = None
@@ -2813,9 +3192,8 @@ class TaskEngine:
 
         if self._no_change_count >= MAX_IDENTICAL_ACTIONS:
             self.loop_warnings += 1
-            log_event("RECOVERY",
-                      f"Loop detected: {action.signature} repeated "
-                      f"{self._no_change_count} times with no screen change.")
+            log_event("LOOP", f"same action repeated: {action.signature} "
+                              f"{self._no_change_count} times with no screen change")
             state.loop_warning = (
                 f"WARNING: you already tried {action.signature} "
                 f"{self._no_change_count} times and the screen never changed. "
@@ -2827,7 +3205,27 @@ class TaskEngine:
                 "once. If it does not work now, use a different route."
             )
 
+    def _check_screen_loop(self, signature: str) -> bool:
+        """True when the screen keeps coming back to the same state."""
+        state = self.state
+        repeats = repeated_screen_count(state, signature)
+
+        if repeats >= MAX_SAME_SCREEN_REPEATS:
+            self.loop_warnings += 1
+            log_event("LOOP", f"the screen returned to the same state "
+                              f"{repeats} times in a row")
+            state.loop_warning = (
+                "WARNING: the screen is not moving forward, it keeps returning to "
+                "the same state. Do not keep repeating the same action. Change "
+                "strategy, or report that the task cannot be completed."
+            )
+            return True
+        return False
+
     def _loop_detected(self) -> bool:
+        if self._detect_alternation():
+            log_event("LOOP", "the agent is alternating between the same actions")
+            return True
         return self._no_change_count >= MAX_IDENTICAL_ACTIONS
 
     # ---------- subgoal bookkeeping ----------
@@ -2845,9 +3243,12 @@ class TaskEngine:
             return False
 
         nxt.status = "ACTIVE"
+        nxt.started_at = time.time()
         state.current_step = nxt.index
         state.retry_count = 0
         state.loop_warning = ""
+        self._recovery_tried = []
+        self._failed_verification_streak = 0
         return True
 
     def _complete_subgoal(self, status: str, note: str):
@@ -2857,12 +3258,17 @@ class TaskEngine:
         if current is not None and current.status == "ACTIVE":
             current.status = status
             current.note = note
+            current.finished_at = time.time()
             if status == "DONE":
                 state.completed_steps.append(f"{current.index}. {current.instruction}")
+                log_event("TASK", f"[STEP {current.index}/{len(state.plan)}] DONE "
+                                  f"in {current.elapsed():.0f}s "
+                                  f"after {current.attempts} attempt(s)")
             else:
                 state.failed_steps.append(f"{current.index}. {current.instruction} ({note})")
-            log_event("TASK", f"Subgoal {current.index} {status}: {current.instruction}"
-                               + (f" - {note}" if note else ""))
+                log_event("TASK", f"[STEP {current.index}/{len(state.plan)}] FAILED "
+                                  f"- {note} (after {current.attempts} attempt(s), "
+                                  f"{current.recovery_count} recovery/recovery)")
 
         self._activate_next_subgoal()
 
@@ -2894,13 +3300,20 @@ class TaskEngine:
         outcome = execute_action(action.name, **action.executor_kwargs())
         elapsed = time.time() - started
 
+        if elapsed > ACTION_TIMEOUT_SECONDS:
+            # The action cannot be killed mid-flight, but the overrun is
+            # recorded and reported instead of passing unnoticed.
+            log_event("ERROR", f"{action.name} took {elapsed:.1f}s, over the "
+                               f"{ACTION_TIMEOUT_SECONDS:.0f}s budget")
+            self.state.errors.append(f"{action.name} was slow ({elapsed:.1f}s)")
+
         if outcome is False:
             log_event("EXECUTOR", f"{action.name} reported failure after {elapsed:.2f}s")
             return False, "the executor could not perform the action", ""
 
         if isinstance(outcome, str) and outcome:
             information = outcome
-            log_event("RESULT", outcome)
+            log_event("RESULT", information)
 
         log_event("EXECUTOR", f"{action.name} finished after {elapsed:.2f}s")
         return True, "", information
@@ -2908,6 +3321,9 @@ class TaskEngine:
     def _observe_after(self, action: Action, before) -> Tuple[Any, bool]:
         """Wait for the UI, then take the after-screenshot (adaptive waiting)."""
         spec = ACTION_SPECS[action.name]
+        # Launching something, or navigating, genuinely needs longer than a click.
+        patient = action.name in ("OPEN_APP", "OPEN_URL", "OPEN_URL_IN",
+                                  "BROWSER_SEARCH", "SEARCH_WEB", "SEARCH_WEB_ENGINE")
 
         self.sleep(POST_ACTION_SETTLE)
 
@@ -2928,30 +3344,50 @@ class TaskEngine:
                 after = retry_after
                 changed = screens_differ(before, after)
 
+        if patient and spec.expects_change and not changed:
+            # Still nothing. Applications and pages get one long final look.
+            log_event("SCREEN", f"{action.name} produced no change yet, "
+                                f"waiting {LAUNCH_SETTLE_SECONDS}s more")
+            self.sleep(LAUNCH_SETTLE_SECONDS)
+            final_after = capture_screen()
+            if final_after is not None:
+                after = final_after
+                changed = screens_differ(before, after)
+
         return after, changed
 
     def _perform_action(self, action: Action, before) -> Tuple[Dict[str, Any], bool]:
         """Execute one action and verify it. Never assumes success."""
         state = self.state
         spec = ACTION_SPECS[action.name]
+        current = state.current_subgoal
+
         state.total_actions += 1
         state.last_action = action.describe()
+        state.expected_result = render_expected(spec, action.params)
+
+        if current is not None:
+            current.attempts += 1
+            current.last_action = action.describe()
+            current.expected_result = state.expected_result
+            if not current.started_at:
+                current.started_at = time.time()
 
         ok, error, information = self._execute_action(action)
 
         if information:
             state.last_action_result = information
+            if current is not None:
+                current.last_action_result = information
 
         if not ok:
-            result = {
-                "success": False,
-                "verified": False,
-                "step_complete": False,
-                "reason": error,
-                "next_route": "",
-            }
+            result = _failed_verification(error, False, needs="RECOVERY")
+            if current is not None:
+                current.errors.append(error)
             log_event("VERIFY", f"[FAILURE] {action.describe()} - {error}")
             state.last_verification = result
+            if current is not None:
+                current.verification = result
             self._record_progress(action, False)
             return result, False
 
@@ -2970,16 +3406,27 @@ class TaskEngine:
                 changed
             )
         else:
-            result = {
-                "success": True,
-                "verified": False,
-                "step_complete": False,
-                "reason": "no visual result to check for this action",
-                "next_route": "",
-            }
+            result = _successful_verification(
+                "no visual result to check for this action", False, False)
+            result["verified"] = False
             log_event("VERIFY", f"[SKIPPED] {action.describe()} needs no screen check")
 
+        # Phase 3: remember the screen state, then look for a screen loop.
+        signature = record_screen_state(
+            state, after, action.describe(),
+            verified=bool(result.get("success")), changed=changed)
+        self._last_signature = signature
+
+        if result.get("success"):
+            self._failed_verification_streak = 0
+        else:
+            self._failed_verification_streak += 1
+            self._check_screen_loop(signature)
+
         state.last_verification = result
+        if current is not None:
+            current.verification = result
+            self.log_step_result(current, result)
         self._record_progress(action, changed)
         return result, changed
 
@@ -2998,6 +3445,7 @@ class TaskEngine:
                 return action
 
             log_event("QWEN", f"Unusable action output: {response[:160]}")
+            state.errors.append("the model produced an unusable action")
             response = ask_qwen_to_repair(state, screenshot, response)
             if response is None:
                 return None
@@ -3020,6 +3468,7 @@ class TaskEngine:
         state = self.state
         first_reason = result.get("reason", "unknown failure")
         identical_proposals = 0
+        current = state.current_subgoal
 
         while True:
             reason = result.get("reason", "unknown failure")
@@ -3034,7 +3483,7 @@ class TaskEngine:
 
             if self._loop_detected():
                 log_event("RECOVERY",
-                          f"Stopping recovery: the screen is looping on "
+                          f"Stopping recovery: the agent is stuck on "
                           f"{action.signature}.")
                 self._complete_subgoal("FAILED", first_reason)
                 return
@@ -3052,13 +3501,63 @@ class TaskEngine:
                       f"Attempt {state.retry_count}/{MAX_ACTION_RETRIES}: "
                       f"{action.signature} did not achieve the expected result ({reason})")
 
+            # ---- Phase 3 stage 1: cheap automatic repairs -------------------
+            # These need no extra model call, which on this hardware is the
+            # difference between recovering quickly and giving up.
+            automatic = recovery_candidates(state, action, self._recovery_tried)
+            recovered = False
+
+            for label, candidate in automatic[:MAX_RECOVERY_ATTEMPTS]:
+                if self.interrupted():
+                    return
+                if self.out_of_time():
+                    self._complete_subgoal(
+                        "FAILED", f"ran out of time while recovering: {first_reason}")
+                    return
+
+                log_event("RECOVERY", f"Automatic repair: {label}")
+                self._recovery_tried.append(label)
+                if current is not None:
+                    current.recovery_count += 1
+                    current.recovery_log.append(label)
+                state.recovery_history.append(label)
+
+                auto_result, _ = self._perform_action(candidate, after)
+
+                if auto_result["success"]:
+                    log_event("RECOVERY", f"Automatic repair worked: {label}")
+                    state.retry_count = 0
+                    # An automatic repair is housekeeping, not progress. Escape,
+                    # a refresh or a wait must never be allowed to declare the
+                    # subgoal finished, so STEP_COMPLETE is deliberately ignored
+                    # here and the ordinary decision loop decides the outcome.
+                    if auto_result.get("step_complete"):
+                        log_event("RECOVERY",
+                                  "The repair unstuck the screen, but the subgoal "
+                                  "still needs a real action before it counts as done.")
+                    return
+
+                log_event("RECOVERY", f"Automatic repair did not help: {label}")
+                after = self._last_screenshot
+
+                if self._loop_detected():
+                    log_event("RECOVERY", "The automatic repairs made no progress.")
+                    self._complete_subgoal(
+                        "FAILED",
+                        f"{first_reason}; automatic recovery made no progress")
+                    return
+
+            # ---- Phase 3 stage 2: ask the model for a different route -------
+            log_event("RECOVERY", "Automatic repairs exhausted. "
+                                  "Asking the model for a different route.")
             recovery_action = ask_qwen_for_recovery(
                 state,
                 after,
                 reason,
                 expected,
                 action.describe(),
-                result.get("next_route", "")
+                result.get("next_route", ""),
+                format_tried(self._recovery_tried)
             )
 
             if recovery_action is None:
@@ -3087,13 +3586,8 @@ class TaskEngine:
                 log_event("RECOVERY",
                           "The model repeated the failed action. Rejected. "
                           "Asking again for a different route.")
-                result = {
-                    "success": False,
-                    "verified": True,
-                    "step_complete": False,
-                    "reason": "the model repeated the failed action",
-                    "next_route": result.get("next_route", ""),
-                }
+                result = _failed_verification(
+                    "the model repeated the failed action", False, needs="RECOVERY")
                 action = recovery_action
                 continue
 
@@ -3104,6 +3598,10 @@ class TaskEngine:
             log_event("RECOVERY",
                       f"Trying alternative: {recovery_action.describe()} "
                       f"(expected: {state.expected_result})")
+            if current is not None:
+                current.recovery_count += 1
+                current.recovery_log.append(recovery_action.signature)
+            state.recovery_history.append(f"model suggested {recovery_action.signature}")
 
             result, _ = self._perform_action(recovery_action, after)
 
@@ -3125,14 +3623,44 @@ class TaskEngine:
 
     # ---------- terminal states ----------
 
+    def _completion_evidence(self) -> Dict[str, Any]:
+        """
+        Phase 3: gather proof before believing a DONE.
+
+        A task is only complete when the subgoals are finished and the screen
+        agrees. Qwen saying DONE on its own is not accepted, because a small
+        model will happily stop early.
+        """
+        state = self.state
+        current = state.current_subgoal
+
+        last = state.last_verification or {}
+        verified_success = bool(last.get("success"))
+        task_complete_flag = bool(last.get("task_complete"))
+
+        return {
+            "all_subgoals_done": state.all_done(),
+            "no_failures": not [goal for goal in state.plan
+                                if goal.status == "FAILED"],
+            "last_verified": verified_success,
+            "model_says_task_complete": task_complete_flag,
+            "has_screen_evidence": bool(state.screen_history),
+            "unfinished": [goal.describe_for_log() for goal in state.pending_steps()],
+        }
+
     def _finish_done(self) -> bool:
+        """
+        Handle the model returning DONE.
+
+        If the evidence is weak the task keeps running for a bounded number of
+        extra cycles, because a premature DONE is the single most common way
+        for an agent to lie about success. The bound stops that becoming an
+        infinite loop in the other direction.
+        """
         state = self.state
         state.last_action = "DONE"
 
         failed = [goal for goal in state.plan if goal.status == "FAILED"]
-        unfinished = [goal for goal in state.plan
-                      if goal.status in ("PENDING", "ACTIVE")]
-
         if failed:
             state.status = TaskStatus.FAILED
             self._mark_running()
@@ -3141,23 +3669,75 @@ class TaskEngine:
                 log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
             return False
 
-        if unfinished:
+        evidence = self._completion_evidence()
+        strong = (evidence["all_subgoals_done"]
+                  and evidence["last_verified"]
+                  and evidence["has_screen_evidence"])
+
+        if not strong and state.completion_doubts < MAX_COMPLETION_DOUBTS:
+            state.completion_doubts += 1
+            current = state.current_subgoal
+            log_event("TASK",
+                      f"DONE was not accepted ({state.completion_doubts}/"
+                      f"{MAX_COMPLETION_DOUBTS}). Evidence: "
+                      f"subgoals_done={evidence['all_subgoals_done']} "
+                      f"last_verified={evidence['last_verified']} "
+                      f"screen_evidence={evidence['has_screen_evidence']}")
+            if evidence["unfinished"]:
+                log_event("TASK", "Still unverified: " + " | ".join(evidence["unfinished"]))
+            state.loop_warning = (
+                "You said DONE but the work is not verified. Check the screen, "
+                "finish what is left, or report honestly that it cannot be done."
+            )
+            state.last_verification = _failed_verification(
+                "DONE was claimed before the work was verified",
+                evidence["last_verified"], needs="ACTION")
+            return False
+
+        if evidence["unfinished"]:
             log_event("TASK", "NOTE: the model reported the goal complete with these "
                               "plan steps not explicitly finished: "
-                              + ", ".join(goal.instruction for goal in unfinished))
+                              + " | ".join(evidence["unfinished"]))
 
         state.status = TaskStatus.COMPLETED
         self._mark_running()
-        log_event("TASK", f"COMPLETED in {state.total_actions} action(s) - goal: {state.goal}")
+        log_event("TASK", f"COMPLETED in {state.total_actions} action(s), "
+                          f"{state.elapsed():.0f}s - goal: {state.goal}")
         return True
 
     def _finish_interrupted(self) -> bool:
         state = self.state
         state.status = TaskStatus.INTERRUPTED
         self._mark_running()
+        current = state.current_subgoal
+        if current is not None and current.status == "ACTIVE":
+            current.finished_at = time.time()
+            current.note = "interrupted before it was verified"
         log_event("TASK", f"INTERRUPTED at step {state.current_step}/{len(state.plan)} "
                           f"after {state.total_actions} action(s). "
                           "Remaining steps were discarded.")
+        return False
+
+    def _finish_timeout(self) -> bool:
+        state = self.state
+        state.status = TaskStatus.FAILED
+        self._mark_running()
+
+        for subgoal in state.plan:
+            if subgoal.status == "ACTIVE":
+                subgoal.status = "FAILED"
+                subgoal.note = "the task ran out of time"
+                subgoal.finished_at = time.time()
+                state.failed_steps.append(
+                    f"{subgoal.index}. {subgoal.instruction} (timed out)")
+            elif subgoal.status == "PENDING":
+                state.failed_steps.append(
+                    f"{subgoal.index}. {subgoal.instruction} (never reached)")
+
+        log_event("TASK", f"FAILED - the task exceeded its time budget of "
+                          f"{TASK_TIMEOUT_SECONDS}s after {state.total_actions} "
+                          f"action(s). {len(state.completed_steps)} of "
+                          f"{len(state.plan)} step(s) had been verified.")
         return False
 
     def _finish_from_subgoals(self) -> bool:
@@ -3242,10 +3822,14 @@ class TaskEngine:
         state.status = TaskStatus.EXECUTING
 
         consecutive_waits = 0
+        logged_step = None
 
         for step in range(1, MAX_AGENT_STEPS + 1):
             if self.interrupted():
                 return self._finish_interrupted()
+
+            if self.out_of_time():
+                return self._finish_timeout()
 
             current = state.current_subgoal
             if current is None or current.status != "ACTIVE":
@@ -3257,14 +3841,19 @@ class TaskEngine:
                 self._complete_subgoal("FAILED", "step limit for this subgoal")
                 continue
 
-            current.attempts += 1
+            # Announce each subgoal once, in the readable progress format.
+            if logged_step != current.index:
+                logged_step = current.index
+                self.log_step_start(current)
+
             log_banner(f"STEP {step}/{MAX_AGENT_STEPS} | subgoal "
                        f"{current.index}/{len(state.plan)} | {state.summary()}")
 
             screenshot = capture_screen()
             if screenshot is None:
                 state.status = TaskStatus.WAITING
-                log_event("SCREEN", "Screenshot unavailable. Retrying after a pause.")
+                state.errors.append("a screenshot could not be captured")
+                log_event("ERROR", "Screenshot unavailable. Retrying after a pause.")
                 if not self.sleep(1.5):
                     return self._finish_interrupted()
                 continue
@@ -3291,11 +3880,25 @@ class TaskEngine:
             state.last_action_result = ""
 
             if action.name == "DONE":
-                return self._finish_done()
+                if self._finish_done():
+                    return True
+                # The engine refused an unverified DONE; keep working.
+                state.last_action_result = ""
+                continue
 
             if action.name == "STEP_DONE":
-                log_event("TASK", f"Model marked subgoal {current.index} complete.")
-                self._complete_subgoal("DONE", "model reported the step complete")
+                # Trust STEP_DONE only when the last check actually passed.
+                if state.last_verification.get("success"):
+                    log_event("TASK", f"Model marked subgoal {current.index} complete.")
+                    self._complete_subgoal("DONE", "verified on screen")
+                    consecutive_waits = 0
+                else:
+                    log_event("TASK", f"STEP_DONE ignored for subgoal "
+                                      f"{current.index}: nothing was verified yet.")
+                    state.loop_warning = (
+                        "You cannot mark a step finished while the last check did "
+                        "not succeed. Finish it, or report that it is not possible."
+                    )
                 continue
 
             if action.name == "WAIT":
@@ -3320,10 +3923,6 @@ class TaskEngine:
                 continue
 
             consecutive_waits = 0
-
-            state.expected_result = render_expected(
-                ACTION_SPECS[action.name], action.params
-            )
             state.status = TaskStatus.EXECUTING
 
             result, _ = self._perform_action(action, before)
@@ -3332,27 +3931,28 @@ class TaskEngine:
                 return self._finish_interrupted()
 
             if result["success"]:
-                # Spec rule 9: the same action repeated with no screen change is
-                # a loop, even when the model claims the action worked. Stop
-                # repeating, reassess, and let recovery pick a different route.
+                # The same action repeated with no screen change is a loop, even
+                # when the model claims the action worked.
                 if self._loop_detected() and not result.get("step_complete"):
                     log_event("RECOVERY",
                               f"Verification passed but {action.signature} is looping "
                               "with no screen change. Treating it as not achieved.")
-                    result = {
-                        "success": False,
-                        "verified": True,
-                        "step_complete": False,
-                        "reason": "the same action was repeated with no screen change",
-                        "next_route": result.get("next_route", ""),
-                    }
+                    result = _failed_verification(
+                        "the same action was repeated with no screen change",
+                        True, needs="RECOVERY")
                     state.last_verification = result
                     self._handle_failure(action, before, self._last_screenshot, result)
                     continue
 
                 state.retry_count = 0
+
                 if result.get("step_complete"):
                     self._complete_subgoal("DONE", "verified on screen")
+                elif result.get("task_complete"):
+                    log_event("TASK", "The model reports the whole task is done "
+                                      "and the screen agrees.")
+                    if self._finish_done():
+                        return True
             else:
                 after = self._last_screenshot
                 self._handle_failure(action, before, after, result)
@@ -3741,6 +4341,147 @@ def run_self_test() -> int:
               f"{len(record_calls)} calls, bad lines {malformed}")
     except SyntaxError as error:
         check("doctor source parses", False, str(error))
+
+    # ---- Phase 3: screen state memory ----
+    black = Image.new("RGB", (400, 300), (0, 0, 0))
+    white = Image.new("RGB", (400, 300), (255, 255, 255))
+    signature_black = screen_signature(black)
+
+    check("signature is stable for the same screen",
+          signature_black == screen_signature(black.copy()))
+    check("signature is a short hex string",
+          len(signature_black) == 18 and all(
+              character in "0123456789abcdef" for character in signature_black),
+          signature_black)
+    check("different screens differ",
+          signature_distance(signature_black, screen_signature(white)) > 4,
+          f"{signature_black} vs {screen_signature(white)}")
+    check("identical screens are zero distance",
+          signature_distance(signature_black, signature_black) == 0)
+    check("a missing screen is fully distant",
+          signature_distance("no-screen", signature_black) == 95)
+    check("an unreadable signature is safe",
+          signature_distance("unreadable", signature_black) == 95)
+
+    memory = TaskState(command="memory")
+    memory.plan = [Subgoal(index=1, instruction="one")]
+    engine_for_memory = TaskEngine()
+    engine_for_memory.state = memory
+    for index in range(MAX_SCREEN_HISTORY + 8):
+        record_screen_state(memory, black if index % 2 else white,
+                            f"ACTION {index}", True, True)
+    check("screen history stays bounded",
+          len(memory.screen_history) == MAX_SCREEN_HISTORY,
+          str(len(memory.screen_history)))
+    last_signature = memory.screen_history[-1].signature
+    check("a repeated screen is counted",
+          repeated_screen_count(memory, last_signature) >= 1,
+          str(repeated_screen_count(memory, last_signature)))
+    opposite = screen_signature(white) if last_signature != screen_signature(white) \
+        else screen_signature(black)
+    check("a different screen is not counted as a repeat",
+          repeated_screen_count(memory, opposite) == 0,
+          str(repeated_screen_count(memory, opposite)))
+    check("a progress note is produced",
+          isinstance(screen_progress_note(memory, screen_signature(black)), str))
+
+    # ---- Phase 3: loop detection including alternation ----
+    alternator = TaskEngine()
+    alternator.state = TaskState(command="cycle")
+    alternator.state.plan = [Subgoal(index=1, instruction="one")]
+    action_one = Action("CLICK", {"X": 10, "Y": 10})
+    action_two = Action("CLICK", {"X": 400, "Y": 300})
+    for _ in range(4):
+        alternator._action_history.append(action_one.signature)
+        alternator._action_history.append(action_two.signature)
+    check("A-B-A-B alternation is detected", alternator._detect_alternation())
+    alternator._action_history.clear()
+    for _ in range(6):
+        alternator._action_history.append(action_one.signature)
+    check("one repeated action is not called alternation",
+          not alternator._detect_alternation())
+
+    # ---- Phase 3: automatic recovery strategies ----
+    recovery_state = TaskState(command="recover")
+    recovery_state.plan = [Subgoal(index=1, instruction="one")]
+    failed_open = Action("OPEN_APP", {"APP": "chrome"})
+    strategies = recovery_candidates(recovery_state, failed_open, [])
+    names = [label for label, _ in strategies]
+    check("escape is the first automatic repair",
+          bool(names) and "escape" in names[0], str(names))
+    check("waiting is offered", any("wait" in name for name in names))
+    check("refreshing is offered", any("refresh" in name for name in names))
+    check("going back is offered", any("go back" in name for name in names))
+    check("windows search is offered for a failed launch",
+          any("Windows Search" in name for name in names), str(names))
+    second_pass = recovery_candidates(recovery_state, failed_open, names)
+    check("already tried repairs are not repeated",
+          not ({label for label, _ in second_pass} & set(names)))
+    check("automatic repairs are never sensitive",
+          not [item for _, item in strategies if is_sensitive_action(item.name)])
+    check("automatic repairs never declare completion",
+          all(item.name not in ("DONE", "STEP_DONE") for _, item in strategies))
+    check("automatic repairs never run shell commands",
+          all(item.name != "RUN_COMMAND" for _, item in strategies))
+    check("the tried list is summarised", isinstance(format_tried(names), str))
+
+    # ---- Phase 3: verification protocol v2 ----
+    v2 = _parse_verify_response(
+        "RESULT: SUCCESS\nSTEP_COMPLETE: YES\nTASK_COMPLETE: YES\n"
+        "NEEDS: ACTION\nREASON: the page is showing results", True)
+    check("verification reads TASK_COMPLETE", v2["task_complete"] is True)
+    check("verification reads NEEDS", v2["needs"] == "ACTION")
+    contradiction = _parse_verify_response(
+        "RESULT: FAILURE\nSTEP_COMPLETE: YES\nTASK_COMPLETE: YES\n"
+        "NEEDS: RECOVERY\nREASON: blocked by a dialog", True)
+    check("a failure cannot claim completion",
+          contradiction["success"] is False
+          and contradiction["step_complete"] is False
+          and contradiction["task_complete"] is False)
+    check("needs defaults to action when nothing was read",
+          _parse_verify_response("RESULT: SUCCESS\nREASON: fine", True)["needs"]
+          == "ACTION")
+    check("the failure helper has the full shape",
+          {"success", "verified", "step_complete", "task_complete", "needs", "reason"}
+          <= set(_failed_verification("x", False)))
+    check("the success helper has the full shape",
+          {"success", "verified", "step_complete", "task_complete", "needs", "reason"}
+          <= set(_successful_verification("x", True, False)))
+    check("the verify prompt asks for task completion",
+          "TASK_COMPLETE" in VERIFY_TAIL and "NEEDS" in VERIFY_TAIL)
+
+    # ---- Phase 3: per subgoal record and timing ----
+    goal = Subgoal(index=1, instruction="do the thing")
+    for field_name in ("status", "expected_result", "attempts", "max_attempts",
+                       "last_action", "last_action_result", "verification",
+                       "recovery_count", "recovery_log", "errors",
+                       "started_at", "finished_at"):
+        check(f"a subgoal tracks {field_name}", hasattr(goal, field_name))
+    check("a subgoal starts with no elapsed time", goal.elapsed() == 0.0)
+    check("a subgoal's elapsed time grows once started",
+          Subgoal(1, "x", started_at=time.time() - 5).elapsed() >= 4.5)
+
+    timed = TaskState(command="timeout")
+    check("a fresh task is inside its budget", not timed.timed_out())
+    check("a fresh task has time left", timed.time_remaining() > 0)
+    timed.started_at = time.time() - (TASK_TIMEOUT_SECONDS + 10)
+    check("an old task is out of time", timed.timed_out())
+    check("an old task has no time left", timed.time_remaining() == 0)
+    check("all_done is false for an empty plan",
+          TaskState(command="c").all_done() is False)
+
+    # ---- Phase 3: timeouts and memory limits ----
+    for name in ("TASK_TIMEOUT_SECONDS", "DECISION_TIMEOUT_SECONDS",
+                 "VERIFY_TIMEOUT_SECONDS", "RECOVERY_TIMEOUT_SECONDS",
+                 "ACTION_TIMEOUT_SECONDS", "LAUNCH_SETTLE_SECONDS",
+                 "MAX_RECOVERY_ATTEMPTS", "MAX_SCREEN_HISTORY",
+                 "MAX_SAME_SCREEN_REPEATS", "MAX_COMPLETION_DOUBTS"):
+        value = globals().get(name)
+        check(f"{name} is configured",
+              isinstance(value, (int, float)) and value > 0, str(value))
+    check("gpu memory can be released", callable(release_gpu_memory))
+    release_gpu_memory()
+    check("releasing gpu memory twice is safe", release_gpu_memory() is None)
 
     print("=" * 46)
     if failures:
