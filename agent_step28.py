@@ -3703,6 +3703,45 @@ def run_self_test() -> int:
     check("task transcript written to disk",
           any("calculator" in name for name in task_files), str(task_files[-3:]))
 
+    # 15. the environment check command is wired and self consistent
+    import inspect as _inspect2
+    check("doctor command exists", callable(run_doctor))
+    doctor_source = _inspect2.getsource(run_doctor)
+    check("doctor does not load the vision model",
+          "load_vision_model" not in doctor_source)
+    check("doctor reports the credential",
+          "describe_gemini_credential" in doctor_source)
+    check("doctor makes a live Gemini call",
+          "generate_content" in doctor_source)
+    check("doctor separates auth, model and network faults",
+          "credential rejected" in doctor_source
+          and "was not found" in doctor_source
+          and "disconnected" in doctor_source)
+
+    # run_doctor's local helper takes exactly three arguments, and a missing one
+    # crashed the whole command once, so the call sites are checked with the
+    # ast module, which counts arguments correctly across line breaks.
+    helper = re.search(r"def record\(name, ok, detail\):", doctor_source)
+    check("doctor helper takes three arguments", helper is not None)
+
+    import ast as _ast
+    try:
+        tree = _ast.parse(doctor_source)
+        record_calls = [
+            node for node in _ast.walk(tree)
+            if isinstance(node, _ast.Call)
+            and isinstance(node.func, _ast.Name) and node.func.id == "record"
+        ]
+        malformed = [
+            node.lineno for node in record_calls
+            if len(node.args) + len(node.keywords) != 3
+        ]
+        check("every doctor check passes all three arguments",
+              len(record_calls) >= 7 and not malformed,
+              f"{len(record_calls)} calls, bad lines {malformed}")
+    except SyntaxError as error:
+        check("doctor source parses", False, str(error))
+
     print("=" * 46)
     if failures:
         print(f"{len(failures)} check(s) failed: {failures}")
@@ -3715,6 +3754,111 @@ def run_self_test() -> int:
 # ============================================================
 # 22. MAIN LOOP
 # ============================================================
+
+def run_doctor() -> int:
+    """
+    Check the environment without starting the voice loop.
+
+    Answers, in one command: is the Gemini credential usable, will the local
+    model load, can the global hotkeys be registered, is the microphone there.
+    """
+    init_logging()
+    log_banner("ENVIRONMENT CHECK")
+    results = []
+
+    def record(name, ok, detail):
+        results.append(ok)
+        print(f"[{'OK  ' if ok else 'FAIL'}] {name}: {detail}", flush=True)
+
+    # --- Gemini credential ---
+    print()
+    print("--- Gemini ---")
+    record("credential present", gemini_client is not None,
+           "client built" if gemini_client is not None
+           else "google-genai could not be imported")
+    record("credential shape", True, describe_gemini_credential())
+
+    if gemini_client is not None:
+        try:
+            response = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents="Reply with the single word: ready",
+            )
+            text = (response.text or "").strip()
+            record("live Gemini call", bool(text),
+                   f"model {GEMINI_MODEL} answered: {text[:40]!r}")
+        except Exception as error:
+            message = str(error)
+            if is_auth_error(error):
+                record("live Gemini call", False,
+                       f"credential rejected. {describe_gemini_credential()}")
+            elif "404" in message or "not found" in message.lower():
+                record("live Gemini call", False,
+                       f"model '{GEMINI_MODEL}' was not found. Check GEMINI_MODEL.")
+            elif "disconnected" in message.lower() or "remoteprotocol" in message.lower():
+                record("live Gemini call", False,
+                       "the server closed the connection without answering. This is "
+                       "a network path problem (proxy, firewall or VPN), not a "
+                       f"code problem. Credential: {describe_gemini_credential()}")
+            else:
+                record("live Gemini call", False, f"{type(error).__name__}: {message[:120]}")
+
+    # --- local model ---
+    print()
+    print("--- local vision model ---")
+    record("model path exists", os.path.isdir(MODEL),
+           MODEL if os.path.isdir(MODEL) else f"missing: {MODEL}")
+    try:
+        import bitsandbytes  # noqa: F401
+        record("bitsandbytes", True, "available for 4-bit loading")
+    except Exception as error:
+        record("bitsandbytes", False, str(error)[:80])
+
+    # --- hotkeys ---
+    print()
+    print("--- global hotkeys ---")
+    try:
+        from agent_hotkeys import GlobalHotkeys, MOD_CONTROL, VK_F8, VK_F9
+        probe = GlobalHotkeys(
+            [("F8", 0, VK_F8, lambda label: None),
+             ("F9", 0, VK_F9, lambda label: None),
+             ("F8", MOD_CONTROL, VK_F8, lambda label: None)],
+            on_error=lambda message: record("hotkey conflict", False, message),
+        )
+        active = probe.start()
+        probe.stop()
+        record("F8 / F9 / Ctrl+F8", len(active) == 3,
+               ", ".join(active) if active else "none could be registered")
+    except Exception as error:
+        record("hotkeys", False, f"{type(error).__name__}: {error}"[:120])
+
+    # --- microphone ---
+    print()
+    print("--- microphone ---")
+    try:
+        import speech_recognition as recognizer_module
+        with recognizer_module.Microphone() as source:
+            record("microphone", True, "input device opened successfully")
+    except Exception as error:
+        record("microphone", False, f"{type(error).__name__}: {error}"[:120])
+
+    # --- display ---
+    print()
+    print("--- display ---")
+    width, height = pyautogui.size()
+    record("screen size", width > 0 and height > 0, f"{width}x{height}")
+
+    passed = sum(1 for value in results if value)
+    print()
+    print("=" * 46)
+    print(f"{passed} of {len(results)} checks passed.")
+    if passed == len(results):
+        print("The agent is ready to run.")
+    else:
+        print("Fix the failing item above before running the agent.")
+    print("=" * 46)
+    return 0 if passed == len(results) else 1
+
 
 def main() -> int:
     init_logging()
@@ -3788,6 +3932,9 @@ if __name__ == "__main__":
 
     if "--selftest" in sys.argv:
         sys.exit(run_self_test())
+
+    if "--check" in sys.argv or "--doctor" in sys.argv:
+        sys.exit(run_doctor())
 
     try:
         sys.exit(main())
