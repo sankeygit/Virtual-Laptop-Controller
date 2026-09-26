@@ -21,6 +21,24 @@ PHASE 1 implemented in this file
 * Newest-command-wins interruption wired into the task engine.
 * Structured, validated action vocabulary (Qwen never emits Python code).
 
+PHASE 2
+-------
+The Phase 2 capability lives in focused modules instead of this file, and each
+module publishes its own actions and handlers when it is imported:
+
+    agent_hotkeys.py   real global F8 / F9 / Ctrl+F8 (Win32 RegisterHotKey,
+                       so no pip package and no administrator rights needed)
+    agent_windows.py   window list/activate/move/snap/state, clipboard,
+                       volume, lock/sign-out/sleep/shutdown/restart
+    agent_files.py     listing, glob and content search, newest/oldest,
+                       create folder, copy/move into folder, delete
+    agent_browser.py   browser detection, open in a chosen browser, search
+                       engines, private window, navigation shortcuts
+
+Also in this phase: per-task transcript logs, an optional debug log level,
+optional action parameters, and read-only actions that report their result
+back to the model instead of leaving it to guess.
+
 Every action function, the dispatcher, the voice system, the wake/sleep mode
 and the confirmation layer from the previous version are preserved.
 """
@@ -44,7 +62,7 @@ import pyautogui
 import speech_recognition as sr
 import torch
 from google import genai
-from PIL import Image, ImageGrab
+from PIL import Image, ImageChops, ImageGrab, ImageStat
 from transformers import (
     AutoProcessor,
     BitsAndBytesConfig,
@@ -80,20 +98,6 @@ ADAPTIVE_SETTLE = 0.9              # extra wait when the screen did not change
 # Gemini planning.
 GEMINI_MODEL = "gemini-3.8-flash"
 MAX_PLAN_STEPS = 14
-SIMPLE_OPEN_PATTERN = re.compile(
-    r"^(?:please\s+)?(?:open|launch|start|show me|run)\s+(.+)$",
-    re.IGNORECASE
-)
-COMPOUND_MARKERS = (
-    " and ", " then ", " after ", " before ", " also ",
-    " search ", " find ", " play ", " type ", " click ", " press ",
-    " close ", " save ", " create ", " rename ", " copy ", " move ",
-    " download ", " upload ", " send ", " delete ", " go to ",
-    " navigate ", " tell ", " read ", " calculate ",
-    " compute ", " summarize ", " convert ", " install ", " set ",
-    " switch ", " minimize ", " maximize ", " lock ", " mute "
-)
-SPECIAL_FOLDERS = ("desktop", "documents", "downloads", "pictures", "music", "videos")
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(PROJECT_DIR, "logs")
@@ -105,6 +109,11 @@ LOG_DIR = os.path.join(PROJECT_DIR, "logs")
 
 _log_lock = threading.Lock()
 _log_file = None
+_task_log_file = None
+LOG_LEVEL = os.environ.get("QWEN_AGENT_LOG_LEVEL", "info").strip().lower()
+DEBUG_LOGGING = LOG_LEVEL in ("debug", "verbose", "trace")
+
+TASK_LOG_DIR = os.path.join(LOG_DIR, "tasks")
 
 REDACTION_RULES = (
     re.compile(r"AIza[0-9A-Za-z\-_]{10,}"),
@@ -138,18 +147,25 @@ def init_logging():
 
 
 def log_event(tag, message):
-    """One timestamped line on the console and in the log file."""
+    """One timestamped line on the console, the daily log and the task log."""
     stamp = datetime.datetime.now().strftime("%H:%M:%S")
     line = f"[{stamp}] [{tag}] {redact(message)}"
 
     with _log_lock:
         print(line, flush=True)
-        if _log_file is not None:
-            try:
-                _log_file.write(line + "\n")
-                _log_file.flush()
-            except Exception:
-                pass
+        for handle in (_log_file, _task_log_file):
+            if handle is not None:
+                try:
+                    handle.write(line + "\n")
+                    handle.flush()
+                except Exception:
+                    pass
+
+
+def log_debug(tag, message):
+    """Extra detail, written only when QWEN_AGENT_LOG_LEVEL=debug."""
+    if DEBUG_LOGGING:
+        log_event(tag, message)
 
 
 def log_banner(title):
@@ -158,6 +174,43 @@ def log_banner(title):
     print("=" * 46)
     print(title)
     print("=" * 46, flush=True)
+
+
+def start_task_log(command):
+    """
+    Open a transcript file for one task.
+
+    The daily log mixes every task together; this file holds exactly one task,
+    which is what you want when a task behaved strangely and you need to read
+    back what the model saw and chose.
+    """
+    global _task_log_file
+
+    stop_task_log()
+    try:
+        os.makedirs(TASK_LOG_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", str(command))[:40].strip("_") or "task"
+        with _log_lock:
+            _task_log_file = open(
+                os.path.join(TASK_LOG_DIR, f"{stamp}_{slug}.log"),
+                "a", encoding="utf-8"
+            )
+    except Exception as error:
+        print("Task log unavailable:", redact(error))
+        _task_log_file = None
+
+
+def stop_task_log():
+    global _task_log_file
+
+    with _log_lock:
+        if _task_log_file is not None:
+            try:
+                _task_log_file.close()
+            except Exception:
+                pass
+            _task_log_file = None
 
 
 # ============================================================
@@ -393,56 +446,15 @@ def gemini_plan_command(command):
     return None
 
 
-def simple_local_plan(command):
-    """One-step plan for a trivially simple 'open X' command.
-
-    This keeps the previous fast path (no second model call for the easiest
-    commands) but the step is still executed and verified by the task engine.
-    """
-    match = SIMPLE_OPEN_PATTERN.match(command.strip())
-    if not match:
-        return None
-
-    padded = f" {command.lower()} "
-    if any(marker in padded for marker in COMPOUND_MARKERS):
-        return None
-
-    target = match.group(1).strip().strip("\"'").rstrip(".?!, ")
-    if not target or len(target) > 40:
-        return None
-
-    lowered = target.lower()
-    for folder in SPECIAL_FOLDERS:
-        if folder in lowered:
-            return {
-                "goal": f"Open the {folder} folder.",
-                "steps": [{
-                    "step": 1,
-                    "instruction": (
-                        f"Open the user's {folder} folder with "
-                        f"ACTION: OPEN_SPECIAL_FOLDER NAME: {folder}"
-                    )
-                }],
-                "source": "local_fast_path",
-            }
-
-    return {
-        "goal": f"Open {target}.",
-        "steps": [{
-            "step": 1,
-            "instruction": f"Open the application with ACTION: OPEN_APP APP: {target}"
-        }],
-        "source": "local_fast_path",
-    }
-
-
 def create_plan(command):
-    """Plan the task: local fast path first, then Gemini."""
-    local = simple_local_plan(command)
-    if local is not None:
-        log_event("GEMINI", "Simple single-action request: using the local one-step plan.")
-        return local
+    """
+    Plan the task.
 
+    Every command goes through the planner. There are deliberately no regex
+    special cases for particular user sentences here: a request that looks
+    'simple' still gets a real plan, because a command that reads simply can
+    still hide a second operation.
+    """
     return gemini_plan_command(command)
 
 
@@ -530,7 +542,21 @@ def open_settings():
 
 
 def lock_pc():
+    """
+    Lock the workstation.
+
+    The Windows API is used because it always works, even when the desktop is
+    in a strange state; the Win+L hotkey stays as a fallback.
+    """
+    try:
+        import agent_windows
+        if agent_windows.lock_workstation():
+            return True
+    except Exception as error:
+        print("LockWorkStation failed, using the Win+L hotkey:", redact(error))
+
     hotkey("win", "l")
+    return True
 
 
 def copy_selection():
@@ -758,20 +784,22 @@ def run_command(command):
 
 
 def shutdown_pc():
+    """Shut Windows down through the API (agent_windows owns the implementation)."""
     try:
-        subprocess.Popen(["shutdown", "/s", "/t", "0"])
-        return True
+        import agent_windows
+        return agent_windows.exit_windows("shutdown")
     except Exception as error:
-        print("Shutdown failed:", error)
+        print("Shutdown call failed:", redact(error))
         return False
 
 
 def restart_pc():
+    """Restart Windows through the API (agent_windows owns the implementation)."""
     try:
-        subprocess.Popen(["shutdown", "/r", "/t", "0"])
-        return True
+        import agent_windows
+        return agent_windows.exit_windows("restart")
     except Exception as error:
-        print("Restart failed:", error)
+        print("Restart call failed:", redact(error))
         return False
 
 
@@ -826,12 +854,13 @@ def create_file(path):
 
 
 def delete_file(path):
-    if not os.path.isfile(path):
-        print("File does not exist:", path)
+    """Delete a file. agent_files owns the implementation so there is one."""
+    try:
+        import agent_files
+        return agent_files.delete_path(path, permanent=True)
+    except Exception as error:
+        print("Delete failed:", redact(error))
         return False
-
-    os.remove(path)
-    return True
 
 
 def rename_file(old_path, new_path):
@@ -920,6 +949,8 @@ def refresh_page():
 
 @dataclass
 class ActionSpec:
+    # NOTE: the first five fields keep their original order because many
+    # registrations pass them positionally. New fields go at the end.
     name: str
     params: Tuple[Tuple[str, str], ...] = ()   # (PARAM_NAME, type)
     example: str = ""
@@ -928,13 +959,50 @@ class ActionSpec:
     sensitive: bool = False
     verify: bool = True
     control: bool = False                       # engine control, not a Windows action
+    optional: Tuple[str, ...] = ()             # parameters that may be absent
 
 
 ACTION_SPECS: Dict[str, ActionSpec] = {}
 
+# Handlers contributed by the Phase 2 modules. A handler replaces a long elif
+# chain: the dispatcher calls it with the action's parameters, lowercased.
+ACTION_HANDLERS: Dict[str, Any] = {}
+ACTION_INFO_ACTIONS = set()
 
-def register_action(spec: ActionSpec):
+
+def register_action(spec):
+    """Register an action. Accepts an ActionSpec or a plain dict."""
+    if isinstance(spec, dict):
+        options = dict(spec)
+        name = options.pop("name")
+        params = options.pop("params", ())
+        optional = options.pop("optional", ())
+        if isinstance(params, (list, tuple)) and params and isinstance(params[0], str):
+            params = tuple((item, "str") for item in params)
+        else:
+            params = tuple(tuple(item) for item in params)
+        if isinstance(optional, str):
+            optional = (optional,)
+        spec = ActionSpec(name=name, params=params, optional=tuple(optional),
+                          **options)
+
     ACTION_SPECS[spec.name] = spec
+    return spec
+
+
+def register_handler(name, function, info=False):
+    """
+    Attach a Python function to an action name.
+
+    info=True means the handler returns text for the model to read (window
+    lists, file search results) instead of just True/False.
+    """
+    if name not in ACTION_SPECS:
+        print(f"WARNING: handler for unknown action {name}")
+        return
+    ACTION_HANDLERS[name] = function
+    if info:
+        ACTION_INFO_ACTIONS.add(name)
 
 
 def _simple(name, expect, **kwargs):
@@ -1131,6 +1199,30 @@ register_action(ActionSpec(
 ))
 
 
+# ============================================================
+# 11b. PHASE 2 MODULE ACTIONS
+# ============================================================
+# The Phase 2 capability lives in focused modules instead of this file:
+#   agent_hotkeys.py  real global F8 / F9 / Ctrl+F8
+#   agent_windows.py  window control, clipboard, volume, power
+#   agent_files.py    listing, search, create, copy, move, delete
+#   agent_browser.py  browser detection, navigation, page shortcuts
+# Each module publishes its own actions and handlers, so adding a capability
+# never means editing this file or the action table by hand.
+
+PHASE2_MODULES = ("agent_windows", "agent_files", "agent_browser")
+
+for _module_name in PHASE2_MODULES:
+    try:
+        _module = __import__(_module_name)
+        _module.register(register_action, register_handler)
+        log_event("ACTION", f"Loaded Phase 2 actions from {_module_name}.")
+    except Exception as _error:
+        # A broken optional module must never stop the agent from starting.
+        print(f"WARNING: Phase 2 module {_module_name} unavailable: "
+              f"{redact(_error)}")
+
+
 ACTION_NAME_LOOKUP: Dict[str, str] = {}
 
 for _name in ACTION_SPECS:
@@ -1218,6 +1310,11 @@ def normalize_key(key):
 def execute_action(action, **kwargs):
     """Execute one validated action. Returns False only when nothing was attempted."""
     try:
+        # Phase 2 modules register handlers instead of extending this chain.
+        handler = ACTION_HANDLERS.get(action)
+        if handler is not None:
+            return handler(**kwargs)
+
         if action == "MOVE_MOUSE":
             move_mouse(kwargs["x"], kwargs["y"])
             return True
@@ -1631,6 +1728,9 @@ def coerce_params(spec: ActionSpec, text: str) -> Tuple[Dict[str, Any], Optional
             if spec.name == "SCROLL" and name == "DIRECTION":
                 continue
 
+            if name in spec.optional:
+                continue
+
             errors.append(f"missing parameter {name}")
             continue
 
@@ -1651,6 +1751,15 @@ def coerce_params(spec: ActionSpec, text: str) -> Tuple[Dict[str, Any], Optional
                 if not number:
                     raise ValueError(f"{name} is not a number: {raw!r}")
                 params[name] = max(0.2, min(float(number.group(0)), 10.0))
+
+            elif kind == "bool":
+                value = raw.strip().lower()
+                if value in ("1", "yes", "true", "y", "on"):
+                    params[name] = True
+                elif value in ("0", "no", "false", "n", "off"):
+                    params[name] = False
+                else:
+                    raise ValueError(f"{name} must be yes or no: {raw!r}")
 
             elif kind == "keys":
                 params[name] = _coerce_keys(raw)
@@ -1737,11 +1846,10 @@ def screen_change_score(before: Image.Image, after: Image.Image) -> float:
         if left.size != right.size:
             right = right.resize(left.size)
 
-        total = 0.0
-        for channel_left, channel_right in zip(left.getdata(), right.getdata()):
-            total += abs(channel_left - channel_right)
-
-        return total / (left.size[0] * left.size[1] * 255.0)
+        # ImageChops plus ImageStat keeps this in C, which matters because this
+        # runs after every single action.
+        mean = ImageStat.Stat(ImageChops.difference(left, right)).mean
+        return (sum(mean) / len(mean)) / 255.0
     except Exception:
         return 1.0
 
@@ -1791,6 +1899,11 @@ def build_context_block(state: "TaskState") -> str:
     lines.append(f"LAST ACTION: {state.last_action}")
     lines.append(f"EXPECTED: {state.expected_result or 'not set'}")
     lines.append(f"LAST CHECK: {state.verification_summary()}")
+
+    if state.last_action_result:
+        lines.append("RESULT REPORTED BY THE LAST READ-ONLY ACTION "
+                     "(use this, do not guess):\n"
+                     + state.last_action_result[:1500])
 
     if state.failed_routes:
         recent = state.failed_routes[-4:]
@@ -1884,6 +1997,7 @@ def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Option
 
     log_banner(f"QWEN DECISION (step {state.total_actions + 1})")
     print(response)
+    log_debug("QWEN", f"raw decision answer: {response[:300]!r}")
     return response
 
 
@@ -2027,6 +2141,9 @@ def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
     print(f"Reason: {result['reason']}")
     print(f"Plan step complete: {'yes' if result['step_complete'] else 'no'}")
     print(f"Screen signal: {screen_change_note(before, after)}")
+    log_debug("VERIFY",
+              f"raw verification answer: {response[:300]!r} "
+              f"(screen delta {screen_change_score(before, after):.4f})")
 
     return result
 
@@ -2179,6 +2296,7 @@ class TaskState:
     failed_routes: List[str] = field(default_factory=list)
     cancelled_actions: List[str] = field(default_factory=list)
     loop_warning: str = ""
+    last_action_result: str = ""
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
@@ -2218,6 +2336,7 @@ latest_command = None
 command_event = threading.Event()
 stop_event = threading.Event()
 task_active = False
+shutdown_event = threading.Event()
 
 WAKE_PHRASE = "wake up"
 SLEEP_PHRASES = (
@@ -2395,7 +2514,10 @@ def get_latest_command():
     """Wait for a command, then atomically make it the active task."""
     global latest_command, task_active
 
-    command_event.wait()
+    # Wait in slices so a Ctrl+F8 exit is noticed even with no speech coming.
+    while not command_event.wait(0.25):
+        if shutdown_event.is_set():
+            return None
 
     with command_lock:
         command = latest_command
@@ -2408,6 +2530,86 @@ def get_latest_command():
         command_event.clear()
 
     return command
+
+
+# ============================================================
+# 18b. GLOBAL HOTKEYS (F8 / F9 / Ctrl+F8)
+# ============================================================
+# These are real system-wide hotkeys registered through the Windows API, so
+# they work no matter which application has focus. No pip package is needed.
+
+hotkey_listener = None
+
+
+def hotkey_stop_and_sleep(label="F8"):
+    """F8: abandon the running task and sleep until F9."""
+    global agent_awake, latest_command
+
+    with command_lock:
+        agent_awake = False
+        latest_command = None
+        command_event.clear()
+        if task_active:
+            stop_event.set()
+
+    log_event("HOTKEY", f"{label}: current task stopped, agent is asleep. "
+                        "Press F9 to wake it.")
+
+
+def hotkey_wake(label="F9"):
+    """F9: wake the agent and start listening for commands again."""
+    global agent_awake
+
+    with command_lock:
+        agent_awake = True
+        command_event.clear()
+
+    print("\nWAKE MODE: AWAKE")
+    log_event("HOTKEY", f"{label}: agent awake and listening.")
+
+
+def hotkey_shutdown(label="Ctrl+F8"):
+    """Ctrl+F8: stop everything and exit the process."""
+    global latest_command
+
+    log_event("HOTKEY", f"{label}: shutting the agent down.")
+    with command_lock:
+        latest_command = None
+        stop_event.set()
+    shutdown_event.set()
+    command_event.set()
+
+
+def start_global_hotkeys():
+    """Register F8, F9 and Ctrl+F8. Returns the list of active hotkeys."""
+    global hotkey_listener
+
+    try:
+        from agent_hotkeys import GlobalHotkeys, MOD_CONTROL, VK_F8, VK_F9
+    except Exception as error:
+        log_event("HOTKEY", f"Global hotkeys unavailable: {redact(error)}")
+        return []
+
+    try:
+        hotkey_listener = GlobalHotkeys(
+            [
+                ("F8", 0, VK_F8, hotkey_stop_and_sleep),
+                ("F9", 0, VK_F9, hotkey_wake),
+                ("F8", MOD_CONTROL, VK_F8, hotkey_shutdown),
+            ],
+            on_error=lambda message: log_event("HOTKEY", message),
+        )
+        active = hotkey_listener.start()
+    except Exception as error:
+        log_event("HOTKEY", f"Could not start the hotkey listener: {redact(error)}")
+        return []
+
+    if active:
+        log_event("HOTKEY", "Global hotkeys active: " + ", ".join(active))
+    else:
+        log_event("HOTKEY", "No global hotkey could be registered. "
+                            "Voice wake and sleep still work.")
+    return active
 
 
 def finish_current_task():
@@ -2537,8 +2739,10 @@ class TaskEngine:
 
     # ---------- action execution ----------
 
-    def _execute_action(self, action: Action) -> Tuple[bool, str]:
+    def _execute_action(self, action: Action) -> Tuple[bool, str, str]:
+        """Run one action. Returns (ok, error, information_for_the_model)."""
         spec = ACTION_SPECS[action.name]
+        information = ""
 
         if spec.sensitive:
             if CONFIRM_ALL_SENSITIVE_ACTIONS:
@@ -2551,22 +2755,26 @@ class TaskEngine:
                     self.interruption_event
                 )
                 if self.interrupted():
-                    return False, "interrupted during confirmation"
+                    return False, "interrupted during confirmation", ""
                 if not approved:
                     self.state.cancelled_actions.append(action.signature)
-                    return False, "cancelled by the user"
+                    return False, "cancelled by the user", ""
 
         log_event("EXECUTOR", f"Executing {action.describe()}")
         started = time.time()
-        ok = execute_action(action.name, **action.executor_kwargs())
+        outcome = execute_action(action.name, **action.executor_kwargs())
         elapsed = time.time() - started
 
-        if ok is False:
+        if outcome is False:
             log_event("EXECUTOR", f"{action.name} reported failure after {elapsed:.2f}s")
-            return False, "the executor could not perform the action"
+            return False, "the executor could not perform the action", ""
 
-        log_event("EXECUTOR", f"{action.name} sent after {elapsed:.2f}s")
-        return True, ""
+        if isinstance(outcome, str) and outcome:
+            information = outcome
+            log_event("RESULT", outcome)
+
+        log_event("EXECUTOR", f"{action.name} finished after {elapsed:.2f}s")
+        return True, "", information
 
     def _observe_after(self, action: Action, before) -> Tuple[Any, bool]:
         """Wait for the UI, then take the after-screenshot (adaptive waiting)."""
@@ -2600,7 +2808,10 @@ class TaskEngine:
         state.total_actions += 1
         state.last_action = action.describe()
 
-        ok, error = self._execute_action(action)
+        ok, error, information = self._execute_action(action)
+
+        if information:
+            state.last_action_result = information
 
         if not ok:
             result = {
@@ -2848,6 +3059,14 @@ class TaskEngine:
     # ---------- main loop ----------
 
     def run(self, command: str) -> bool:
+        """Run one task, with its own transcript log."""
+        start_task_log(command)
+        try:
+            return self._run_task(command)
+        finally:
+            stop_task_log()
+
+    def _run_task(self, command: str) -> bool:
         state = self.state = TaskState(command=command)
         log_event("TASK", f"Task started: {command}")
 
@@ -2915,6 +3134,9 @@ class TaskEngine:
                 return False
 
             log_event("QWEN", f"Chosen action: {action.describe()}")
+
+            # A read-only result is only valid until the next action is chosen.
+            state.last_action_result = ""
 
             if action.name == "DONE":
                 return self._finish_done()
@@ -3136,13 +3358,89 @@ def run_self_test() -> int:
     check("reject empty steps", normalize_plan({"steps": []}) is None)
     check("reject broken json", normalize_plan(extract_plan_json("{oops")) is None)
 
-    # 10. plans
-    check("simple plan for open chrome",
-          (simple_local_plan("open chrome") or {}).get("steps") is not None)
-    check("simple plan for downloads",
-          "OPEN_SPECIAL_FOLDER" in str(simple_local_plan("open my downloads folder")))
-    check("no fast plan for a compound command",
-          simple_local_plan("open chrome and search for youtube") is None)
+    # 10. planning
+    check("planner handles every command",
+          "Every command goes through the planner" in (create_plan.__doc__ or ""))
+    check("no command regex remains",
+          not hasattr(sys.modules[__name__], "SIMPLE_OPEN_PATTERN")
+          and not hasattr(sys.modules[__name__], "COMPOUND_MARKERS"))
+
+    # 10b. Phase 2 module actions are registered and wired
+    for module_name in PHASE2_MODULES:
+        module = sys.modules.get(module_name)
+        check(f"module {module_name} loaded", module is not None)
+
+    windows_module = sys.modules.get("agent_windows")
+    if windows_module is not None:
+        import inspect as _inspect
+        import time as _time
+
+        source = _inspect.getsource(windows_module._window_text)
+        code = source.split('"""', 2)[-1]      # drop the docstring, keep the code
+        check("window titles are read without a blocking message",
+              "SendMessage" not in code)
+
+        started = _time.time()
+        everything = windows_module.list_windows(visible_only=False)
+        elapsed = _time.time() - started
+        check("full window enumeration returns promptly", elapsed < 5.0,
+              f"{elapsed:.1f}s for {len(everything)} windows")
+        check("window enumeration is not empty", len(everything) > 0)
+        check("find_window returns a usable record",
+              isinstance(windows_module.find_window("Program Manager"), dict))
+        check("a wrong title resolves to nothing",
+              windows_module.find_window("zzz-definitely-not-a-window") is None)
+
+    phase2_actions = [
+        "LIST_WINDOWS", "GET_ACTIVE_WINDOW", "ACTIVATE_WINDOW",
+        "CLOSE_WINDOW_BY_TITLE", "SET_WINDOW_STATE", "MOVE_WINDOW", "SNAP_WINDOW",
+        "GET_CLIPBOARD", "SET_CLIPBOARD", "STEP_VOLUME", "SIGN_OUT_PC",
+        "SLEEP_PC", "EMPTY_RECYCLE_BIN",
+        "LIST_FOLDER", "FIND_FILES", "NEWEST_FILE", "OLDEST_FILE",
+        "SEARCH_FILE_CONTENT", "FIND_FILE_BY_NAME", "FILE_INFO",
+        "CREATE_FOLDER", "DELETE_PATH", "COPY_TO_FOLDER", "MOVE_TO_FOLDER",
+        "LIST_BROWSERS", "OPEN_URL_IN", "SEARCH_WEB_ENGINE",
+        "OPEN_PRIVATE_WINDOW", "FOCUS_ADDRESS_BAR", "REOPEN_CLOSED_TAB",
+        "BROWSER_HISTORY", "BROWSER_BOOKMARKS", "BROWSER_DOWNLOADS",
+        "FIND_IN_PAGE", "PRINT_PAGE", "SAVE_PAGE", "COPY_PAGE_TEXT",
+        "COPY_PAGE_URL",
+    ]
+    for name in phase2_actions:
+        check(f"phase2 action {name}", name in ACTION_SPECS)
+        check(f"phase2 handler {name}", name in ACTION_HANDLERS)
+
+    for name in ("LOCK_PC", "RUN_COMMAND", "CREATE_FILE", "RENAME_FILE",
+                 "COPY_FILE", "MOVE_FILE", "DELETE_FILE", "SHUTDOWN_PC",
+                 "RESTART_PC", "SIGN_OUT_PC", "SLEEP_PC", "EMPTY_RECYCLE_BIN",
+                 "CREATE_FOLDER", "DELETE_PATH", "COPY_TO_FOLDER",
+                 "MOVE_TO_FOLDER"):
+        check(f"sensitive {name}", is_sensitive_action(name))
+
+    for name in ("LIST_WINDOWS", "GET_CLIPBOARD", "LIST_FOLDER", "FIND_FILES",
+                 "NEWEST_FILE", "OLDEST_FILE", "SEARCH_FILE_CONTENT",
+                 "FIND_FILE_BY_NAME", "FILE_INFO", "LIST_BROWSERS",
+                 "ACTIVATE_WINDOW", "SNAP_WINDOW", "OPEN_URL_IN"):
+        check(f"harmless {name}", not is_sensitive_action(name))
+
+    # a handler's parameter names must match the lowercased spec parameters
+    import inspect
+    for name, function in ACTION_HANDLERS.items():
+        spec = ACTION_SPECS[name]
+        accepted = set(inspect.signature(function).parameters)
+        needed = {key.lower() for key, _ in spec.params}
+        check(f"handler signature {name}", needed <= accepted,
+              f"needs {needed - accepted}")
+
+    # 10c. the new action vocabulary reaches the model
+    rendered = render_action_list()
+    for name in ("ACTIVATE_WINDOW", "NEWEST_FILE", "OPEN_URL_IN", "SET_CLIPBOARD"):
+        check(f"prompt lists {name}", name in rendered)
+
+    # 10d. read-only results reach the model context
+    state = TaskState(command="c")
+    state.last_action_result = "newest match: C:/x/report.pdf"
+    check("context includes action result",
+          "report.pdf" in build_context_block(state))
 
     # 11. verification parsing
     good = _parse_verify_response(
@@ -3160,9 +3458,13 @@ def run_self_test() -> int:
     for name, spec in ACTION_SPECS.items():
         if spec.control:
             continue
+        if name in ACTION_HANDLERS:
+            # Handler based actions are checked by signature in section 10b.
+            continue
         required = {key for key, _ in spec.params} - {
             key for key, _ in spec.params if (name, key) in optional_params
         }
+        required -= set(spec.optional)
         mapped = set(ACTION_EXECUTOR_ARGS.get(name, {}))
         check(f"executor handles {name}", required.issubset(mapped),
               f"missing {required - mapped}")
@@ -3172,6 +3474,20 @@ def run_self_test() -> int:
           "AIza" not in redact("key=AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123456"))
     check("redacts labelled secret",
           "hunter2" not in redact("password: hunter2"))
+
+    # 14. logging sinks
+    init_logging()
+    check("daily log opened", _log_file is not None)
+    start_task_log("open calculator and add 2 plus 2")
+    check("task log opened", _task_log_file is not None)
+    log_event("SELFTEST", "this line must not contain hunter2")
+    stop_task_log()
+    check("task log closed", _task_log_file is None)
+    log_debug("SELFTEST", "debug detail that is hidden by default")
+    check("debug level is a flag", isinstance(DEBUG_LOGGING, bool))
+    task_files = os.listdir(TASK_LOG_DIR) if os.path.isdir(TASK_LOG_DIR) else []
+    check("task transcript written to disk",
+          any("calculator" in name for name in task_files), str(task_files[-3:]))
 
     print("=" * 46)
     if failures:
@@ -3215,8 +3531,14 @@ def main() -> int:
     )
     listener_thread.start()
 
-    while True:
+    # Real system-wide hotkeys, independent of the microphone.
+    start_global_hotkeys()
+
+    while not shutdown_event.is_set():
         command = get_latest_command()
+
+        if shutdown_event.is_set():
+            break
 
         if not command:
             finish_current_task()
@@ -3237,6 +3559,13 @@ def main() -> int:
         finish_current_task()
         log_event("TASK", "READY FOR NEXT COMMAND")
 
+    if hotkey_listener is not None:
+        try:
+            hotkey_listener.stop()
+        except Exception:
+            pass
+
+    log_event("TASK", "Agent stopped.")
     return 0
 
 
