@@ -1,4 +1,4 @@
-﻿"""
+"""
 QWEN COMPUTER AGENT - agent_step28.py
 =====================================
 
