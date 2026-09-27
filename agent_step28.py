@@ -2520,145 +2520,29 @@ def wait_for_confirmation(action_description, interruption_event=None) -> bool:
 
 
 # ============================================================
-# 17. TASK STATE
 # ============================================================
-
-class TaskStatus:
-    IDLE = "IDLE"
-    PLANNING = "PLANNING"
-    EXECUTING = "EXECUTING"
-    VERIFYING = "VERIFYING"
-    RECOVERING = "RECOVERING"
-    WAITING = "WAITING"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    INTERRUPTED = "INTERRUPTED"
-
-
-@dataclass
-class Subgoal:
-    """Phase 3: one subgoal carries its own full execution record."""
-    index: int
-    instruction: str
-    status: str = "PENDING"      # PENDING / ACTIVE / DONE / FAILED
-    attempts: int = 0
-    note: str = ""
-
-    expected_result: str = ""
-    max_attempts: int = MAX_STEPS_PER_SUBGOAL
-    last_action: str = "NONE"
-    last_action_result: str = ""
-    verification: Dict[str, Any] = field(default_factory=dict)
-    recovery_count: int = 0
-    recovery_log: List[str] = field(default_factory=list)
-    errors: List[str] = field(default_factory=list)
-    started_at: float = 0.0
-    finished_at: float = 0.0
-
-    def elapsed(self) -> float:
-        if not self.started_at:
-            return 0.0
-        end = self.finished_at or time.time()
-        return max(0.0, end - self.started_at)
-
-    def describe_for_log(self) -> str:
-        return f"{self.index}. {self.instruction}"
-
-
-@dataclass
-class ScreenState:
-    """Phase 3 screen memory entry. Only a small hash is kept, never the image."""
-    signature: str
-    timestamp: float
-    subgoal: int = 0
-    action: str = "NONE"
-    verified: bool = False
-    changed: bool = True
-
-    def age(self) -> float:
-        return time.time() - self.timestamp
-
-
-@dataclass
-class TaskState:
-    command: str
-    goal: str = ""
-    plan: List[Subgoal] = field(default_factory=list)
-    current_step: int = 1
-    status: str = TaskStatus.IDLE
-
-    completed_steps: List[str] = field(default_factory=list)
-    failed_steps: List[str] = field(default_factory=list)
-    retry_count: int = 0
-    last_action: str = "NONE"
-    expected_result: str = ""
-    last_verification: Dict[str, Any] = field(default_factory=dict)
-    current_screen: Any = None
-    total_actions: int = 0
-    failed_routes: List[str] = field(default_factory=list)
-    cancelled_actions: List[str] = field(default_factory=list)
-    loop_warning: str = ""
-    last_action_result: str = ""
-    direct_mode: bool = False
-    started_at: float = field(default_factory=time.time)
-    finished_at: float = 0.0
-
-    # Phase 3 additions.
-    screen_history: deque = field(default_factory=lambda: deque(maxlen=MAX_SCREEN_HISTORY))
-    recovery_history: List[str] = field(default_factory=list)
-    errors: List[str] = field(default_factory=list)
-    completion_doubts: int = 0
-    timeouts: int = 0
-
-    @property
-    def current_subgoal(self) -> Optional[Subgoal]:
-        for subgoal in self.plan:
-            if subgoal.index == self.current_step:
-                return subgoal
-        return None
-
-    def next_pending(self) -> Optional[Subgoal]:
-        for subgoal in self.plan:
-            if subgoal.status == "PENDING":
-                return subgoal
-        return None
-
-    def pending_steps(self) -> List[Subgoal]:
-        return [subgoal for subgoal in self.plan
-                if subgoal.status in ("PENDING", "ACTIVE")]
-
-    def all_done(self) -> bool:
-        return bool(self.plan) and all(
-            subgoal.status == "DONE" for subgoal in self.plan
-        )
-
-    def elapsed(self) -> float:
-        end = self.finished_at or time.time()
-        return max(0.0, end - self.started_at)
-
-    def time_remaining(self) -> float:
-        return max(0.0, TASK_TIMEOUT_SECONDS - self.elapsed())
-
-    def timed_out(self) -> bool:
-        return self.elapsed() > TASK_TIMEOUT_SECONDS
-
-    def verification_summary(self) -> str:
-        if not self.last_verification:
-            return "nothing verified yet"
-        verdict = "success" if self.last_verification.get("success") else "failure"
-        reason = self.last_verification.get("reason", "")
-        return f"{verdict} - {reason}"
-
-    def summary(self) -> str:
-        return (
-            f"status={self.status} step={self.current_step}/{len(self.plan)} "
-            f"actions={self.total_actions} retries={self.retry_count} "
-            f"elapsed={self.elapsed():.0f}s"
-        )
-
-
+# 17. TASK STATE  (defined in agent_state.py)
 # ============================================================
-# 18. COMMAND MANAGER (voice) - NEWEST COMMAND WINS
+# The task data model lives in its own module: it is pure state and depends
+# on nothing here, so keeping it separate is what makes it readable. The
+# names are re-exported so every existing reference keeps working.
+from agent_state import (  # noqa: E402
+    ScreenState,
+    Subgoal,
+    TaskState,
+    TaskStatus,
+    configure as _configure_task_state,
+)
+
+# The dataclass defaults above were bound when this module was first
+# imported, so the new module has to be told the values this process
+# actually resolved rather than its own fallbacks.
+_configure_task_state(
+    max_steps_per_subgoal=MAX_STEPS_PER_SUBGOAL,
+    max_screen_history=MAX_SCREEN_HISTORY,
+    task_timeout_seconds=TASK_TIMEOUT_SECONDS,
+)
+
 # ============================================================
 
 command_lock = threading.Lock()
