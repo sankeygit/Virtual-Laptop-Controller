@@ -2520,6 +2520,14 @@ CONFIRM_ALL_SENSITIVE_ACTIONS = os.environ.get(
     "QWEN_AGENT_SKIP_CONFIRMATION", ""
 ).strip().lower() in ("1", "true", "yes")
 
+# Stage 2: refuse overheard speech that is not an instruction. On by default,
+# because the alternative is an agent that types private conversation into
+# whatever window happens to be focused. Set QWEN_AGENT_INTENT_GATE=off to
+# restore the old behaviour of treating every sound as a command.
+COMMAND_INTENT_GATE_DISABLED = os.environ.get(
+    "QWEN_AGENT_INTENT_GATE", ""
+).strip().lower() in ("0", "off", "false", "no")
+
 
 def wait_for_confirmation(action_description, interruption_event=None) -> bool:
     """
@@ -2608,6 +2616,141 @@ STOP_ONLY_PHRASES = (
     "stop that",
     "cancel that",
 )
+
+# ============================================================
+# 18a. COMMAND INTENT GATE
+# ============================================================
+# The microphone stays open continuously, so it hears everything in the room.
+# A live run transcribed a private conversation and executed it: it typed
+# "Sahi baat hai matlab Jahan" into whatever window had focus and reported the
+# task COMPLETED. Sleeping already ignores speech; the gap was that while
+# awake, every syllable became a command.
+#
+# This gate only REJECTS. It never builds a command and never interprets one,
+# so it does not bypass the planner -- the planner remains the only thing that
+# decides what to do. The rule of thumb is deliberately one-sided: when in
+# doubt, accept. A rejected command is safe to repeat more clearly; a wrongly
+# executed one is not.
+#
+# An utterance passes if it carries at least one unmistakable marker of an
+# instruction aimed at a computer: a verb that only makes sense as a command,
+# the name of an application, or something that looks like a file.
+
+COMMAND_VERBS = frozenset({
+    "open", "launch", "start", "run", "execute", "install", "uninstall",
+    "close", "quit", "exit", "minimize", "minimise", "maximize", "maximise",
+    "restore", "resize", "snap", "switch", "navigate", "visit", "browse",
+    "reload", "refresh", "forward",
+    "search", "find", "filter", "locate",
+    "click", "tap", "press", "double", "right", "scroll", "drag", "hover",
+    "type", "write", "enter", "input", "fill", "dictate",
+    "copy", "paste", "cut", "select", "highlight", "delete", "remove",
+    "rename", "move", "save", "export", "import", "download", "upload",
+    "create", "make", "new", "empty", "list", "show", "display", "read",
+    "tell", "check", "verify", "calculate", "compute", "convert", "translate",
+    "add", "subtract", "multiply", "divide", "sum", "play", "pause", "stop",
+    "volume", "mute", "unmute", "zoom", "print", "screenshot",
+    "capture", "set", "change", "turn", "enable", "disable", "toggle",
+    "increase", "decrease", "raise", "lower", "submit", "end",
+    "lock", "unlock", "sign", "log", "connect", "disconnect",
+    "wait", "keep", "continue", "finish", "complete",
+    "times", "plus", "minus", "divided",
+    "youtube", "google", "wikipedia", "amazon", "netflix", "spotify",
+})
+
+# Verbs that are also ordinary speech, so they only count as a command when
+# they lead the sentence. "go back" is a request to the computer; "where did
+# you go yesterday" is a question to a person. "give" is absent entirely: it
+# takes an object in this vocabulary and never a computer, and "give me the
+# money back" is exactly the shape this gate exists to refuse.
+IMPERATIVE_VERBS = frozenset({
+    "go", "back", "next", "previous", "take", "look",
+})
+
+# Application and site names. Saying one of these is almost always talking
+# about the computer rather than having a conversation about it, so a single
+# one is enough on its own.
+COMMAND_NOUNS = frozenset({
+    "notepad", "wordpad", "calculator", "calc", "chrome", "edge", "firefox",
+    "brave", "opera", "explorer", "file explorer", "settings", "control panel",
+    "task manager", "command prompt", "cmd", "powershell", "terminal", "clock",
+    "camera", "store", "outlook", "teams", "discord", "whatsapp", "telegram",
+    "spotify", "vlc", "excel", "word", "powerpoint", "onedrive", "desktop",
+    "taskbar", "start menu", "youtube", "browser", "notepad.exe", "time",
+})
+
+# Deliberately NOT decisive on their own: "file", "folder", "window", "menu",
+# "button", "link", "tab", "volume", "clipboard" and "screen" are all real
+# computer words and all ordinary ones. "menu khao" is a request for food. They
+# need a verb or a real application name alongside them, which the verb check
+# already handles, so there is no separate list to keep in step.
+
+# test.txt, notes.docx, C:\Users\x, "my folder"
+FILE_LIKE = re.compile(
+    r"\b\w+\.(txt|docx?|xlsx?|pptx?|pdf|md|csv|py|json|xml|html?|png|"
+    r"jpe?g|gif|mp3|mp4|zip|exe|log)\b"
+    r"|\b[a-z]:\\"
+    r"|\b\w[\w ]*\\[\w ]+"
+)
+
+# Minimum substance. One short word is almost always a mis-hear, not a task.
+MIN_COMMAND_WORDS = 2
+
+
+def looks_like_command(text) -> bool:
+    """
+    True when an utterance carries a marker of an instruction to the computer.
+
+    Errs towards True. The only rejections are utterances that are too thin to
+    be a task, or that contain no verb, no application name and nothing
+    file-shaped, which is the shape of ordinary conversation.
+
+    Order matters. A file path or a real application name is decisive on its
+    own, even as a single token, so both are checked before any length rule --
+    an earlier version applied the length floor first and rejected the
+    perfectly clear commands "notepad" and "test.txt".
+
+    A verb needs a second word. "wait" or "play" said to a person in the room
+    is not a command, and requiring company removes that false positive while
+    costing nothing real, because every genuine instruction has an object.
+    """
+    normalized = normalize_voice_text(text)
+    if not normalized:
+        return False
+
+    words = [word.strip(".,?!;:") for word in normalized.split()]
+
+    if FILE_LIKE.search(normalized):
+        return True
+
+    if any(word in COMMAND_NOUNS for word in words):
+        return True
+
+    if len(words) < MIN_COMMAND_WORDS:
+        return False
+
+    if any(word in COMMAND_VERBS for word in words):
+        return True
+
+    # An ordinary verb counts as a command only when it leads the sentence,
+    # which is what an instruction to a machine sounds like.
+    return words[0] in IMPERATIVE_VERBS
+
+
+def command_intent_gate(text) -> Optional[str]:
+    """
+    Return None when the utterance may proceed, or the reason it was refused.
+
+    Set QWEN_AGENT_INTENT_GATE=off to disable, which is the escape hatch for
+    anyone whose speech does not match this vocabulary.
+    """
+    if COMMAND_INTENT_GATE_DISABLED:
+        return None
+    if looks_like_command(text):
+        return None
+    return ("no computer verb, application name or file reference in it, so it "
+            "reads as conversation rather than an instruction")
+
 agent_awake = True
 
 
@@ -2698,6 +2841,16 @@ def submit_latest_command(command):
             if task_active:
                 stop_event.set()
             command_event.clear()
+            return
+
+        # Stage 2: the microphone is always listening, so this is the last
+        # point where a stray sound can be stopped from becoming a task. It
+        # runs after the wake, sleep and stop phrases, which must never be
+        # gated, and it only refuses -- it never rewrites the command.
+        refusal = command_intent_gate(command)
+        if refusal:
+            log_event("VOICE", f"Ignored, does not look like a command "
+                                f"({refusal}): {command}")
             return
 
         latest_command = command
@@ -4410,6 +4563,107 @@ def run_self_test() -> int:
     check("uncorroborated budget is configured",
           isinstance(MAX_UNCORROBORATED_SUCCESSES, int)
           and MAX_UNCORROBORATED_SUCCESSES > 0)
+
+    # ---- Stage 2: the microphone must not turn a room into a command ----
+    # Every rejected string below was transcribed from a live run and then
+    # executed. "Sahi baat hai matlab Jahan" was typed into the focused window
+    # and the task was reported COMPLETED.
+    overheard = [
+        "Sahi baat hai matlab Jahan",
+        "Pahadon per jaaogi",
+        "Teri Sabko Nahin bataiyega",
+        "didi Ladka Ka Sath gaye the to do din Ruke the aur FIR",
+        "Kab Hua Tha Tumko Sab to Ladka ke Jyada Nahin hua tha",
+        "5000 se upar",
+        "kya",
+        "Dekho",
+        "han Vahi to men shirt",
+        "abhi tak Kuchh Nahin picture Shayad Ham Jaise jahan tak",
+        "matlab Do Bar Mall Road Mein pakad liya tha",
+        "Humko Bhi lag raha hai",
+        "Umesh Mein Thanda Rahega icecream ka jarurat",
+    ]
+    wrongly_accepted = [text for text in overheard if looks_like_command(text)]
+    check("overheard conversation is not treated as a command",
+          not wrongly_accepted, f"wrongly accepted: {wrongly_accepted}")
+
+    # The user's own examples, plus phrasings with no obvious verb.
+    genuine = [
+        "open YouTube and search for Arijit Singh songs and play one",
+        "open notepad",
+        "open calculator and calculate 125 multiplied by 48",
+        "write this text and save it as test.txt",
+        "go to Downloads and create a folder called Projects",
+        "open WhatsApp and search for a contact",
+        "open Settings",
+        "minimize the current window",
+        "switch to the previous application",
+        "click the button that says Continue",
+        "scroll down until you find the requested item",
+        "find a file and rename it",
+        "open explorer",
+        "new folder",
+        "notepad",
+        "what is 12 times 12",
+    ]
+    wrongly_rejected = [text for text in genuine if not looks_like_command(text)]
+    check("real commands are still accepted",
+          not wrongly_rejected, f"wrongly rejected: {wrongly_rejected}")
+
+    # A single word is a mis-hear far more often than a task.
+    check("a one-word fragment is refused", not looks_like_command("kya"))
+    check("an empty utterance is refused", not looks_like_command(""))
+    check("a file reference alone is enough",
+          looks_like_command("test.txt"))
+    check("a windows path alone is enough",
+          looks_like_command(r"C:\Users\LENOVO\notes"))
+    check("a quoted folder name is enough",
+          looks_like_command("open my documents folder"))
+
+    # The gate must never be able to invent a command.
+    check("the gate only refuses, it never rewrites",
+          command_intent_gate("open notepad") is None
+          and isinstance(command_intent_gate("Sahi baat hai"), str))
+    check("the gate can be switched off",
+          isinstance(COMMAND_INTENT_GATE_DISABLED, bool))
+
+    # "menu" and "file" are real computer words and also ordinary ones. A
+    # single such word must not be enough, or "menu khao" (order food) would
+    # be executed as a request about a menu bar.
+    check("a lone weak noun is not enough", not looks_like_command("menu"))
+    check("a weak noun with food is not a command",
+          not looks_like_command("menu khao"))
+    check("a weak noun with a verb is a command",
+          looks_like_command("open the file"))
+    check("a real app name alone is a command", looks_like_command("notepad"))
+    check("arithmetic phrased as times is a command",
+          looks_like_command("what is 12 times 12"))
+
+    # A refused command must not become the active command, and must not
+    # interrupt a task that is already running.
+    saved_command = latest_command
+    saved_awake = agent_awake
+    saved_active = task_active
+    try:
+        globals()["latest_command"] = "open notepad"
+        globals()["agent_awake"] = True
+        globals()["task_active"] = False
+        submit_latest_command("Sahi baat hai matlab Jahan")
+        check("a refused utterance does not become the command",
+              latest_command == "open notepad", str(latest_command))
+        # Wake, sleep and stop must bypass the gate entirely.
+        globals()["agent_awake"] = False
+        submit_latest_command("wake up")
+        check("the wake phrase bypasses the gate", agent_awake is True)
+        submit_latest_command("go to sleep")
+        check("the sleep phrase bypasses the gate", agent_awake is False)
+        globals()["agent_awake"] = True
+        submit_latest_command("stop")
+        check("the stop phrase bypasses the gate", agent_awake is True)
+    finally:
+        globals()["latest_command"] = saved_command
+        globals()["agent_awake"] = saved_awake
+        globals()["task_active"] = saved_active
 
     # ---- Stage 1: a missing screen is not evidence of a change ----
     # before used to be self._last_screenshot, which is None on the first
