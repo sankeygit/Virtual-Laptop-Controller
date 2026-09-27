@@ -44,6 +44,7 @@ and the confirmation layer from the previous version are preserved.
 """
 
 import datetime
+import functools
 import json
 import os
 import re
@@ -1450,319 +1451,149 @@ def normalize_key(key):
     return KEY_ALIASES.get(key, key)
 
 
+def _void(function):
+    """
+    Register an action whose own return value is not meaningful.
+
+    Most primitives -- move, click, press a key -- either work or raise. The
+    old if/elif chain called them and then returned True unconditionally, and
+    this preserves that exactly: a function that returns None or False is
+    still reported as a completed action, and an exception still propagates.
+
+    functools.wraps matters here. Without it this wrapper's signature is just
+    (**kwargs), so inspect.signature reports the wrapper rather than the
+    action, and handler_signature_problems() cannot tell a correct
+    registration from a broken one. With it, signature() follows __wrapped__
+    and sees the real parameters.
+    """
+    @functools.wraps(function)
+    def handler(**kwargs):
+        function(**kwargs)
+        return True
+    return handler
+
+
+def _handle_press(key):
+    press_key(normalize_key(key))
+    return True
+
+
+def _handle_hotkey(keys):
+    hotkey(*keys)
+    return True
+
+
+def _handle_scroll(amount, direction=None):
+    # coerce_params already folds DIRECTION into AMOUNT, so `amount` is the
+    # real value. `direction` is accepted only so the signature covers every
+    # parameter the spec advertises.
+    scroll(amount)
+    return True
+
+
+def _handle_open_app(app):
+    # open_app's own parameter is app_name, but the spec advertises APP, so it
+    # cannot be registered directly: calling open_app(app=...) is a TypeError.
+    return bool(open_app(app))
+
+
+# --- core actions, registered against the functions above -------------------
+# Registering the function itself is the point: the definition is the single
+# source of truth, so renaming an action cannot drift away from its executor.
+register_handler("MOVE_MOUSE", _void(move_mouse))
+register_handler("CLICK", _void(click))
+register_handler("DOUBLE_CLICK", _void(double_click))
+register_handler("RIGHT_CLICK", _void(right_click))
+register_handler("DRAG", _void(drag))
+register_handler("TYPE", _void(type_text))
+register_handler("PRESS", _handle_press)
+register_handler("HOTKEY", _handle_hotkey)
+register_handler("SCROLL", _handle_scroll)
+register_handler("WAIT", _void(wait))
+
+# These return a real success flag, so it is passed straight through.
+register_handler("OPEN_APP", _handle_open_app)
+register_handler("SEARCH_WEB", search_web)
+register_handler("OPEN_SPECIAL_FOLDER", open_special_folder)
+register_handler("RUN_COMMAND", run_command)
+register_handler("OPEN_FOLDER", open_folder)
+register_handler("OPEN_FILE", open_file)
+register_handler("CREATE_FILE", create_file)
+register_handler("DELETE_FILE", delete_file)
+register_handler("RENAME_FILE", rename_file)
+register_handler("COPY_FILE", copy_file)
+register_handler("MOVE_FILE", move_file)
+register_handler("SHUTDOWN_PC", shutdown_pc)
+register_handler("RESTART_PC", restart_pc)
+
+# These were fire-and-forget in the chain, so they stay that way.
+register_handler("OPEN_URL", _void(open_url))
+register_handler("BROWSER_SEARCH", _void(browser_search))
+
+for _name, _function in (
+    ("SHOW_DESKTOP", show_desktop),
+    ("CLOSE_WINDOW", close_window),
+    ("MINIMIZE_WINDOW", minimize_window),
+    ("MAXIMIZE_WINDOW", maximize_window),
+    ("SWITCH_WINDOW", switch_window),
+    ("OPEN_START", open_start_menu),
+    ("OPEN_TASK_MANAGER", open_task_manager),
+    ("OPEN_RUN", show_run_dialog),
+    ("OPEN_SETTINGS", open_settings),
+    ("LOCK_PC", lock_pc),
+    ("COPY", copy_selection),
+    ("PASTE", paste_clipboard),
+    ("CUT", cut_selection),
+    ("SELECT_ALL", select_all),
+    ("UNDO", undo_action),
+    ("REDO", redo_action),
+    ("SAVE", save_current),
+    ("FIND", find_text),
+    ("VOLUME_UP", volume_up),
+    ("VOLUME_DOWN", volume_down),
+    ("VOLUME_MUTE", volume_mute),
+    ("MEDIA_PLAY_PAUSE", media_play_pause),
+    ("MEDIA_NEXT", media_next),
+    ("MEDIA_PREVIOUS", media_previous),
+    ("SNAP_LEFT", snap_left),
+    ("SNAP_RIGHT", snap_right),
+    ("SNAP_UP", snap_up),
+    ("SNAP_DOWN", snap_down),
+    ("OPEN_FILE_EXPLORER", open_file_explorer),
+    ("WINDOWS_SEARCH", open_windows_search),
+    ("NOTIFICATION_CENTER", open_notification_center),
+    ("QUICK_SETTINGS", open_quick_settings),
+    ("OPEN_CONTROL_PANEL", open_control_panel),
+    ("ZOOM_IN", zoom_in),
+    ("ZOOM_OUT", zoom_out),
+    ("ZOOM_RESET", zoom_reset),
+    ("PAGE_TOP", page_top),
+    ("PAGE_BOTTOM", page_bottom),
+    ("NEW_TAB", new_tab),
+    ("CLOSE_TAB", close_tab),
+    ("SWITCH_TAB", switch_tab),
+    ("PREVIOUS_TAB", previous_tab),
+    ("GO_BACK", go_back),
+    ("GO_FORWARD", go_forward),
+    ("REFRESH", refresh_page),
+):
+    register_handler(_name, _void(_function))
+del _name, _function
+
+
 def execute_action(action, **kwargs):
     """Execute one validated action. Returns False only when nothing was attempted."""
-    try:
-        # Phase 2 modules register handlers instead of extending this chain.
-        handler = ACTION_HANDLERS.get(action)
-        if handler is not None:
-            return handler(**kwargs)
-
-        if action == "MOVE_MOUSE":
-            move_mouse(kwargs["x"], kwargs["y"])
-            return True
-
-        if action == "CLICK":
-            click(kwargs["x"], kwargs["y"])
-            return True
-
-        if action == "DOUBLE_CLICK":
-            double_click(kwargs["x"], kwargs["y"])
-            return True
-
-        if action == "RIGHT_CLICK":
-            right_click(kwargs["x"], kwargs["y"])
-            return True
-
-        if action == "DRAG":
-            drag(kwargs["x1"], kwargs["y1"], kwargs["x2"], kwargs["y2"])
-            return True
-
-        if action == "TYPE":
-            type_text(kwargs["text"])
-            return True
-
-        if action == "PRESS":
-            press_key(normalize_key(kwargs["key"]))
-            return True
-
-        if action == "HOTKEY":
-            hotkey(*kwargs["keys"])
-            return True
-
-        if action == "SCROLL":
-            scroll(kwargs["amount"])
-            return True
-
-        if action == "WAIT":
-            wait(kwargs["seconds"])
-            return True
-
-        if action == "OPEN_APP":
-            return bool(open_app(kwargs["app"]))
-
-        if action == "OPEN_URL":
-            open_url(kwargs["url"])
-            return True
-
-        if action == "BROWSER_SEARCH":
-            browser_search(kwargs["query"])
-            return True
-
-        if action == "SEARCH_WEB":
-            return bool(search_web(kwargs["query"]))
-
-        if action == "OPEN_SPECIAL_FOLDER":
-            return bool(open_special_folder(kwargs["name"]))
-
-        if action == "RUN_COMMAND":
-            return bool(run_command(kwargs["command"]))
-
-        if action == "OPEN_FOLDER":
-            return bool(open_folder(kwargs["path"]))
-
-        if action == "OPEN_FILE":
-            return bool(open_file(kwargs["path"]))
-
-        if action == "CREATE_FILE":
-            return bool(create_file(kwargs["path"]))
-
-        if action == "DELETE_FILE":
-            return bool(delete_file(kwargs["path"]))
-
-        if action == "RENAME_FILE":
-            return bool(rename_file(kwargs["old_path"], kwargs["new_path"]))
-
-        if action == "COPY_FILE":
-            return bool(copy_file(kwargs["source"], kwargs["destination"]))
-
-        if action == "MOVE_FILE":
-            return bool(move_file(kwargs["source"], kwargs["destination"]))
-
-        if action == "SHOW_DESKTOP":
-            show_desktop()
-            return True
-
-        # These four were registered and advertised to the model but had no
-        # branch here, so execute_action fell through to `return False` and
-        # every use of them failed. SWITCH_WINDOW was worse: recovery suggests
-        # it by name, so a failed step recommended another guaranteed failure.
-        if action == "CLOSE_WINDOW":
-            close_window()
-            return True
-
-        if action == "MINIMIZE_WINDOW":
-            minimize_window()
-            return True
-
-        if action == "MAXIMIZE_WINDOW":
-            maximize_window()
-            return True
-
-        if action == "SWITCH_WINDOW":
-            switch_window()
-            return True
-
-        if action == "OPEN_START":
-            open_start_menu()
-            return True
-
-        if action == "OPEN_TASK_MANAGER":
-            open_task_manager()
-            return True
-
-        if action == "OPEN_RUN":
-            show_run_dialog()
-            return True
-
-        if action == "OPEN_SETTINGS":
-            open_settings()
-            return True
-
-        if action == "LOCK_PC":
-            lock_pc()
-            return True
-
-        if action == "SHUTDOWN_PC":
-            return bool(shutdown_pc())
-
-        if action == "RESTART_PC":
-            return bool(restart_pc())
-
-        if action == "COPY":
-            copy_selection()
-            return True
-
-        if action == "PASTE":
-            paste_clipboard()
-            return True
-
-        if action == "CUT":
-            cut_selection()
-            return True
-
-        if action == "SELECT_ALL":
-            select_all()
-            return True
-
-        if action == "UNDO":
-            undo_action()
-            return True
-
-        if action == "REDO":
-            redo_action()
-            return True
-
-        if action == "SAVE":
-            save_current()
-            return True
-
-        if action == "FIND":
-            find_text()
-            return True
-
-        if action == "VOLUME_UP":
-            volume_up()
-            return True
-
-        if action == "VOLUME_DOWN":
-            volume_down()
-            return True
-
-        if action == "VOLUME_MUTE":
-            volume_mute()
-            return True
-
-        if action == "MEDIA_PLAY_PAUSE":
-            media_play_pause()
-            return True
-
-        if action == "MEDIA_NEXT":
-            media_next()
-            return True
-
-        if action == "MEDIA_PREVIOUS":
-            media_previous()
-            return True
-
-        if action == "SNAP_LEFT":
-            snap_left()
-            return True
-
-        if action == "SNAP_RIGHT":
-            snap_right()
-            return True
-
-        if action == "SNAP_UP":
-            snap_up()
-            return True
-
-        if action == "SNAP_DOWN":
-            snap_down()
-            return True
-
-        if action == "OPEN_FILE_EXPLORER":
-            open_file_explorer()
-            return True
-
-        if action == "WINDOWS_SEARCH":
-            open_windows_search()
-            return True
-
-        if action == "NOTIFICATION_CENTER":
-            open_notification_center()
-            return True
-
-        if action == "QUICK_SETTINGS":
-            open_quick_settings()
-            return True
-
-        if action == "OPEN_CONTROL_PANEL":
-            open_control_panel()
-            return True
-
-        if action == "ZOOM_IN":
-            zoom_in()
-            return True
-
-        if action == "ZOOM_OUT":
-            zoom_out()
-            return True
-
-        if action == "ZOOM_RESET":
-            zoom_reset()
-            return True
-
-        if action == "PAGE_TOP":
-            page_top()
-            return True
-
-        if action == "PAGE_BOTTOM":
-            page_bottom()
-            return True
-
-        if action == "NEW_TAB":
-            new_tab()
-            return True
-
-        if action == "CLOSE_TAB":
-            close_tab()
-            return True
-
-        if action == "SWITCH_TAB":
-            switch_tab()
-            return True
-
-        if action == "PREVIOUS_TAB":
-            previous_tab()
-            return True
-
-        if action == "GO_BACK":
-            go_back()
-            return True
-
-        if action == "GO_FORWARD":
-            go_forward()
-            return True
-
-        if action == "REFRESH":
-            refresh_page()
-            return True
-
+    handler = ACTION_HANDLERS.get(action)
+    if handler is None:
         print("UNKNOWN ACTION:", action)
         return False
 
+    try:
+        return handler(**kwargs)
     except Exception as error:
         print(f"Action {action} failed: {redact(error)}")
         return False
 
-
-# --- executor <-> registry mapping ---------------------------------------
-ACTION_EXECUTOR_ARGS = {
-    "MOVE_MOUSE": {"X": "x", "Y": "y"},
-    "CLICK": {"X": "x", "Y": "y"},
-    "DOUBLE_CLICK": {"X": "x", "Y": "y"},
-    "RIGHT_CLICK": {"X": "x", "Y": "y"},
-    "DRAG": {"X1": "x1", "Y1": "y1", "X2": "x2", "Y2": "y2"},
-    "TYPE": {"TEXT": "text"},
-    "PRESS": {"KEY": "key"},
-    "HOTKEY": {"KEYS": "keys"},
-    "SCROLL": {"AMOUNT": "amount"},
-    "WAIT": {"SECONDS": "seconds"},
-    "OPEN_APP": {"APP": "app"},
-    "OPEN_URL": {"URL": "url"},
-    "BROWSER_SEARCH": {"QUERY": "query"},
-    "SEARCH_WEB": {"QUERY": "query"},
-    "OPEN_SPECIAL_FOLDER": {"NAME": "name"},
-    "RUN_COMMAND": {"COMMAND": "command"},
-    "OPEN_FOLDER": {"PATH": "path"},
-    "OPEN_FILE": {"PATH": "path"},
-    "CREATE_FILE": {"PATH": "path"},
-    "DELETE_FILE": {"PATH": "path"},
-    "RENAME_FILE": {"OLD_PATH": "old_path", "NEW_PATH": "new_path"},
-    "COPY_FILE": {"SOURCE": "source", "DESTINATION": "destination"},
-    "MOVE_FILE": {"SOURCE": "source", "DESTINATION": "destination"},
-}
 
 
 # ============================================================
@@ -1792,9 +1623,16 @@ class Action:
         return f"{self.name}: {detail}"
 
     def executor_kwargs(self) -> Dict[str, Any]:
-        mapping = ACTION_EXECUTOR_ARGS.get(self.name, {})
-        return {argument: self.params[key] for key, argument in mapping.items()
-                if key in self.params}
+        """
+        Parameters in the shape the handler expects: lowercased.
+
+        The model writes uppercase names (X, OLD_PATH) because that is how the
+        action list reads. Handlers take ordinary lowercase Python arguments.
+        This used to consult a hand-maintained ACTION_EXECUTOR_ARGS table, but
+        every one of its 23 entries was just this lowercasing, so it was a
+        second list of action names to keep in step with the registry.
+        """
+        return {key.lower(): value for key, value in self.params.items()}
 
 
 def extract_param(text: str, name: str, stop_names=()) -> Optional[str]:
@@ -4018,37 +3856,6 @@ def test_actions():
 # Runs without the model, without Gemini and without the microphone.
 #   python agent_step28.py --selftest
 
-def chain_handled_actions() -> Optional[set]:
-    """
-    The action names execute_action's if/elif chain actually handles, read
-    from its AST.
-
-    Guessing is not good enough here. ACTION_EXECUTOR_ARGS legitimately omits
-    every zero-parameter action, so it cannot be used as the list of handled
-    actions, and grepping the source misses nothing but is brittle. Returns
-    None if the source cannot be introspected, so callers can decline to
-    report a failure they cannot substantiate.
-    """
-    import ast
-    import inspect
-    try:
-        tree = ast.parse(inspect.getsource(execute_action))
-    except (OSError, TypeError, SyntaxError, IndentationError):
-        return None
-
-    names = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Compare):
-            continue
-        if not (isinstance(node.left, ast.Name) and node.left.id == "action"):
-            continue
-        for comparator in node.comparators:
-            if (isinstance(comparator, ast.Constant)
-                    and isinstance(comparator.value, str)):
-                names.add(comparator.value)
-    return names
-
-
 def handler_signature_problems() -> List[str]:
     """
     Report handlers whose parameters do not cover what their spec declares.
@@ -4379,21 +4186,27 @@ def run_self_test() -> int:
     check("verify falls back to screen signal",
           fallback["success"] and not fallback["verified"])
 
-    # 12. every registry action is executable
-    optional_params = {("SCROLL", "DIRECTION")}   # alternative spelling, not required
-    for name, spec in ACTION_SPECS.items():
-        if spec.control:
-            continue
-        if name in ACTION_HANDLERS:
-            # Handler based actions are checked by signature in section 10b.
-            continue
-        required = {key for key, _ in spec.params} - {
-            key for key, _ in spec.params if (name, key) in optional_params
-        }
-        required -= set(spec.optional)
-        mapped = set(ACTION_EXECUTOR_ARGS.get(name, {}))
-        check(f"executor handles {name}", required.issubset(mapped),
-              f"missing {required - mapped}")
+    # 12. every registry action is executable.
+    # Now that every action dispatches through a handler, "executable" means
+    # exactly one thing: a handler exists. The signature check above then
+    # proves the handler accepts the parameters the spec advertises, which is
+    # a stronger guarantee than the old ACTION_EXECUTOR_ARGS coverage test.
+    without_handler = [name for name, spec in ACTION_SPECS.items()
+                       if not spec.control and name not in ACTION_HANDLERS]
+    check("every action has a handler", not without_handler,
+          f"missing: {without_handler}" if without_handler
+          else f"{len(ACTION_HANDLERS)} handlers for "
+               f"{len(ACTION_SPECS)} actions")
+
+    orphaned = sorted(set(ACTION_HANDLERS) - set(ACTION_SPECS))
+    check("no orphaned handlers", not orphaned, f"orphaned: {orphaned}")
+
+    # executor_kwargs only lowercases now, so a handler whose parameters are
+    # not the lowercased spec names would raise TypeError at call time.
+    sample = Action("RENAME_FILE", {"OLD_PATH": "a", "NEW_PATH": "b"})
+    check("executor kwargs are lowercased",
+          sample.executor_kwargs() == {"old_path": "a", "new_path": "b"},
+          str(sample.executor_kwargs()))
 
     # 13. redaction
     check("redacts api key",
@@ -4715,36 +4528,22 @@ def run_doctor() -> int:
 
     # Every action the model can pick must be executable. Control actions
     # (DONE, STEP_DONE) are engine-level and have no executor by design.
-    # Phase 2 actions arrive as handlers; the core ones live in the if/elif
-    # chain inside execute_action.
-    chain = chain_handled_actions()
-    record("executor chain is readable", chain is not None,
-           f"{len(chain)} actions in the chain" if chain is not None
-           else "could not parse execute_action; skipping executability check")
-
-    unexecutable = [] if chain is None else [
-        name for name, spec in ACTION_SPECS.items()
-        if not spec.control
-        and name not in ACTION_HANDLERS
-        and name not in chain
-    ]
+    # Every other action dispatches through ACTION_HANDLERS, so a spec with no
+    # handler is an action the model can pick that can never run.
+    unexecutable = [name for name, spec in ACTION_SPECS.items()
+                    if not spec.control and name not in ACTION_HANDLERS]
     record("every action is executable", not unexecutable,
-           f"{len(ACTION_SPECS)} actions registered"
+           f"{len(ACTION_HANDLERS)} handlers cover "
+           f"{len(ACTION_SPECS)} actions"
            if not unexecutable
-           else f"no handler and not in the chain: {', '.join(unexecutable)}")
+           else f"registered but has no handler: {', '.join(unexecutable)}")
 
-    # An action that takes parameters needs the map that turns the model's
-    # uppercase names into the handler's lowercase ones.
-    missing_args = [
-        name for name, spec in ACTION_SPECS.items()
-        if not spec.control and spec.params
-        and name not in ACTION_HANDLERS
-        and name not in ACTION_EXECUTOR_ARGS
-    ]
-    record("actions with parameters are mapped", not missing_args,
-           f"{len(ACTION_EXECUTOR_ARGS)} executor argument maps"
-           if not missing_args
-           else f"missing from ACTION_EXECUTOR_ARGS: {', '.join(missing_args)}")
+    # An action the executor knows about but nothing registered is a leftover
+    # from a rename, and is dead code that will mislead the next reader.
+    orphans = sorted(set(ACTION_HANDLERS) - set(ACTION_SPECS))
+    record("no orphaned handlers", not orphans,
+           "every handler has a spec" if not orphans
+           else f"handler with no spec: {', '.join(orphans)}")
 
     # A spec may promise parameters the handler cannot accept. That is a
     # TypeError waiting to happen mid-task.
