@@ -1543,6 +1543,26 @@ def execute_action(action, **kwargs):
             show_desktop()
             return True
 
+        # These four were registered and advertised to the model but had no
+        # branch here, so execute_action fell through to `return False` and
+        # every use of them failed. SWITCH_WINDOW was worse: recovery suggests
+        # it by name, so a failed step recommended another guaranteed failure.
+        if action == "CLOSE_WINDOW":
+            close_window()
+            return True
+
+        if action == "MINIMIZE_WINDOW":
+            minimize_window()
+            return True
+
+        if action == "MAXIMIZE_WINDOW":
+            maximize_window()
+            return True
+
+        if action == "SWITCH_WINDOW":
+            switch_window()
+            return True
+
         if action == "OPEN_START":
             open_start_menu()
             return True
@@ -3998,6 +4018,63 @@ def test_actions():
 # Runs without the model, without Gemini and without the microphone.
 #   python agent_step28.py --selftest
 
+def chain_handled_actions() -> Optional[set]:
+    """
+    The action names execute_action's if/elif chain actually handles, read
+    from its AST.
+
+    Guessing is not good enough here. ACTION_EXECUTOR_ARGS legitimately omits
+    every zero-parameter action, so it cannot be used as the list of handled
+    actions, and grepping the source misses nothing but is brittle. Returns
+    None if the source cannot be introspected, so callers can decline to
+    report a failure they cannot substantiate.
+    """
+    import ast
+    import inspect
+    try:
+        tree = ast.parse(inspect.getsource(execute_action))
+    except (OSError, TypeError, SyntaxError, IndentationError):
+        return None
+
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        if not (isinstance(node.left, ast.Name) and node.left.id == "action"):
+            continue
+        for comparator in node.comparators:
+            if (isinstance(comparator, ast.Constant)
+                    and isinstance(comparator.value, str)):
+                names.add(comparator.value)
+    return names
+
+
+def handler_signature_problems() -> List[str]:
+    """
+    Report handlers whose parameters do not cover what their spec declares.
+
+    A spec says the model may send URL and BROWSER; if the Python handler does
+    not accept a matching keyword the action would raise TypeError at the
+    moment it is used, which is the worst possible time to find out. Shared by
+    --check and --selftest so there is one implementation of the rule.
+    """
+    import inspect
+    problems = []
+    for name, function in ACTION_HANDLERS.items():
+        spec = ACTION_SPECS.get(name)
+        if spec is None:
+            problems.append(f"{name}: handler registered for an unknown action")
+            continue
+        try:
+            accepted = set(inspect.signature(function).parameters)
+        except (TypeError, ValueError):
+            continue          # builtins have no introspectable signature
+        needed = {key.lower() for key, _ in spec.params}
+        if not needed <= accepted:
+            problems.append(f"{name}: handler is missing {sorted(needed - accepted)}")
+    return problems
+
+
 def run_self_test() -> int:
     failures = []
 
@@ -4277,13 +4354,8 @@ def run_self_test() -> int:
         check(f"harmless {name}", not is_sensitive_action(name))
 
     # a handler's parameter names must match the lowercased spec parameters
-    import inspect
-    for name, function in ACTION_HANDLERS.items():
-        spec = ACTION_SPECS[name]
-        accepted = set(inspect.signature(function).parameters)
-        needed = {key.lower() for key, _ in spec.params}
-        check(f"handler signature {name}", needed <= accepted,
-              f"needs {needed - accepted}")
+    for problem in handler_signature_problems():
+        check(f"handler signature {problem.split(':')[0]}", False, problem)
 
     # 10c. the new action vocabulary reaches the model
     rendered = render_action_list()
@@ -4628,6 +4700,87 @@ def run_doctor() -> int:
     print("--- display ---")
     width, height = pyautogui.size()
     record("screen size", width > 0 and height > 0, f"{width}x{height}")
+
+    # --- action registry ---
+    # A green credential and a loaded model still leave the agent useless if
+    # the action table is not wired, so check the wiring here too.
+    print()
+    print("--- action registry ---")
+
+    missing_modules = [name for name in PHASE2_MODULES
+                       if sys.modules.get(name) is None]
+    record("phase 2 modules loaded", not missing_modules,
+           ", ".join(PHASE2_MODULES) if not missing_modules
+           else f"not imported: {', '.join(missing_modules)}")
+
+    # Every action the model can pick must be executable. Control actions
+    # (DONE, STEP_DONE) are engine-level and have no executor by design.
+    # Phase 2 actions arrive as handlers; the core ones live in the if/elif
+    # chain inside execute_action.
+    chain = chain_handled_actions()
+    record("executor chain is readable", chain is not None,
+           f"{len(chain)} actions in the chain" if chain is not None
+           else "could not parse execute_action; skipping executability check")
+
+    unexecutable = [] if chain is None else [
+        name for name, spec in ACTION_SPECS.items()
+        if not spec.control
+        and name not in ACTION_HANDLERS
+        and name not in chain
+    ]
+    record("every action is executable", not unexecutable,
+           f"{len(ACTION_SPECS)} actions registered"
+           if not unexecutable
+           else f"no handler and not in the chain: {', '.join(unexecutable)}")
+
+    # An action that takes parameters needs the map that turns the model's
+    # uppercase names into the handler's lowercase ones.
+    missing_args = [
+        name for name, spec in ACTION_SPECS.items()
+        if not spec.control and spec.params
+        and name not in ACTION_HANDLERS
+        and name not in ACTION_EXECUTOR_ARGS
+    ]
+    record("actions with parameters are mapped", not missing_args,
+           f"{len(ACTION_EXECUTOR_ARGS)} executor argument maps"
+           if not missing_args
+           else f"missing from ACTION_EXECUTOR_ARGS: {', '.join(missing_args)}")
+
+    # A spec may promise parameters the handler cannot accept. That is a
+    # TypeError waiting to happen mid-task.
+    signature_problems = handler_signature_problems()
+    record("handler signatures match their specs", not signature_problems,
+           f"{len(ACTION_HANDLERS)} handlers checked"
+           if not signature_problems
+           else f"{len(signature_problems)} mismatched: {signature_problems[0]}")
+
+    # The safety spec lists these so a future action cannot slip in
+    # unconfirmed. If one is gone, the guard silently stopped guarding.
+    unguarded = sorted(REQUIRED_SENSITIVE_CATEGORIES - set(ACTION_SPECS))
+    record("required sensitive actions present", not unguarded,
+           f"{len(SENSITIVE_ACTIONS)} actions are confirmed before running"
+           if not unguarded else f"missing from the registry: {', '.join(unguarded)}")
+
+    # A read-only action must report something back, or the model is left
+    # guessing what it just asked for.
+    silent = sorted(name for name in ACTION_INFO_ACTIONS
+                    if name not in ACTION_SPECS)
+    record("read-only actions are registered", not silent,
+           f"{len(ACTION_INFO_ACTIONS)} read-only actions report results"
+           if not silent else f"orphaned: {', '.join(silent)}")
+
+    # Logging is how a failed run gets diagnosed, and the directory is only
+    # created on demand, so nothing else would notice it is unwritable.
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        probe = os.path.join(LOG_DIR, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write("ok")
+        os.remove(probe)
+        record("log directory is writable", True, LOG_DIR)
+    except Exception as error:
+        record("log directory is writable", False,
+               f"{type(error).__name__}: {error}"[:120])
 
     passed = sum(1 for value in results if value)
     print()
