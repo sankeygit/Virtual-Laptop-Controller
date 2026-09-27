@@ -150,11 +150,14 @@ Secrets are redacted before anything is written.
 | File | Responsibility |
 |---|---|
 | `agent_step28.py` | Entry point: config, planning, action registry, decision loop, verification, recovery, voice, hotkeys, `--check` / `--selftest`. |
+| `agent_state.py` | The task data model — `TaskStatus`, `Subgoal`, `ScreenState`, `TaskState`. Pure state, no dependencies. |
 | `agent_windows.py` | Win32 layer — window list/activate/move/snap, clipboard, volume, power, recycle bin. |
 | `agent_files.py` | File operations — list, glob and content search, newest/oldest, create, copy, move, delete. |
 | `agent_browser.py` | Browser control — detect browsers, open URL/search/private window, navigation and page shortcuts. |
 | `agent_hotkeys.py` | `GlobalHotkeys`, a thread-based `RegisterHotKey` wrapper. |
 | `backups/` | Pre-Phase-1 snapshot, kept as a reference. |
 
-Each of the four support modules publishes its own actions when imported, so
-adding a capability does not mean editing the main file's action table.
+Each of the four capability modules publishes its own actions when imported, so
+adding a capability does not mean editing the main file's action table. Every
+action — core or module — dispatches through one registry, so a rename cannot
+leave an action registered but unreachable.
