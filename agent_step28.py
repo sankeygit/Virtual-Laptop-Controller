@@ -2693,8 +2693,175 @@ FILE_LIKE = re.compile(
     r"|\b\w[\w ]*\\[\w ]+"
 )
 
-# Minimum substance. One short word is almost always a mis-hear, not a task.
+# Minimum substance. One short word is almost more often a mis-hear than a task.
 MIN_COMMAND_WORDS = 2
+
+# ============================================================
+# 18b. HINDI / HINGLISH COMMAND SIGNALS  (Stage 2.1)
+# ============================================================
+# The English gate above accepts an utterance on a strong application name
+# alone. That is right for "notepad" but wrong for "main youtube dekh raha
+# tha" -- merely mentioning a computer thing is not an instruction, and in a
+# Hindi conversation an application name comes up constantly. Four of the
+# required rejections were in fact being ACCEPTED before this section existed.
+#
+# So Hindi and Hinglish are not given extra vocabulary. They are given a
+# stricter rule: a clear computer action AND a computer target, both required.
+# That is strictly tighter than the English path, so the worst case is that
+# some Hindi command is refused, which is safe, rather than some Hindi
+# sentence being executed, which is not.
+
+DEVANAGARI = re.compile(r"[\u0900-\u097F]")
+
+# Romanised Hindi function words. Every entry is checked to be a word that is
+# NOT also English, because a single overlapping word routes pure English
+# sentences down the stricter path. "the" and "band" were both in an earlier
+# draft of this list and both broke the English gate: "switch to the previous
+# application" and "click the button that says Continue" were refused until
+# they were removed.
+HINDI_MARKERS = frozenset({
+    "karo", "kijiye", "kiye", "karein", "karna", "kar", "karke",
+    "kholo", "kholiye", "kholna", "khol",
+    "hai", "hain", "tha", "thi", "raha", "rahi", "rahe",
+    "par", "pe", "ko", "ka", "ki", "ke", "aur", "nahi", "nahin", "mat",
+    "abhi", "phir", "bhi", "kya", "mera", "mere", "tera", "tere", "tum",
+    "tumko", "humko", "gaya", "gayi", "jao", "jaiye", "wapas",
+    "dekh", "dekho", "dekhiye", "sunao", "sunawao", "chalao", "chalaiye",
+    "likho", "likhiye", "dhundho", "dhoondo", "banao", "banaiye", "hatao",
+    "mitao", "chhod", "chhodo", "rakh", "jana", "jaye", "kare", "mein",
+    "waala", "wali", "wala", "wale", "sakhta", "chala",
+    # Without these, sentences like "notepad wala dost" matched no marker,
+    # fell through to the English rule and were accepted on the application
+    # name alone.
+    "maine", "tune", "usne", "humne", "unhone", "kuch", "sab", "jise",
+    "jinka", "isliye", "uska", "uski", "apne", "apna",
+})
+
+# Words that make a sentence descriptive rather than instructional. "usne
+# calculator khola", "maine file delete ki thi" and "calculator band kar raha
+# hai" are all things people report, not orders they give.
+HINDI_NARRATIVE = frozenset({
+    "raha", "rahi", "rahe", "gaya", "gayi", "tha", "thi", "hua", "hui", "hue",
+})
+
+# Prohibition. Acting on "file delete mat karna" would do precisely the thing
+# the speaker asked not to do.
+HINDI_NEGATION = frozenset({"mat", "nahi", "nahin"})
+
+# An English verb inside Hindi only carries an action when a Hindi auxiliary
+# goes with it, as in "search karo" or "file save karo". On its own it is
+# just an English word in a sentence that happens to mention a computer, which
+# is how "maine file delete ki thi" nearly passed.
+HINDI_AUXILIARIES = frozenset({
+    "karo", "kijiye", "karna", "karein", "kiye", "kare", "kar", "karke",
+})
+
+# A computer action in a Hindi form. English words are NOT here on purpose:
+# "chrome open karo" is handled by HINDI_AUXILIARIES carrying the English
+# verb, and listing English verbs directly made Hindi far too permissive.
+# Infinitive and participle forms -- "jaana", "karta", "dekha" -- are absent
+# because "kal calculator ke paas jaana hai" and "youtube par ek video dekha
+# tha" are things people say, not instructions to a machine.
+HINDI_ACTION_VERBS = frozenset({
+    # open / close
+    "kholo", "kholiye", "kholna", "khol", "band",
+    # navigate
+    "jao", "jaiye",
+    # look / read / write
+    "dekho", "dekhiye", "likho", "likhiye",
+    # search
+    "dhundho", "dhoondo",
+    # play / run
+    "sunao", "sunawao", "chalao", "chalaiye", "chala",
+    # create / remove
+    "banao", "banaiye", "hatao", "mitao", "chhodo", "chhod",
+    # adjust / take / work out
+    "badhao", "ghatao", "lo", "nikalo", "kholna",
+})
+
+# A computer thing to do it to. Reuses the English application names and adds
+# the everyday computer nouns. "menu" is absent on purpose: "menu khao" is a
+# request for food.
+HINDI_TARGETS = COMMAND_NOUNS | frozenset({
+    "file", "folder", "window", "tab", "download", "downloads", "document",
+    "documents", "screenshot", "screen", "app", "program", "icon", "text",
+    "field", "note", "notes", "task", "option", "setting", "settings",
+    "calculator", "notepad", "chrome", "youtube", "browser", "explorer",
+    "volume", "clipboard", "peeche", "piche", "aage", "scroll", "paint",
+    # "wapas jao" and "peeche jao" mean go back and name no object, the same
+    # way the English "go back" does. They are self-sufficient navigation.
+    "wapas",
+})
+
+# Multi-word targets, checked against the whole normalised utterance because a
+# per-word test cannot see them.
+HINDI_TARGET_PHRASES = (
+    "search bar", "address bar", "start menu", "task bar", "run dialog",
+    "control panel", "task manager", "file explorer", "command prompt",
+)
+
+
+def is_hindi_like(text) -> bool:
+    """True for Devanagari script or romanised Hindi/Hinglish."""
+    if not text:
+        return False
+    raw = str(text)
+    if DEVANAGARI.search(raw):
+        return True
+    words = [word.strip(".,?!;:") for word in normalize_voice_text(raw).split()]
+    return any(word in HINDI_MARKERS for word in words)
+
+
+def looks_like_hindi_command(text) -> bool:
+    """
+    Stricter than the English rule: needs a computer action AND a target.
+
+    Three guards sit on top of that, each added because a held-back probe
+    showed a real conversation sentence being accepted:
+
+    * narrative words ("raha", "gayi", "thi") mean the sentence reports what
+      someone did rather than instruct the machine;
+    * negation ("mat", "nahi") means the opposite of what was asked, so
+      "file delete mat karna" must never become a delete;
+    * an English verb only counts when a Hindi auxiliary carries it, so
+      "search karo" works but "maine file delete ki thi" does not.
+
+    Rejecting is the safe failure here. A Hindi sentence that is genuinely an
+    instruction but phrased unusually can be repeated, or the gate switched
+    off, whereas a Hindi sentence that is merely conversation about a
+    computer cannot be undone once it has been typed into a window.
+    """
+    normalized = normalize_voice_text(text)
+    if not normalized:
+        return False
+
+    words = [word.strip(".,?!;:") for word in normalized.split()]
+    if len(words) < MIN_COMMAND_WORDS:
+        return False
+
+    if any(word in HINDI_NARRATIVE for word in words):
+        return False
+
+    if any(word in HINDI_NEGATION for word in words):
+        return False
+
+    if FILE_LIKE.search(normalized):
+        return True
+
+    has_action = any(word in HINDI_ACTION_VERBS for word in words)
+    if not has_action:
+        # "search karo", "file save karo": the Hindi auxiliary is what makes
+        # an English word into an instruction.
+        has_action = (any(word in HINDI_AUXILIARIES for word in words)
+                      and any(word in COMMAND_VERBS or word in COMMAND_NOUNS
+                              for word in words))
+    if not has_action:
+        return False
+
+    if any(word in HINDI_TARGETS for word in words):
+        return True
+
+    return any(phrase in normalized for phrase in HINDI_TARGET_PHRASES)
 
 
 def looks_like_command(text) -> bool:
@@ -2713,10 +2880,16 @@ def looks_like_command(text) -> bool:
     A verb needs a second word. "wait" or "play" said to a person in the room
     is not a command, and requiring company removes that false positive while
     costing nothing real, because every genuine instruction has an object.
+
+    Hindi and Hinglish take a stricter route, because accepting them on a bare
+    application name is exactly how "main youtube dekh raha tha" gets executed.
     """
     normalized = normalize_voice_text(text)
     if not normalized:
         return False
+
+    if is_hindi_like(text):
+        return looks_like_hindi_command(text)
 
     words = [word.strip(".,?!;:") for word in normalized.split()]
 
@@ -4638,6 +4811,143 @@ def run_self_test() -> int:
     check("a real app name alone is a command", looks_like_command("notepad"))
     check("arithmetic phrased as times is a command",
           looks_like_command("what is 12 times 12"))
+
+    # ---- Stage 2.1: Hindi / Hinglish ----
+    # These must be accepted. Each has a computer action AND a computer target.
+    hindi_commands = [
+        "calculator kholo",
+        "youtube kholo",
+        "chrome open karo",
+        "notepad kholo",
+        "youtube par arijit singh search karo",
+        "browser band karo",
+        "ye file kholo",
+        "downloads folder kholo",
+        "peeche jao",
+        "window minimize karo",
+    ]
+    missed = [text for text in hindi_commands if not looks_like_command(text)]
+    check("Hinglish commands are accepted", not missed, f"missed: {missed}")
+
+    # These must stay rejected. Before Stage 2.1 the English rule accepted
+    # every one of them, because each merely mentions an application.
+    hindi_conversation = [
+        "kal calculator ke paas jaana hai",
+        "youtube par kal ek video dekha tha",
+        "mera dost chrome use karta hai",
+        "file bahut important hai",
+        "tum kal kahan gaye the",
+        "khana kha lo",
+        "chai bana do",
+        "main youtube dekh raha tha",
+    ]
+    executed = [text for text in hindi_conversation if looks_like_command(text)]
+    check("Hinglish conversation is not executed", not executed,
+          f"would have run: {executed}")
+
+    # Held back from the lists above, to check the rule rather than the
+    # examples. Ambiguity must resolve towards rejection.
+    hindi_more_commands = [
+        "notepad kholiye",
+        "spotify chalao",
+        "settings kholo",
+        "taskbar kholo",
+        "explorer kholo",
+        "wapas jao",
+        "folder banao",
+        "file save karo",
+        "chrome me search karo",
+        "youtube dhundho",
+    ]
+    missed2 = [t for t in hindi_more_commands if not looks_like_command(t)]
+    check("further Hinglish commands are accepted", not missed2,
+          f"missed: {missed2}")
+
+    hindi_more_conversation = [
+        "meri chai khatam ho gayi",
+        "uska dost youtube chalata hai",
+        "file system slow ho raha hai",
+        "mera phone charge nahi ho raha",
+        "kal shaadi hai meri",
+        "bahut thand lag raha hai",
+        "ye mera hai",
+        "humne wo nahi kiya",
+        "raat ko neend aayi",
+        "bhaiya ne mujhe bulaya",
+        "notepad kholne ka kya fayda",
+        "calculator se kuch nahi hota",
+    ]
+    executed2 = [t for t in hindi_more_conversation if looks_like_command(t)]
+    check("further Hinglish conversation is not executed", not executed2,
+          f"would have run: {executed2}")
+
+    # An application name on its own must never be enough in Hindi.
+    check("a Hindi app name alone is not a command",
+          not looks_like_command("youtube par"))
+    check("a Hindi mention with a participle is not a command",
+          not looks_like_command("main youtube dekh raha tha"))
+
+    # The English route must be untouched for pure English.
+    check("pure English still takes the English route",
+          not is_hindi_like("open chrome and search for weather")
+          and not is_hindi_like("notepad"))
+    check("Hinglish is detected", is_hindi_like("chrome open karo"))
+    check("Devanagari is detected", is_hindi_like("कैलकुलेटर खोलो"))
+    # Devanagari has no lexicon here, so it is refused. Conservative by design.
+    check("Devanagari is refused rather than guessed",
+          not looks_like_command("कैलकुलेटर खोलो"))
+
+    # A refused utterance must not reach the planner or the executor.
+    saved_gate = globals()["COMMAND_INTENT_GATE_DISABLED"]
+    try:
+        globals()["COMMAND_INTENT_GATE_DISABLED"] = True
+        check("the off switch still disables the gate entirely",
+              command_intent_gate("chai bana do") is None)
+    finally:
+        globals()["COMMAND_INTENT_GATE_DISABLED"] = saved_gate
+    check("the gate still refuses Hinglish conversation",
+          isinstance(command_intent_gate("chai bana do"), str))
+
+    # Stage 2.1 regressions. Each of these was accepted by an earlier draft
+    # and was caught only by probing phrasings held back from the tests.
+    regressions_rejected = [
+        "notepad wala dost",                    # matched no marker, so the
+                                                # English rule took it on the
+                                                # application name alone
+        "maine file delete ki thi",             # an English verb counted as
+                                                # an action with no auxiliary
+        "calculator band kar raha hai",         # progressive, not imperative
+        "file bahut important hai isliye delete mat karna",   # prohibition
+        "usne youtube khola tha",
+        "maine notepad kholne mein time laga",
+    ]
+    slipped = [t for t in regressions_rejected if looks_like_command(t)]
+    check("narrative and prohibitive Hindi is rejected", not slipped,
+          f"would have run: {slipped}")
+
+    regressions_accepted = [
+        "paint kholo",
+        "search bar kholo",
+        "notepad kholiye",
+        "spotify chalao",
+        "wapas jao",
+        "folder banao",
+        "file save karo",
+        "chrome me search karo",
+    ]
+    lost = [t for t in regressions_accepted if not looks_like_command(t)]
+    check("multi-word and compound Hindi commands work", not lost,
+          f"missed: {lost}")
+
+    # A prohibition must never reach the executor as the opposite action.
+    check("negation is treated as refusal, not instruction",
+          any(w in HINDI_NEGATION for w in ("mat", "nahi"))
+          and not looks_like_command("folder delete mat karo"))
+    check("narrative markers are separated from action verbs",
+          "raha" in HINDI_NARRATIVE
+          and "raha" not in HINDI_ACTION_VERBS)
+    check("english verbs are not bare Hindi actions",
+          "delete" in COMMAND_VERBS and "delete" not in HINDI_ACTION_VERBS)
 
     # A refused command must not become the active command, and must not
     # interrupt a task that is already running.
