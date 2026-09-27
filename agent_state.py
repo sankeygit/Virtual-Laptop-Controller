@@ -143,6 +143,7 @@ class TaskState:
     recovery_history: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     completion_doubts: int = 0
+    uncorroborated_successes: int = 0
     timeouts: int = 0
 
     @property

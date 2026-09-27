@@ -98,6 +98,7 @@ MAX_SCREEN_HISTORY = 12            # bounded screen-state memory (Phase 3)
 MAX_SAME_SCREEN_REPEATS = 3        # same screen seen again -> loop
 MAX_ALTERNATION_LENGTH = 2         # A-B-A-B cycling -> loop
 MAX_COMPLETION_DOUBTS = 2          # refusals to trust an unproven DONE
+MAX_UNCORROBORATED_SUCCESSES = 2   # claimed successes the screen refused to back
 
 # Phase 3 timeouts. Nothing may block the agent forever.
 TASK_TIMEOUT_SECONDS = int(os.environ.get("QWEN_AGENT_TASK_TIMEOUT", "600"))
@@ -2236,11 +2237,13 @@ def _failed_verification(reason: str, changed: bool, needs: str = "ACTION") -> D
         "needs": needs,
         "reason": reason,
         "next_route": "",
+        "corroborated": False,
     }
 
 
 def _successful_verification(reason: str, step_complete: bool,
-                             task_complete: bool, needs: str = "ACTION") -> Dict[str, Any]:
+                             task_complete: bool, needs: str = "ACTION",
+                             corroborated: bool = True) -> Dict[str, Any]:
     return {
         "success": True,
         "verified": True,
@@ -2249,16 +2252,33 @@ def _successful_verification(reason: str, step_complete: bool,
         "needs": needs,
         "reason": reason,
         "next_route": "",
+        "corroborated": corroborated,
     }
 
 
-def _parse_verify_response(response: str, changed: bool) -> Dict[str, Any]:
-    """Read the verification answer, or fall back to the screen-change signal."""
+def _parse_verify_response(response: str, changed: bool,
+                           expects_change: bool = False) -> Dict[str, Any]:
+    """
+    Read the verification answer, and record whether the screen backs it up.
+
+    The model grading its own action is not evidence. `corroborated` is the one
+    signal in this function that does not come from the model: a claimed
+    success is corroborated when the action was not expected to alter the
+    screen, or when the screen actually did change.
+
+    This matters because the old version ignored `changed` entirely whenever the
+    model produced a parsable answer. A 2B model will happily answer
+    "RESULT: SUCCESS - Notepad is now visible" about a screenshot where nothing
+    happened, and that unverified claim then marked the subgoal DONE, which
+    satisfied all_done(), which satisfied last_verified, which made the final
+    DONE look well evidenced. The verification could not fail, by construction.
+    """
     if not response:
         failed = _failed_verification(
             "Model gave no verification answer; used the screen-change signal.",
             changed)
         failed["success"] = bool(changed)
+        failed["corroborated"] = True     # the signal itself is the evidence
         return failed
 
     result_match = re.search(
@@ -2296,16 +2316,19 @@ def _parse_verify_response(response: str, changed: bool) -> Dict[str, Any]:
             "needs": needs,
             "reason": reason,
             "next_route": next_route,
+            "corroborated": (not expects_change) or bool(changed),
         }
 
     failed = _failed_verification(
         "Unreadable verification answer; used the screen-change signal.", changed)
     failed["success"] = bool(changed)
+    failed["corroborated"] = True
     return failed
 
 
 def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
-                       action_label: str, changed: bool) -> Dict[str, Any]:
+                       action_label: str, changed: bool,
+                       expects_change: bool = False) -> Dict[str, Any]:
     """The mandatory verification stage after an action."""
     if after is None:
         return {
@@ -2336,7 +2359,7 @@ def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
     finally:
         release_gpu_memory()
 
-    result = _parse_verify_response(response, changed)
+    result = _parse_verify_response(response, changed, expects_change)
 
     verdict = "SUCCESS" if result["success"] else "FAILURE"
     log_banner(f"VERIFY [{verdict}] {action_label}")
@@ -2345,6 +2368,9 @@ def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
     print(f"Task complete      : {'yes' if result.get('task_complete') else 'no'}")
     print(f"Next needs         : {result.get('needs', 'ACTION').lower()}")
     print(f"Screen signal      : {screen_change_note(before, after)}")
+    if result["success"] and not result.get("corroborated", True):
+        print("Screen support     : NONE - the model claims success but the "
+              "screen did not change. This will not be taken as proof.")
     log_debug("VERIFY",
               f"raw verification answer: {response[:300]!r} "
               f"(screen delta {screen_change_score(before, after):.4f})")
@@ -3153,7 +3179,8 @@ class TaskEngine:
                 after,
                 state.expected_result,
                 action.describe(),
-                changed
+                changed,
+                expects_change=spec.expects_change
             )
         else:
             result = _successful_verification(
@@ -3394,7 +3421,11 @@ class TaskEngine:
                                 if goal.status == "FAILED"],
             "last_verified": verified_success,
             "model_says_task_complete": task_complete_flag,
-            "has_screen_evidence": bool(state.screen_history),
+            # This used to be `bool(state.screen_history)`, which is true as
+            # soon as a single screenshot exists and therefore never meant
+            # anything. It now asks the only question that matters: did the
+            # screen back up the claim that the work is done?
+            "has_screen_evidence": bool(last.get("corroborated")),
             "unfinished": [goal.describe_for_log() for goal in state.pending_steps()],
         }
 
@@ -3694,6 +3725,40 @@ class TaskEngine:
                     self._handle_failure(action, before, self._last_screenshot, result)
                     continue
 
+                # The model said it worked and nothing on screen moved. That is
+                # the model marking its own homework, so it does not get to
+                # finish the subgoal on that basis. A few chances are allowed
+                # because some real changes are visually subtle, but the budget
+                # stops this becoming its own kind of loop.
+                if not result.get("corroborated", True):
+                    state.uncorroborated_successes += 1
+                    log_event("VERIFY",
+                              f"Uncorroborated success #{state.uncorroborated_successes}"
+                              f" for {action.signature}: the model reported success "
+                              f"but the screen did not change.")
+                    if state.uncorroborated_successes <= MAX_UNCORROBORATED_SUCCESSES:
+                        state.last_verification = _failed_verification(
+                            "the model reported success but the screen did not "
+                            "change, so the claim is unproven",
+                            changed=False, needs="RECOVERY")
+                        self.state.last_action = (
+                            "The last action was reported as successful but "
+                            "nothing on screen changed. Look again and use a "
+                            "different route.")
+                        self._handle_failure(action, before, self._last_screenshot,
+                                             state.last_verification)
+                        continue
+                    log_event("VERIFY",
+                              "Too many uncorroborated successes; treating the "
+                              "step as not achieved.")
+                    result = _failed_verification(
+                        "the screen never confirmed any of the claimed successes",
+                        changed=False, needs="RECOVERY")
+                    state.last_verification = result
+                    self._handle_failure(action, before, self._last_screenshot, result)
+                    continue
+
+                state.uncorroborated_successes = 0
                 state.retry_count = 0
 
                 if result.get("step_complete"):
@@ -4258,6 +4323,58 @@ def run_self_test() -> int:
           <= set(_successful_verification("x", True, False)))
     check("the verify prompt asks for task completion",
           "TASK_COMPLETE" in VERIFY_TAIL and "NEEDS" in VERIFY_TAIL)
+
+    # ---- a claimed success must be corroborated by the screen ----
+    # This is the shape of a real failure seen in an end-to-end run: the model
+    # answered RESULT: SUCCESS about a screen that had not changed, and the
+    # subgoal was marked DONE on nothing but that answer.
+    rubber = _parse_verify_response(
+        "RESULT: SUCCESS\nSTEP_COMPLETE: YES\nTASK_COMPLETE: YES\n"
+        "REASON: Notepad is now visible on the screen",
+        changed=False, expects_change=True)
+    check("an unchanged screen cannot corroborate success",
+          rubber["success"] is True and rubber["corroborated"] is False)
+    check("an uncorroborated success still reports what the model said",
+          rubber["step_complete"] is True)
+
+    agreed = _parse_verify_response(
+        "RESULT: SUCCESS\nSTEP_COMPLETE: YES\nREASON: the window opened",
+        changed=True, expects_change=True)
+    check("a changed screen does corroborate success",
+          agreed["success"] is True and agreed["corroborated"] is True)
+
+    # An action that is not supposed to alter the screen (move the pointer, set
+    # the clipboard) cannot be doubted on this basis.
+    quiet = _parse_verify_response(
+        "RESULT: SUCCESS\nREASON: the clipboard was set",
+        changed=False, expects_change=False)
+    check("an action that expects no change needs no screen support",
+          quiet["corroborated"] is True)
+
+    # When the model says nothing usable, the screen signal IS the evidence.
+    unreadable = _parse_verify_response("total nonsense", changed=True,
+                                        expects_change=True)
+    check("an unreadable answer falls back to the screen signal",
+          unreadable["success"] and unreadable["corroborated"])
+
+    # The final DONE must not be able to look well evidenced on its own claim.
+    engine = TaskEngine()
+    probe = TaskState(command="probe")
+    probe.last_verification = rubber
+    engine.state = probe
+    evidence = engine._completion_evidence()
+    check("rubber-stamped evidence is reported as weak",
+          evidence["has_screen_evidence"] is False)
+
+    probe2 = TaskState(command="probe")
+    probe2.last_verification = agreed
+    engine.state = probe2
+    check("corroborated evidence is reported as present",
+          engine._completion_evidence()["has_screen_evidence"] is True)
+
+    check("uncorroborated budget is configured",
+          isinstance(MAX_UNCORROBORATED_SUCCESSES, int)
+          and MAX_UNCORROBORATED_SUCCESSES > 0)
 
     # ---- Phase 3: per subgoal record and timing ----
     goal = Subgoal(index=1, instruction="do the thing")
