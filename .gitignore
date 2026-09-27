@@ -1,0 +1,10 @@
+# Runtime logs written by init_logging() / start_task_log()
+logs/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Ad-hoc whole-file copies of the main script. Git history is the real archive;
+# these are local scratch copies that should never be committed.
+agent_step28_backup.py
