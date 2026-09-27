@@ -184,6 +184,21 @@ _task_log_file = None
 LOG_LEVEL = os.environ.get("QWEN_AGENT_LOG_LEVEL", "info").strip().lower()
 DEBUG_LOGGING = LOG_LEVEL in ("debug", "verbose", "trace")
 
+# Stage 5c: decision diagnostics. Off unless explicitly asked for, because the
+# job of this is to explain a decision AFTER it went wrong, not to add noise to
+# a run that is going fine. Everything below this line only DESCRIBES decisions
+# that have already been made; none of it can accept, reject, retry or reshape
+# an answer. The accepted/rejected flag here is a separate switch from
+# DEBUG_LOGGING on purpose: log level debug is a transcript, this is a
+# post-mortem instrument you turn on when investigating a specific answer.
+DECISION_DEBUG = os.environ.get(
+    "QWEN_AGENT_DECISION_DEBUG", "").strip().lower() in (
+        "1", "yes", "true", "y", "on")
+# Hard ceiling on any model text that may reach a log line. The answer is the
+# model's own words, never a screenshot, but a stuck model can still fill any
+# budget it is given, so the bound is enforced here rather than trusted.
+DECISION_DEBUG_PREVIEW_LIMIT = 160
+
 TASK_LOG_DIR = os.path.join(LOG_DIR, "tasks")
 
 REDACTION_RULES = (
@@ -2211,6 +2226,118 @@ def is_degenerate_answer(text: str, repeat_limit: int = None) -> Optional[str]:
     return None
 
 
+# ============================================================
+# 13b. STAGE 5c: DECISION DIAGNOSTICS (debug only)
+# ============================================================
+# is_degenerate_answer already returns the reason string, so it already knows
+# which rule fired and none of that had to be changed to find out. What it does
+# not do is say WHY a rule fired: an answer that is rejected for repeating
+# itself looks identical, in the log, to one rejected for naming an action the
+# agent does not have, and both look like "the model said no". These helpers
+# read the same facts the detector already reads and print them, so a rejected
+# answer can be understood from the log line alone.
+#
+# The detector's own return value stays authoritative. `rule` is a label derived
+# from it, and an unrecognised reason is reported as "unknown" rather than
+# guessed at, so a future rule cannot be silently mislabelled as an old one.
+# None of this function is called unless QWEN_AGENT_DECISION_DEBUG is on.
+
+
+def degeneration_rule(reason: Optional[str]) -> str:
+    """Name the rule that rejected an answer. For logs; never for decisions."""
+    if reason is None:
+        return "none"
+    if "repeats" in reason:
+        return "repeat"
+    if "does not have" in reason:
+        return "unknown_action"
+    if "claims" in reason and "actions at once" in reason:
+        return "chunk_limit"
+    return "unknown"
+
+
+def decision_answer_facts(text: Optional[str], reason: Optional[str]) -> Dict[str, Any]:
+    """
+    Plain numbers describing one model answer, and nothing else.
+
+    Deliberately pure: it calls no logger, touches no global state and cannot
+    influence any later decision. The counts are recomputed here from the same
+    primitives is_degenerate_answer uses rather than taken from it, so that the
+    detector keeps returning exactly what it returned before Stage 5c existed.
+    """
+    body = text or ""
+    chunks = action_chunks_in(body)
+    counts = {}
+    for _name, signature in chunks:
+        counts[signature] = counts.get(signature, 0) + 1
+    return {
+        "chars": len(body),
+        "lines": len(body.splitlines()),
+        "chunks": len(chunks),
+        "distinct": len(counts),
+        "worst_repeat": max(counts.values()) if counts else 0,
+        "repeat_limit": DEGENERATE_REPEAT_LIMIT,
+        "chunk_limit": DEGENERATE_CHUNK_LIMIT,
+        "rule": degeneration_rule(reason),
+        "reason": reason,
+    }
+
+
+def bounded_preview(text: Optional[str],
+                    limit: int = DECISION_DEBUG_PREVIEW_LIMIT) -> str:
+    """
+    A short, single-line, length-capped look at model text.
+
+    Newlines are collapsed so one answer cannot turn one log line into fifty,
+    and the result is cut to `limit` characters with the true length reported,
+    so a reader can tell a trimmed answer from a whole one. This is the model's
+    own text about its own answer, never screen content, and log_event still
+    runs redact() over whatever comes out.
+    """
+    body = " ".join((text or "").split())
+    if not body:
+        return ""
+    if len(body) <= limit:
+        return body
+    return f"{body[:limit]}... (+{len(body) - limit} more chars)"
+
+
+def format_decision_debug(stage: str, text: Optional[str], reason: Optional[str],
+                          accepted: bool, repaired: bool = False) -> str:
+    """
+    Build the diagnostic line for one answer. Bounded, and redacted on the way
+    out, so it is safe to write to the daily log.
+    """
+    facts = decision_answer_facts(text, reason)
+    line = (f"{stage}: accepted={accepted} rule={facts['rule']} "
+            f"chars={facts['chars']} lines={facts['lines']} "
+            f"chunks={facts['chunks']} distinct={facts['distinct']} "
+            f"worst_repeat={facts['worst_repeat']}/{facts['repeat_limit']} "
+            f"chunk_limit={facts['chunk_limit']} repair={repaired}")
+    if reason:
+        line += f" reason={reason}"
+    preview = bounded_preview(text)
+    if preview:
+        line += f" | {preview}"
+    return redact(line)
+
+
+def log_decision_debug(stage: str, text: Optional[str], reason: Optional[str],
+                       accepted: bool, repaired: bool = False) -> Optional[str]:
+    """
+    The one place Stage 5c may write anything.
+
+    Returns the line it wrote, or None when diagnostics are off, so the
+    self-test can assert on the OFF case directly instead of trusting that the
+    flag was read correctly somewhere else.
+    """
+    if not DECISION_DEBUG:
+        return None
+    line = format_decision_debug(stage, text, reason, accepted, repaired)
+    log_event("QDBG", line)
+    return line
+
+
 def parse_qwen_action(text: str) -> Optional[Action]:
     """Validate one model answer. Returns None when it is not a legal action."""
     if not text:
@@ -4073,10 +4200,15 @@ class TaskEngine:
         """
         degenerate = is_degenerate_answer(response)
         if degenerate is not None:
+            log_decision_debug("answer", response, degenerate, accepted=False)
             return None, degenerate
         action = parse_qwen_action(response)
         if action is None:
+            log_decision_debug("answer", response,
+                               "no legal action could be read from it",
+                               accepted=False)
             return None, "no legal action could be read from it"
+        log_decision_debug("answer", response, None, accepted=True)
         return action, ""
 
     def _decide(self, screenshot) -> Optional[Action]:
@@ -4095,6 +4227,8 @@ class TaskEngine:
 
             log_event("QWEN", f"Discarding the answer ({why}): {response[:160]}")
             state.errors.append(f"the model produced an unusable action: {why}")
+            log_decision_debug("repair-requested", response, why,
+                               accepted=False, repaired=True)
             response = ask_qwen_to_repair(state, screenshot, response)
             if response is None:
                 return None
@@ -5742,6 +5876,199 @@ def run_self_test() -> int:
     check("the chunk limit is configured",
           isinstance(DEGENERATE_CHUNK_LIMIT, int)
           and DEGENERATE_CHUNK_LIMIT >= 3)
+
+    # ---- Stage 5c: decision diagnostics, debug only ----
+    # The instrument must be unable to change an answer. That is the property
+    # that matters, so it is tested directly: every answer below is judged with
+    # the flag OFF and again with it ON, and the verdict has to be identical.
+    global DECISION_DEBUG
+
+    import contextlib
+    import io
+
+    def judged(text):
+        """Exactly what _usable_action does, with no diagnostics involved."""
+        return TaskEngine()._usable_action(text)
+
+    def captured(stage, text, reason, accepted, repaired=False):
+        """Run the real logger and take back everything it printed."""
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            line = log_decision_debug(stage, text, reason, accepted, repaired)
+        return line, buffer.getvalue()
+
+    stuck_answer = ("ACTION: OPEN_APP APP: notepad\nPARAMETER: \nACTION: DONE\n"
+                    "<PARAMETER>: \n" + "ACTION: DONE\n<PARAMETER>: \n" * 9)
+    good_answer = "ACTION: CLICK X: 10 Y: 20"
+    unknown_answer = "ACTION: LAUNCH_ROCKET"
+    rambly_answer = "".join(f"ACTION: WAIT SECONDS: {n}\n" for n in range(1, 7))
+
+    check("the debug flag defaults to off",
+          isinstance(DECISION_DEBUG, bool) and DECISION_DEBUG is False)
+
+    # 1. OFF: nothing is emitted and nothing is returned.
+    DECISION_DEBUG = False
+    line, printed = captured("answer", stuck_answer,
+                             is_degenerate_answer(stuck_answer), accepted=False)
+    check("debug off emits no diagnostic line", line is None, str(line))
+    check("debug off prints nothing at all", printed == "", repr(printed[:200]))
+
+    # 2/3. ON: bounded diagnostics for a rejected and for an accepted answer.
+    DECISION_DEBUG = True
+    degenerate_reason = is_degenerate_answer(stuck_answer)
+    line, printed = captured("answer", stuck_answer, degenerate_reason,
+                             accepted=False)
+    check("debug on reports a degenerate answer", line is not None)
+    check("debug on names the rule that fired", "rule=repeat" in (line or ""),
+          line or "")
+    check("debug on reports the character length",
+          f"chars={len(stuck_answer)}" in (line or ""), line or "")
+    check("debug on reports the line count",
+          f"lines={len(stuck_answer.splitlines())}" in (line or ""), line or "")
+    check("debug on reports the worst repeat count",
+          f"worst_repeat=10/{DEGENERATE_REPEAT_LIMIT}" in (line or ""), line or "")
+    check("debug on reports the rejection reason",
+          degenerate_reason in (line or ""), line or "")
+    check("debug on marks the answer as rejected",
+          "accepted=False" in (line or ""), line or "")
+    check("debug on actually writes the line to the log",
+          "rule=repeat" in printed, repr(printed[:200]))
+
+    line, _ = captured("answer", good_answer, None, accepted=True)
+    check("debug on reports a healthy answer", "accepted=True" in (line or ""),
+          line or "")
+    check("a healthy answer is labelled rule=none",
+          "rule=none" in (line or ""), line or "")
+    check("a healthy answer carries no reason",
+          "reason=" not in (line or ""), line or "")
+    check("a healthy answer still shows its shape",
+          "chunks=1" in (line or "") and "distinct=1" in (line or ""), line or "")
+
+    # The two other rules must be distinguishable, or the label is decoration.
+    line, _ = captured("answer", unknown_answer,
+                       is_degenerate_answer(unknown_answer), accepted=False)
+    check("an unknown action is labelled unknown_action",
+          "rule=unknown_action" in (line or ""), line or "")
+    line, _ = captured("answer", rambly_answer,
+                       is_degenerate_answer(rambly_answer), accepted=False)
+    check("rambling is labelled chunk_limit",
+          "rule=chunk_limit" in (line or ""), line or "")
+    line, _ = captured("answer", good_answer, "something nobody has seen",
+                       accepted=False)
+    check("an unrecognised reason is reported as unknown, not guessed",
+          "rule=unknown" in (line or ""), line or "")
+
+    # 4. Bounded output. A model with a budget to fill will fill it.
+    huge = "ACTION: CLICK X: 1 Y: 1\n" + ("filler text that goes on " * 4000)
+    collapsed_huge = " ".join(huge.split())
+    line, _ = captured("answer", huge, None, accepted=False)
+    check("a huge answer is still described", "chars=" in (line or ""))
+    check("a huge answer is truncated in the preview",
+          f"(+{len(collapsed_huge) - DECISION_DEBUG_PREVIEW_LIMIT} more chars)"
+          in (line or ""), (line or "")[-120:])
+    check("a huge answer never reaches the log unbounded",
+          len(line or "") < len(huge) + 400, str(len(line or "")))
+    check("the whole diagnostic line stays under a sane ceiling",
+          len(line or "") <= 700, str(len(line or "")))
+    check("preview collapses newlines into one line",
+          "\n" not in bounded_preview(huge))
+    check("preview never exceeds the limit plus its marker",
+          len(bounded_preview(huge, 40)) <= 40 + 40, bounded_preview(huge, 40))
+    check("a short answer is previewed whole",
+          bounded_preview("ACTION: WAIT SECONDS: 1") == "ACTION: WAIT SECONDS: 1")
+    check("an empty answer previews to nothing", bounded_preview("") == "")
+    check("a missing answer previews to nothing", bounded_preview(None) == "")
+
+    # Nothing sensitive may reach a log line. The redaction rules are the
+    # existing ones; this proves they are still applied on the new path.
+    line, _ = captured("answer",
+                       "ACTION: TYPE TEXT: my key is AIzaSyABCDEFGHIJKLMNOP",
+                       None, accepted=False)
+    check("an api key in a preview is redacted",
+          "AIzaSyABCDEFGHIJKLMNOP" not in (line or "")
+          and "[REDACTED]" in (line or ""), line or "")
+    check("credentials are redacted on the decision path",
+          "AIza" not in format_decision_debug(
+              "answer", "authorization: Bearer sekrit-value", None, False))
+
+    # 5. The detector itself has not moved.
+    DECISION_DEBUG = False
+    for label, text, was_usable in (
+            ("stuck", stuck_answer, False),
+            ("good", good_answer, True),
+            ("unknown action", unknown_answer, False),
+            ("rambling", rambly_answer, False),
+            ("verbose but fine",
+             "ACTION: OPEN_APP APP: chrome\nACTION: WAIT SECONDS: 2", True),
+            ("empty", "", False),
+    ):
+        before = judged(text)
+        DECISION_DEBUG = True
+        captured("answer", text, is_degenerate_answer(text),
+                 accepted=before[0] is not None)
+        after = judged(text)
+        check(f"instrumentation does not change the verdict: {label}",
+              (before[0] is None) == (after[0] is None)
+              and before[1] == after[1],
+              f"{before} vs {after}")
+        check(f"the verdict is still the documented one: {label}",
+              (before[0] is not None) is was_usable, str(before))
+    DECISION_DEBUG = False
+
+    # 6/7. The limits are read, never written.
+    check("the repeat limit is unchanged at 3", DEGENERATE_REPEAT_LIMIT == 3,
+          str(DEGENERATE_REPEAT_LIMIT))
+    check("the chunk limit is unchanged at 5", DEGENERATE_CHUNK_LIMIT == 5,
+          str(DEGENERATE_CHUNK_LIMIT))
+    check("the decision token budget is unchanged at 160",
+          DECISION_MAX_NEW_TOKENS == 160, str(DECISION_MAX_NEW_TOKENS))
+    check("the repair count is unchanged at 2", MAX_PARSE_REPAIRS == 2,
+          str(MAX_PARSE_REPAIRS))
+    check("the instrument reports the limits it read, not ones it invented",
+          decision_answer_facts(good_answer, None)["repeat_limit"] == 3
+          and decision_answer_facts(good_answer, None)["chunk_limit"] == 5)
+
+    # 8. The held-back answer is still held back, for the same stated reason.
+    held_reason = is_degenerate_answer(stuck_answer)
+    check("the held-back answer is still rejected", held_reason is not None)
+    check("the held-back answer keeps its original reason",
+          held_reason is not None and held_reason.startswith(
+              "the answer repeats '"), str(held_reason))
+    check("the held-back answer is still refused before parsing",
+          judged(stuck_answer)[0] is None)
+    check("the held-back answer still parses, which is why order matters",
+          parse_qwen_action(stuck_answer) is not None)
+
+    # 9. No good answer became a rejected one.
+    for label, text in (("a single click", good_answer),
+                        ("a wait", "ACTION: WAIT SECONDS: 1"),
+                        ("an app open", "ACTION: OPEN_APP APP: notepad"),
+                        ("two different waits",
+                         "ACTION: WAIT SECONDS: 1\nACTION: WAIT SECONDS: 2"),
+                        ("three different clicks",
+                         "ACTION: CLICK X: 10 Y: 10\nACTION: CLICK X: 20 Y: 20\n"
+                         "ACTION: CLICK X: 30 Y: 30"),
+                        ("a verbose legal answer",
+                         "ACTION: OPEN_APP APP: chrome\nACTION: WAIT SECONDS: 2\n"
+                         "ACTION: TYPE TEXT: hello")):
+        check(f"a good answer is not newly rejected: {label}",
+              is_degenerate_answer(text) is None
+              and judged(text)[0] is not None, text[:60])
+
+    # The facts helper must survive the shapes it will actually meet.
+    check("facts on an empty answer do not divide by zero",
+          decision_answer_facts("", None)["chunks"] == 0
+          and decision_answer_facts(None, None)["worst_repeat"] == 0)
+    check("facts count distinct signatures, not bare names",
+          decision_answer_facts(
+              "ACTION: CLICK X: 1 Y: 1\nACTION: CLICK X: 2 Y: 2",
+              None)["distinct"] == 2)
+    check("a good answer is labelled accepted when the engine accepts it",
+          "accepted=True" in format_decision_debug(
+              "answer", good_answer, None, True))
+    check("the repair stage is visible in the line",
+          "repair=True" in format_decision_debug(
+              "repair-requested", stuck_answer, "stuck", False, True))
 
     # ---- Stage 5b: an observation step can be answered by looking ----
     # is_observation_subgoal is the gate that stops this becoming a second
