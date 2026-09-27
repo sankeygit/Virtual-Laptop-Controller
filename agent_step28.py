@@ -75,7 +75,12 @@ pyautogui.FAILSAFE = True
 # 1. CONFIGURATION
 # ============================================================
 
-MODEL = r"C:\Users\LENOVO\.cache\huggingface\hub\models--Qwen--Qwen3-VL-2B-Instruct\snapshots\89644892e4d85e24eaac8bacfd4f463576704203"
+# The local vision model. Defaults to this machine's Hugging Face cache; set
+# QWEN_AGENT_MODEL to point at a different snapshot or machine.
+MODEL = os.environ.get("QWEN_AGENT_MODEL") or (
+    r"C:\Users\LENOVO\.cache\huggingface\hub\models--Qwen--Qwen3-VL-2B-Instruct"
+    r"\snapshots\89644892e4d85e24eaac8bacfd4f463576704203"
+)
 
 # Phase 1 limits. Every limit exists to stop an infinite loop.
 MAX_AGENT_STEPS = int(os.environ.get("QWEN_AGENT_MAX_STEPS", "20"))
@@ -2007,7 +2012,10 @@ def screen_signature(image: Optional[Image.Image]) -> str:
 
     try:
         small = image.convert("L").resize((9, 8))
-        pixels = list(small.getdata())
+        # tobytes() on a single-channel image gives one byte per pixel in
+        # row-major order, which is exactly the order the loop below wants.
+        # getdata() would do the same but is deprecated since Pillow 12.
+        pixels = list(small.tobytes())
         bits = 0
         for row in range(8):
             for column in range(8):

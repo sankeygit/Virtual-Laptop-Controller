@@ -1,0 +1,29 @@
+# Runtime dependencies for the Qwen computer agent.
+#
+# Pinned to the versions this project was developed and verified against
+# (Windows 11, Python 3.12.10, 64-bit).
+
+# Screen capture, synthetic input, FAILSAFE corner abort.
+pyautogui==0.9.54
+
+# Microphone capture for the voice command listener.
+SpeechRecognition==3.17.0
+
+# Local Qwen3-VL inference. The verified build is the CUDA 12.6 wheel
+# (2.14.0+cu126); a plain ==2.14.0 resolves the default PyPI wheel instead.
+torch==2.14.0
+
+# Screenshot handling and cheap pixel-difference change detection.
+Pillow==12.3.0
+
+# Qwen3VLForConditionalGeneration. Needs a recent major version for Qwen3-VL.
+transformers==5.17.0
+
+# 4-bit quantised loading of the vision model. Optional but strongly
+# recommended: without it the model loads in full precision and needs far
+# more VRAM. run_doctor() reports whether this is available.
+bitsandbytes==0.50.2
+
+# Gemini planner / verifier. Optional: without it the agent falls back to
+# fallback_plan() and runs without a cloud planner.
+google-genai==2.25.0
