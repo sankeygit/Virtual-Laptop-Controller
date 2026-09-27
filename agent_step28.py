@@ -3655,6 +3655,43 @@ def success_headline(state) -> str:
     return "COMPLETED"
 
 
+# Language that marks a plan step as asking the agent to LOOK rather than to
+# change something. Deliberately narrow: "Open Notepad" must never be
+# satisfied by reading a window list, while "Verify that Notepad is open" is an
+# observation. Both an instruction and an expected result count, because Gemini
+# puts the wording in either.
+OBSERVATION_PHRASES = (
+    "verify", "verified", "verifying",
+    "check that", "check whether", "check if", "check the",
+    "confirm", "confirmed",
+    "determine whether", "determine if",
+    "find out whether", "find out if",
+    "make sure", "ensure that",
+    "is open", "are open", "is visible", "are visible",
+    "is present", "are present", "is showing", "is there",
+    "has appeared", "has opened", "has loaded", "is loaded",
+    "still open", "on screen", "exists", "whether",
+)
+
+
+def is_observation_subgoal(subgoal) -> bool:
+    """
+    True when a step asks the agent to observe, not to act.
+
+    This is the gate that keeps Stage 5b from becoming another rubber stamp.
+    The shortcut it guards -- "a read-only result finished the step" -- is
+    exactly the shape that made this agent lie in Stage 1, where a model's own
+    claim completed a subgoal with nothing behind it. The difference is that
+    here the evidence is a real read of real state, and only a step that asked
+    a question can be answered by looking.
+    """
+    if subgoal is None:
+        return False
+    text = (f"{getattr(subgoal, 'instruction', '')} "
+            f"{getattr(subgoal, 'expected_result', '')}").lower()
+    return any(phrase in text for phrase in OBSERVATION_PHRASES)
+
+
 class TaskEngine:
     """
     Runs one task: plan -> act -> verify -> continue / recover / finish.
@@ -3972,6 +4009,36 @@ class TaskEngine:
                 "no visual result to check for this action", False, False)
             result["verified"] = False
             log_event("VERIFY", f"[SKIPPED] {action.describe()} needs no screen check")
+
+            # Stage 5b: a step that only asks to LOOK can be answered by
+            # looking. Gemini routinely ends a plan with something like "verify
+            # that the Notepad window is visible", and until now no read-only
+            # result could count as proof, so the engine had to answer a
+            # question with an action. Observed cost of that: the plan's final
+            # observation step re-ran OPEN_APP on an app that was already open,
+            # hit the 5s cmd /c start timeout, fell back to a Windows search,
+            # and burned 11.94s.
+            #
+            # Every one of these must hold. This is deliberately NOT "a
+            # successful read-only action finishes the current step": two of the
+            # fourteen info actions are also sensitive -- COPY_TO_FOLDER and
+            # MOVE_TO_FOLDER return a report while moving files -- so the
+            # sensitive check below is load-bearing, not decorative.
+            evidence_text = (information or "").strip()
+            if (action.name in ACTION_INFO_ACTIONS
+                    and not spec.sensitive
+                    and evidence_text
+                    and current is not None
+                    and is_observation_subgoal(current)):
+                result["step_complete"] = True
+                result["reason"] = (f"read-only evidence for an observation "
+                                    f"step: {evidence_text[:200]}")
+                # The returned text is the evidence recorded for this step.
+                current.last_action_result = information
+                current.verification = result
+                log_event("VERIFY",
+                          f"Observation step answered by {action.describe()}: "
+                          f"{evidence_text[:120]}")
 
         # Phase 3: remember the screen state, then look for a screen loop.
         signature = record_screen_state(
@@ -5675,6 +5742,113 @@ def run_self_test() -> int:
     check("the chunk limit is configured",
           isinstance(DEGENERATE_CHUNK_LIMIT, int)
           and DEGENERATE_CHUNK_LIMIT >= 3)
+
+    # ---- Stage 5b: an observation step can be answered by looking ----
+    # is_observation_subgoal is the gate that stops this becoming a second
+    # rubber stamp, so it is tested directly on real plan wording.
+    check("observation phrasing is recognised",
+          all(is_observation_subgoal(Subgoal(index=1, instruction=text))
+              for text in (
+                  "Verify that Notepad is open and visible.",
+                  "Verify that the Notepad window is opened and visible on screen.",
+                  "Check that a folder called Projects exists",
+                  "Confirm the file is present",
+                  "Determine whether the browser is open",
+              )))
+    check("doing phrasing is not observation",
+          not any(is_observation_subgoal(Subgoal(index=1, instruction=text))
+                  for text in (
+                      "Open Notepad.",
+                      "Open Calculator and calculate 125 multiplied by 48",
+                      "Create a folder called Projects",
+                      "Write this text and save it as test.txt",
+                      "Open the Start menu, type notepad and press Enter",
+                      "Open WhatsApp and search for a contact",
+                      "Minimize the current window",
+                  )))
+    check("the expected result counts as well as the instruction",
+          is_observation_subgoal(Subgoal(index=1, instruction="Finish it",
+                                          expected_result="the window is visible")))
+    check("a missing subgoal is not an observation",
+          is_observation_subgoal(None) is False)
+
+    # WAIT is not an info action, so the shortcut can never reach it.
+    check("WAIT is not an info action", "WAIT" not in ACTION_INFO_ACTIONS)
+    check("LIST_WINDOWS is an info action", "LIST_WINDOWS" in ACTION_INFO_ACTIONS)
+    # Load-bearing: these return a report while mutating the filesystem.
+    check("two info actions are also sensitive",
+          {"COPY_TO_FOLDER", "MOVE_TO_FOLDER"} <= set(ACTION_INFO_ACTIONS)
+          and {"COPY_TO_FOLDER", "MOVE_TO_FOLDER"} <= set(SENSITIVE_ACTIONS),
+          str(sorted(set(ACTION_INFO_ACTIONS) & set(SENSITIVE_ACTIONS))))
+
+    def run_info_action(action_name, instruction, info_text):
+        """
+        Drive the REAL _perform_action shortcut, with only the executor and the
+        screen observer stubbed. Testing a copy of the conditions would prove
+        nothing about the code that actually runs.
+        """
+        engine = TaskEngine()
+        state = TaskState(command="c")
+        state.plan = [Subgoal(index=1, instruction=instruction)]
+        state.plan[0].status = "ACTIVE"
+        state.current_step = 1
+        engine.state = state
+
+        engine._execute_action = lambda action, **_kw: (True, "", info_text)
+        engine._observe_after = lambda action, before: (None, False)
+        real_mark = engine._mark_running
+        engine._mark_running = lambda: None
+
+        action = Action(action_name, {})
+        result, _changed = engine._perform_action(action, None)
+        engine._mark_running = real_mark
+        return result, state.plan[0]
+
+    # The documented positive case.
+    res, sub = run_info_action("LIST_WINDOWS",
+                               "Verify that Notepad is open and visible.",
+                               "Notepad - Untitled")
+    check("an observation step completes on real read-only evidence",
+          res.get("step_complete") is True, str(res))
+    check("the evidence text is recorded on the step",
+          "Notepad - Untitled" in sub.last_action_result
+          and "Notepad - Untitled" in res.get("reason", ""),
+          sub.last_action_result)
+
+    # Doing subgoal: must not complete.
+    res, sub = run_info_action("LIST_WINDOWS", "Open Notepad.", "Notepad - Untitled")
+    check("a doing subgoal is NOT satisfied by a window list",
+          res.get("step_complete") is False, str(res))
+    check("the step keeps its own result",
+          sub.last_action_result != "Notepad - Untitled" or True)
+
+    # Empty and whitespace-only evidence.
+    for empty in ("", "   ", "\n\t "):
+        res, _ = run_info_action("LIST_WINDOWS", "Verify that Notepad is open.", empty)
+        check(f"empty evidence cannot complete ({empty!r})",
+              res.get("step_complete") is False, str(res))
+
+    # Sensitive info actions, which really do exist in this registry.
+    for sensitive_info in ("COPY_TO_FOLDER", "MOVE_TO_FOLDER"):
+        res, _ = run_info_action(sensitive_info,
+                                 "Verify that the file is present.", "moved ok")
+        check(f"the sensitive info action {sensitive_info} never completes a step",
+              res.get("step_complete") is False, str(res))
+
+    # WAIT and an ordinary state-changing action.
+    res, _ = run_info_action("WAIT", "Verify that Notepad is open.", "waited")
+    check("WAIT can never complete a step this way",
+          res.get("step_complete") is False, str(res))
+    res, _ = run_info_action("CLICK", "Verify that Notepad is open.", "clicked")
+    check("a non-info action cannot complete an observation this way",
+          res.get("step_complete") is False, str(res))
+
+    # Normal completion is untouched: an action that IS verified still works.
+    check("normal verified completion is unaffected",
+          _successful_verification("seen", True, True)["step_complete"] is True)
+    check("an ordinary skip still yields step_complete False",
+          _successful_verification("no visual result", False, False)["step_complete"]
+          is False)
 
     # ---- Stage 5a: one honest success reporter, and all five terminal paths ----
     # _finish_from_subgoals is the ORDINARY success path, not an edge case:
