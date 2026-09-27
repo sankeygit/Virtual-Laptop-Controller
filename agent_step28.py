@@ -3641,6 +3641,20 @@ def interruptible_sleep(seconds, event=None) -> bool:
     return True
 
 
+def success_headline(state) -> str:
+    """
+    The words a finished task is reported under. Pure, so it can be tested.
+
+    A task that ran without a plan from Gemini is never reported as a plain
+    COMPLETED. The actions may well have been carried out -- the executor does
+    not care where the plan came from -- but the result is unverified by
+    construction, because there was no plan to verify each step against.
+    """
+    if not getattr(state, "planner_ok", True):
+        return "FINISHED WITHOUT A PLAN (unverified direct mode)"
+    return "COMPLETED"
+
+
 class TaskEngine:
     """
     Runs one task: plan -> act -> verify -> continue / recover / finish.
@@ -4221,6 +4235,41 @@ class TaskEngine:
             "unfinished": [goal.describe_for_log() for goal in state.pending_steps()],
         }
 
+    def _report_success(self, evidence: Dict[str, Any] = None) -> bool:
+        """
+        The single place a task is reported as finished.
+
+        Both success exits go through here. That matters because the honesty
+        check used to live only in _finish_done, which is the MINORITY path:
+        it is reached only when the model itself emits DONE. The ordinary path
+        is _finish_from_subgoals, because _complete_subgoal advances past the
+        last step, current_subgoal() then returns None, and the loop exits
+        there. A degraded task with no plan finished through that one, which
+        had no planner check at all, and reported a bare "COMPLETED in N
+        action(s)". The guard was on the wrong door.
+
+        This changes the wording only. Whether the task succeeded has already
+        been decided by the caller.
+        """
+        state = self.state
+        state.status = TaskStatus.COMPLETED
+        self._mark_running()
+
+        headline = success_headline(state)
+        detail = (f"in {state.total_actions} action(s), "
+                  f"{state.elapsed():.0f}s - goal: {state.goal}")
+
+        if evidence and evidence.get("unfinished"):
+            log_event("TASK", "NOTE: these plan steps were not explicitly "
+                              "finished: " + " | ".join(evidence["unfinished"]))
+
+        log_event("TASK", f"{headline} {detail}")
+
+        if not state.planner_ok:
+            print(f"\n{headline} - the actions ran, but Gemini was unavailable, "
+                  "so this result is unverified.")
+        return True
+
     def _finish_done(self) -> bool:
         """
         Handle the model returning DONE.
@@ -4274,25 +4323,7 @@ class TaskEngine:
                               "plan steps not explicitly finished: "
                               + " | ".join(evidence["unfinished"]))
 
-        state.status = TaskStatus.COMPLETED
-        self._mark_running()
-
-        if not state.planner_ok:
-            # Requirement: never claim a clean success built on a plan that
-            # was never produced. The steps may well have been carried out --
-            # the executor does not care where the plan came from -- but the
-            # result is unverified by construction, because there was no plan
-            # to verify each step against.
-            log_event("TASK", "FINISHED WITHOUT A PLAN (unverified direct mode) "
-                              f"in {state.total_actions} action(s), "
-                              f"{state.elapsed():.0f}s - goal: {state.goal}")
-            print("\nFINISHED WITHOUT A PLAN - the actions ran, but Gemini was "
-                  "unavailable, so this result is unverified.")
-            return True
-
-        log_event("TASK", f"COMPLETED in {state.total_actions} action(s), "
-                          f"{state.elapsed():.0f}s - goal: {state.goal}")
-        return True
+        return self._report_success(evidence)
 
     def _finish_interrupted(self) -> bool:
         state = self.state
@@ -4341,9 +4372,13 @@ class TaskEngine:
                 log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
             return False
 
-        state.status = TaskStatus.COMPLETED
-        log_event("TASK", f"COMPLETED in {state.total_actions} action(s) - goal: {state.goal}")
-        return True
+        # This is the ORDINARY success path, not an edge case: the loop reaches
+        # it whenever every subgoal has been resolved. It previously reported a
+        # bare "COMPLETED in N action(s) - goal: G" with no elapsed time and,
+        # more seriously, no planner check, so a task that ran in degraded
+        # direct mode announced a clean success. _report_success gives both
+        # success exits the same honest wording.
+        return self._report_success(self._completion_evidence())
 
     def _finish_max_steps(self) -> bool:
         state = self.state
@@ -5640,6 +5675,156 @@ def run_self_test() -> int:
     check("the chunk limit is configured",
           isinstance(DEGENERATE_CHUNK_LIMIT, int)
           and DEGENERATE_CHUNK_LIMIT >= 3)
+
+    # ---- Stage 5a: one honest success reporter, and all five terminal paths ----
+    # _finish_from_subgoals is the ORDINARY success path, not an edge case:
+    # _complete_subgoal advances past the last step, current_subgoal() returns
+    # None, and the loop exits there. The planner check used to live only in
+    # _finish_done, so a degraded task finished through the other door and
+    # reported a bare COMPLETED.
+    check("success_headline is pure and planner-aware",
+          success_headline(TaskState(command="c", planner_ok=True)) == "COMPLETED"
+          and "WITHOUT A PLAN" in
+          success_headline(TaskState(command="c", planner_ok=False)))
+    check("a state without the attribute is not degraded",
+          success_headline(object()) == "COMPLETED")
+
+    def drive_terminal(builder, method_name):
+        """Run one terminal path with logs captured, so its wording is testable."""
+        engine = TaskEngine()
+        engine.state = builder()
+        captured = []
+        real_log = globals()["log_event"]
+        globals()["log_event"] = lambda tag, message: captured.append(
+            f"{tag}: {message}")
+        try:
+            result = getattr(engine, method_name)()
+        finally:
+            globals()["log_event"] = real_log
+        return result, engine.state, captured
+
+    def planned_all_done(planner_ok=True):
+        state = TaskState(command="c", planner_ok=planner_ok)
+        state.goal = "open notepad"
+        state.total_actions = 3
+        state.plan = [Subgoal(index=1, instruction="do it")]
+        state.plan[0].status = "DONE"
+        state.completed_steps.append("1. do it")
+        state.current_step = 2
+        state.last_verification = _successful_verification("seen", True, True)
+        return state
+
+    # The ordinary success path, planned and unplanned.
+    ok_planned, st_planned, log_planned = drive_terminal(
+        lambda: planned_all_done(True), "_finish_from_subgoals")
+    check("a planned task still succeeds from the subgoals",
+          ok_planned is True and st_planned.status == TaskStatus.COMPLETED)
+    check("a planned task reports COMPLETED with elapsed time",
+          any(line.startswith("TASK: COMPLETED in 3 action(s), ")
+              and "- goal: open notepad" in line for line in log_planned),
+          str(log_planned))
+
+    ok_degraded, st_degraded, log_degraded = drive_terminal(
+        lambda: planned_all_done(False), "_finish_from_subgoals")
+    check("a degraded task still succeeds from the subgoals",
+          ok_degraded is True and st_degraded.status == TaskStatus.COMPLETED)
+    check("a degraded task never reports a bare COMPLETED",
+          not any(line.startswith("TASK: COMPLETED") for line in log_degraded),
+          str(log_degraded))
+    check("a degraded task says so plainly",
+          any("FINISHED WITHOUT A PLAN" in line for line in log_degraded),
+          str(log_degraded))
+
+    # A failed subgoal is still a failure, on this path.
+    def planned_one_failed():
+        state = planned_all_done(True)
+        state.plan[0].status = "FAILED"
+        state.plan[0].note = "it did not open"
+        return state
+
+    failed_result, failed_state, failed_log = drive_terminal(
+        planned_one_failed, "_finish_from_subgoals")
+    check("a failed subgoal still fails from the subgoals",
+          failed_result is False and failed_state.status == TaskStatus.FAILED)
+    check("a failure never claims COMPLETED",
+          not any("COMPLETED" in line for line in failed_log), str(failed_log))
+
+    # _finish_done must use the same reporter, so the two agree.
+    def done_ready():
+        state = planned_all_done(True)
+        state.completion_doubts = MAX_COMPLETION_DOUBTS   # stop it re-asking
+        return state
+
+    done_ok, done_state, done_log = drive_terminal(done_ready, "_finish_done")
+    check("_finish_done still succeeds when the evidence is accepted",
+          done_ok is True and done_state.status == TaskStatus.COMPLETED)
+    check("both success paths use the same wording",
+          [line for line in log_planned if line.startswith("TASK: COMPLETED")][0]
+          == [line for line in done_log if line.startswith("TASK: COMPLETED")][0],
+          str(done_log))
+
+    def done_degraded():
+        state = planned_all_done(False)
+        state.completion_doubts = MAX_COMPLETION_DOUBTS
+        return state
+
+    dgo_ok, dgo_state, dgo_log = drive_terminal(done_degraded, "_finish_done")
+    check("_finish_done is honest when the planner is gone",
+          dgo_ok is True
+          and any("FINISHED WITHOUT A PLAN" in line for line in dgo_log)
+          and not any(line.startswith("TASK: COMPLETED") for line in dgo_log),
+          str(dgo_log))
+
+    # The three non-success paths must remain truthful and must not be able to
+    # claim success. 5a changes wording only, so their decisions are asserted
+    # here to prove they were not disturbed.
+    def one_active_step():
+        state = TaskState(command="c")
+        state.goal = "g"
+        state.total_actions = 2
+        state.current_step = 1
+        state.plan = [Subgoal(index=1, instruction="do it")]
+        state.plan[0].status = "ACTIVE"
+        return state
+
+    int_result, int_state, int_log = drive_terminal(one_active_step, "_finish_interrupted")
+    check("interrupted still does not claim success",
+          int_result is False
+          and int_state.status == TaskStatus.INTERRUPTED
+          and any("INTERRUPTED" in line for line in int_log)
+          and not any("COMPLETED" in line for line in int_log), str(int_log))
+    check("interrupted marks the unfinished step",
+          any("interrupted before it was verified" == s.note
+              for s in int_state.plan))
+
+    to_result, to_state, to_log = drive_terminal(one_active_step, "_finish_timeout")
+    check("timeout still does not claim success",
+          to_result is False
+          and to_state.status == TaskStatus.FAILED
+          and any("exceeded its time budget" in line for line in to_log)
+          and not any("COMPLETED" in line for line in to_log), str(to_log))
+    check("timeout marks the active step as failed",
+          all(s.status == "FAILED" for s in to_state.plan))
+
+    ms_result, ms_state, ms_log = drive_terminal(one_active_step, "_finish_max_steps")
+    check("the step limit still does not claim success",
+          ms_result is False
+          and ms_state.status == TaskStatus.FAILED
+          and any("reached the step limit" in line for line in ms_log)
+          and not any("COMPLETED" in line for line in ms_log), str(ms_log))
+
+    # No terminal path may ever emit a bare COMPLETED while the planner is gone.
+    for builder, method in ((lambda: planned_all_done(False), "_finish_from_subgoals"),
+                            (done_degraded, "_finish_done"),
+                            (one_active_step, "_finish_interrupted"),
+                            (one_active_step, "_finish_timeout"),
+                            (one_active_step, "_finish_max_steps")):
+        state = builder()
+        state.planner_ok = False
+        _result, _state, lines = drive_terminal(lambda s=state: s, method)
+        check(f"no bare COMPLETED from {method} without a plan",
+              not any(line.startswith("TASK: COMPLETED") for line in lines),
+              str(lines))
     check("an unknown action name is degeneracy",
           is_degenerate_answer("ACTION: LAUNCH_ROCKET") is not None)
     check("an empty answer is not called degenerate",
