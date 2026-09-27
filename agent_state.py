@@ -135,6 +135,7 @@ class TaskState:
     loop_warning: str = ""
     last_action_result: str = ""
     direct_mode: bool = False
+    planner_ok: bool = True
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 

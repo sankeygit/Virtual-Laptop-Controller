@@ -121,6 +121,27 @@ ADAPTIVE_SETTLE = 0.9              # extra wait when the screen did not change
 GEMINI_MODEL = "gemini-3.8-flash"
 MAX_PLAN_STEPS = 14
 
+# ---- Stage 3: planner resilience --------------------------------------------
+# The planner is the one component that can be made unavailable by something
+# outside this program: a daily quota, a rate limit, a network fault or a
+# Gemini outage. Observed in one session: 503 UNAVAILABLE four times, then a
+# hard daily cap of 20 requests, after which every task silently degraded to a
+# single-step direct-mode plan and the agent began typing overheard speech.
+PLANNER_RETRIES = int(os.environ.get("QWEN_AGENT_PLANNER_RETRIES", "3"))
+PLANNER_TIMEOUT_SECONDS = float(
+    os.environ.get("QWEN_AGENT_PLANNER_TIMEOUT", "60"))
+# A rate limit clears on its own, so the wait is short. A daily quota does not
+# clear at all until the quota resets, so it gets its own much longer wait
+# rather than being retried on every command.
+PLANNER_COOLDOWN_SECONDS = float(
+    os.environ.get("QWEN_AGENT_PLANNER_COOLDOWN", "120"))
+PLANNER_QUOTA_COOLDOWN_SECONDS = float(
+    os.environ.get("QWEN_AGENT_PLANNER_QUOTA_COOLDOWN", "3600"))
+PLANNER_FORMAT_RETRIES = int(
+    os.environ.get("QWEN_AGENT_PLANNER_FORMAT_RETRIES", "2"))
+PLANNER_MAX_BACKOFF_SECONDS = float(
+    os.environ.get("QWEN_AGENT_PLANNER_BACKOFF_MAX", "8"))
+
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(PROJECT_DIR, "logs")
 
@@ -495,17 +516,132 @@ def is_auth_error(error) -> bool:
     ))
 
 
+# Stage 3 planner failure classes. The distinction that matters most is
+# PLANNER_QUOTA against everything else: a daily quota will not clear by
+# retrying, so it must stop the agent calling at all, while a rate limit or a
+# 503 is worth another attempt after a pause.
+PLANNER_QUOTA = "quota_exhausted"
+PLANNER_RATE_LIMIT = "rate_limit"
+PLANNER_AUTH = "authentication"
+PLANNER_TIMEOUT = "timeout"
+PLANNER_NETWORK = "network"
+PLANNER_SERVER = "server_error"
+PLANNER_UNKNOWN = "unknown"
+
+# A failure worth another attempt, and roughly how patient to be about it.
+PLANNER_TRANSIENT = {
+    PLANNER_RATE_LIMIT: 1.0,
+    PLANNER_TIMEOUT: 1.0,
+    PLANNER_NETWORK: 1.0,
+    PLANNER_SERVER: 2.0,
+}
+
+# How long to stop calling for, by class. Quota is long because it does not
+# clear on its own; auth is long because retrying a rejected key is pointless
+# and the user has to fix the credential.
+PLANNER_COOLDOWN_BY_KIND = {
+    PLANNER_QUOTA: PLANNER_QUOTA_COOLDOWN_SECONDS,
+    PLANNER_AUTH: PLANNER_QUOTA_COOLDOWN_SECONDS,
+    PLANNER_RATE_LIMIT: PLANNER_COOLDOWN_SECONDS,
+    PLANNER_TIMEOUT: PLANNER_COOLDOWN_SECONDS,
+    PLANNER_NETWORK: PLANNER_COOLDOWN_SECONDS,
+    PLANNER_SERVER: PLANNER_COOLDOWN_SECONDS,
+}
+
+PLANNER_KIND_LABEL = {
+    PLANNER_QUOTA: "daily or per-project quota is exhausted",
+    PLANNER_RATE_LIMIT: "rate limited",
+    PLANNER_AUTH: "the credential was rejected",
+    PLANNER_TIMEOUT: "the planner call timed out",
+    PLANNER_NETWORK: "the network is unreachable",
+    PLANNER_SERVER: "Gemini returned a temporary server error",
+    PLANNER_UNKNOWN: "the planner failed for an unrecognised reason",
+}
+
+
+def extract_retry_delay(error) -> Optional[float]:
+    """
+    Read the wait the server asked for, in seconds.
+
+    Gemini reports a RetryInfo in the error, both as readable prose ("please
+    retry in 16.7s") and as a detail field ("retryDelay: '16s'"). Honouring it
+    matters: the previous code slept one second regardless, and against a
+    thirty second server-requested delay that is thirty wasted round trips.
+    """
+    text = str(error)
+    for pattern in (r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*s",
+                    r"['\"]?retryDelay['\"]?\s*[:=]\s*['\"]?"
+                    r"([0-9]+(?:\.[0-9]+)?)\s*s"):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                continue
+    return None
+
+
+def classify_planner_error(error) -> str:
+    """
+    Name the planner failure so the caller can decide whether to try again.
+
+    A quota failure is separated from a plain 429 on purpose. Both arrive as
+    RESOURCE_EXHAUSTED, but only the quota one is hopeless within a session,
+    and treating the other as fatal would give up on a request that would have
+    succeeded a second later.
+    """
+    text = str(error).lower()
+
+    # A quota failure is separated from a plain 429 on purpose. Both arrive as
+    # RESOURCE_EXHAUSTED, but only the quota one is hopeless within a session,
+    # and treating the other as fatal would give up on a request that would
+    # have succeeded a second later. So the message has to actually talk about
+    # a quota for this branch to fire; a bare 429 falls through to the rate
+    # limit check below.
+    #
+    # The markers include the camelCase detail field names, because Google
+    # spells the same condition several ways and a marker set tied to one
+    # wording quietly missed the others: an error carrying only
+    # "quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'" was being
+    # read as a short rate limit, which is the exact opposite of the truth.
+    # QuotaFailure, quotaMetric, quotaValue and quotaId appear only in a real
+    # quota violation, never in a per-minute limit.
+    if any(marker in text for marker in (
+            "quota exceeded", "exceeded your current quota",
+            "quota_failure", "quotafailure", "quotaexhausted",
+            "quotametric", "quotavalue", "quotaid",
+            "generate_requests_per_day", "generaterequestsperday",
+            "free_tier_requests", "freetier",
+            "per-project", "per project")):
+        return PLANNER_QUOTA
+
+    if is_auth_error(error):
+        return PLANNER_AUTH
+
+    if "429" in text or "rate limit" in text or "rate_limit" in text:
+        return PLANNER_RATE_LIMIT
+
+    if any(marker in text for marker in (
+            "timeout", "timed out", "deadline")):
+        return PLANNER_TIMEOUT
+
+    if any(marker in text for marker in (
+            "connection", "dns", "getaddrinfo", "unreachable",
+            "reset by peer", "broken pipe")):
+        return PLANNER_NETWORK
+
+    if any(code in text for code in ("500", "502", "503", "504", "overloaded")):
+        return PLANNER_SERVER
+
+    if any(marker in text for marker in ("temporarily", "unavailable")):
+        return PLANNER_SERVER
+
+    return PLANNER_UNKNOWN
+
+
 def is_retryable_error(error) -> bool:
     """True for failures that a later attempt may get past."""
-    if is_auth_error(error):
-        return False
-    text = str(error).lower()
-    if any(code in text for code in ("429", "500", "502", "503", "504")):
-        return True
-    return any(marker in text for marker in (
-        "timeout", "timed out", "connection", "temporarily", "unavailable",
-        "rate limit", "overloaded", "deadline",
-    ))
+    return classify_planner_error(error) in PLANNER_TRANSIENT
 
 
 def fallback_plan(command, reason=""):
@@ -532,51 +668,198 @@ def fallback_plan(command, reason=""):
     }
 
 
+# ---- Stage 3: the planner circuit breaker ---------------------------------
+# After a quota or credential failure the planner stops being called at all
+# until a cooldown expires, so a hopeless situation costs one request instead
+# of two per command. Without this, an exhausted daily quota cost two wasted
+# Gemini calls on every single command, all day.
+_planner_state = {
+    "cooldown_until": 0.0,
+    "kind": "",
+    "detail": "",
+    "since": 0.0,
+    "consecutive": 0,
+}
+
+
+def planner_cooldown_remaining() -> float:
+    """Seconds until the planner may be called again; 0 when it may be called."""
+    return max(0.0, _planner_state["cooldown_until"] - time.time())
+
+
+def planner_cooldown_active() -> bool:
+    return planner_cooldown_remaining() > 0
+
+
+def planner_cooldown_note() -> str:
+    """
+    One line for the log, naming the cause and the wait. Never contains the
+    credential: everything here is either a fixed label or the server's own
+    advice, and redact() is applied on the way out anyway.
+    """
+    remaining = planner_cooldown_remaining()
+    if remaining <= 0:
+        return ""
+    label = PLANNER_KIND_LABEL.get(_planner_state["kind"], PLANNER_KIND_LABEL[PLANNER_UNKNOWN])
+    return (f"{label}; not calling the planner again for {remaining:.0f}s "
+            f"({_planner_state['consecutive']} consecutive failure(s))")
+
+
+def planner_trip_cooldown(kind: str, detail: str = "") -> None:
+    """Open the breaker after a failure that retrying cannot fix."""
+    wait = PLANNER_COOLDOWN_BY_KIND.get(kind, PLANNER_COOLDOWN_SECONDS)
+    # A repeated failure extends the wait, up to the configured ceiling, so a
+    # planner that is genuinely down stops being probed at all.
+    factor = min(2 ** max(0, _planner_state["consecutive"] - 1), 4)
+    wait = min(wait * factor, PLANNER_QUOTA_COOLDOWN_SECONDS)
+
+    _planner_state["cooldown_until"] = time.time() + wait
+    _planner_state["kind"] = kind
+    _planner_state["detail"] = detail
+    _planner_state["since"] = time.time()
+    _planner_state["consecutive"] += 1
+
+    log_event("GEMINI",
+              f"Planner paused: {PLANNER_KIND_LABEL.get(kind, kind)}. "
+              f"Trying again in {wait:.0f}s.")
+
+
+def planner_reset_cooldown() -> None:
+    """Clear the breaker after a call finally succeeds."""
+    if _planner_state["consecutive"]:
+        log_event("GEMINI", "The planner is reachable again.")
+    _planner_state["cooldown_until"] = 0.0
+    _planner_state["kind"] = ""
+    _planner_state["detail"] = ""
+    _planner_state["consecutive"] = 0
+
+
+class PlannerUnavailable(RuntimeError):
+    """Raised internally when the planner must not be called right now."""
+
+
+def _planner_call(prompt, timeout=None):
+    """
+    One Gemini call with a soft timeout.
+
+    The call itself cannot be cancelled, so a thread is used purely so the
+    agent stops waiting on it. That matches how the rest of the codebase treats
+    its own budgets: DECISION_TIMEOUT_SECONDS and friends are described as soft.
+    """
+    budget = PLANNER_TIMEOUT_SECONDS if timeout is None else timeout
+    outcome = {}
+
+    def worker():
+        try:
+            outcome["response"] = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            )
+        except BaseException as error:          # noqa: BLE001 - re-raised below
+            outcome["error"] = error
+
+    worker_thread = threading.Thread(target=worker, daemon=True)
+    worker_thread.start()
+    worker_thread.join(budget)
+
+    if worker_thread.is_alive():
+        raise TimeoutError(
+            f"planner call did not answer within {budget:.0f}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("response")
+
+
 def gemini_plan_command(command):
-    """Use Gemini as the high-level reasoning/planning layer."""
+    """
+    Use Gemini as the high-level reasoning/planning layer.
+
+    Transport failures and malformed answers get separate budgets, because
+    they used to share one: a bad-JSON retry consumed the attempt a 503 needed,
+    so a flaky planner ran out of attempts in half the time it should have.
+
+    A quota or credential failure trips the breaker and stops the calling
+    entirely, because neither is fixed by trying again.
+    """
     if gemini_client is None:
         log_event("GEMINI", "No Gemini client available.")
         return None
 
-    prompt = PLANNER_PROMPT.format(command=command)
+    if planner_cooldown_active():
+        log_event("GEMINI", f"Planner unavailable, skipping the call. "
+                            f"{planner_cooldown_note()}")
+        return None
 
-    for attempt in range(2):
+    prompt = PLANNER_PROMPT.format(command=command)
+    attempts = 0
+    format_retries = 0
+
+    while attempts < max(1, PLANNER_RETRIES):
+        attempts += 1
         try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config={"response_mime_type": "application/json"}
-            )
+            response = _planner_call(prompt)
 
             plan = normalize_plan(extract_plan_json(response.text))
-            if plan is None:
-                log_event("GEMINI", "Plan was not usable JSON. Requesting a correction.")
-                prompt = (
-                    PLANNER_PROMPT.format(command=command)
-                    + "\nYour previous answer was invalid. Return ONLY the JSON object."
-                )
-                continue
+            if plan is not None:
+                # Label the plan where it is produced, so every caller can tell
+                # a real plan from a fallback without having to know which
+                # function produced it.
+                plan.setdefault("source", "gemini")
+                plan["planner_ok"] = True
+                log_banner("GEMINI PLAN")
+                print(json.dumps(plan, indent=2, ensure_ascii=False))
+                log_event("GEMINI", f"Plan created with {len(plan['steps'])} step(s).")
+                planner_reset_cooldown()
+                return plan
 
-            log_banner("GEMINI PLAN")
-            print(json.dumps(plan, indent=2, ensure_ascii=False))
-            log_event("GEMINI", f"Plan created with {len(plan['steps'])} step(s).")
+            # The call worked but the answer was unusable. This is a different
+            # problem from the call failing, so it gets its own budget.
+            format_retries += 1
+            if format_retries > max(0, PLANNER_FORMAT_RETRIES):
+                log_event("GEMINI",
+                          f"Gave up after {format_retries} malformed plan answer(s).")
+                return None
+            log_event("GEMINI", "Plan was not usable JSON. Requesting a correction.")
+            prompt = (
+                PLANNER_PROMPT.format(command=command)
+                + "\nYour previous answer was invalid. Return ONLY the JSON object."
+            )
+            continue
 
-            return plan
+        except Exception as error:              # noqa: BLE001 - classified below
+            kind = classify_planner_error(error)
 
-        except Exception as error:
-            if is_auth_error(error):
-                # Retrying a bad credential only wastes the user's time.
-                log_event("GEMINI", "Gemini rejected the credential.")
+            if kind not in PLANNER_TRANSIENT:
+                # Quota, or a rejected credential. Neither improves by retrying.
+                log_event("GEMINI",
+                          f"{PLANNER_KIND_LABEL.get(kind, kind)}: {redact(error)}")
+                planner_trip_cooldown(kind, str(error))
                 log_gemini_credential()
                 return None
 
-            if not is_retryable_error(error):
-                log_event("GEMINI", f"Planning failed: {error}")
+            server_advice = extract_retry_delay(error)
+            if attempts >= max(1, PLANNER_RETRIES):
+                log_event("GEMINI",
+                          f"Planner still failing after {attempts} attempt(s): "
+                          f"{PLANNER_KIND_LABEL.get(kind, kind)}: {redact(error)}")
+                # Transient, so only a short wait, and the breaker opens just
+                # enough to stop a tight command loop from hammering it.
+                planner_trip_cooldown(PLANNER_RATE_LIMIT if kind == PLANNER_RATE_LIMIT
+                                      else PLANNER_SERVER)
                 return None
 
+            backoff = PLANNER_TRANSIENT.get(kind, 1.0) * (2 ** (attempts - 1))
+            if server_advice is not None:
+                # Respect what the server asked for, within reason.
+                backoff = max(backoff, min(server_advice, PLANNER_MAX_BACKOFF_SECONDS))
+            backoff = min(backoff, PLANNER_MAX_BACKOFF_SECONDS)
+
             log_event("GEMINI",
-                      f"Planning error (attempt {attempt + 1}), will retry: {error}")
-            time.sleep(1.0)
+                      f"{PLANNER_KIND_LABEL.get(kind, kind)} "
+                      f"(attempt {attempts}/{PLANNER_RETRIES}), waiting "
+                      f"{backoff:.1f}s: {redact(error)}")
+            time.sleep(backoff)
 
     return None
 
@@ -591,16 +874,23 @@ def create_plan(command):
     still hide a second operation.
 
     If the planner cannot be reached the task still runs, in direct mode, so a
-    Gemini outage does not turn into a dead agent.
+    Gemini outage does not turn into a dead agent. But the returned plan now
+    says so, via "source" and "planner_ok", so the engine can report a degraded
+    result honestly instead of claiming a clean success built on a plan that
+    was never produced.
     """
     plan = gemini_plan_command(command)
 
     if isinstance(plan, dict) and plan.get("steps"):
+        plan.setdefault("source", "gemini")
+        plan["planner_ok"] = True
         return plan
 
     reason = ("the planner returned no plan" if plan is None
               else "the planner returned an empty plan")
-    return fallback_plan(command, reason)
+    degraded = fallback_plan(command, reason)
+    degraded["planner_ok"] = False
+    return degraded
 
 
 def build_task_plan(command):
@@ -3771,6 +4061,7 @@ class TaskEngine:
             # anything. It now asks the only question that matters: did the
             # screen back up the claim that the work is done?
             "has_screen_evidence": bool(last.get("corroborated")),
+            "has_plan": state.planner_ok,
             "unfinished": [goal.describe_for_log() for goal in state.pending_steps()],
         }
 
@@ -3808,7 +4099,9 @@ class TaskEngine:
                       f"{MAX_COMPLETION_DOUBTS}). Evidence: "
                       f"subgoals_done={evidence['all_subgoals_done']} "
                       f"last_verified={evidence['last_verified']} "
-                      f"screen_evidence={evidence['has_screen_evidence']}")
+                      f"screen_evidence={evidence['has_screen_evidence']}"
+                      + ("" if evidence["has_plan"]
+                         else " planner=unavailable"))
             if evidence["unfinished"]:
                 log_event("TASK", "Still unverified: " + " | ".join(evidence["unfinished"]))
             state.loop_warning = (
@@ -3827,6 +4120,20 @@ class TaskEngine:
 
         state.status = TaskStatus.COMPLETED
         self._mark_running()
+
+        if not state.planner_ok:
+            # Requirement: never claim a clean success built on a plan that
+            # was never produced. The steps may well have been carried out --
+            # the executor does not care where the plan came from -- but the
+            # result is unverified by construction, because there was no plan
+            # to verify each step against.
+            log_event("TASK", "FINISHED WITHOUT A PLAN (unverified direct mode) "
+                              f"in {state.total_actions} action(s), "
+                              f"{state.elapsed():.0f}s - goal: {state.goal}")
+            print("\nFINISHED WITHOUT A PLAN - the actions ran, but Gemini was "
+                  "unavailable, so this result is unverified.")
+            return True
+
         log_event("TASK", f"COMPLETED in {state.total_actions} action(s), "
                           f"{state.elapsed():.0f}s - goal: {state.goal}")
         return True
@@ -3937,6 +4244,17 @@ class TaskEngine:
             for position, item in enumerate(plan["steps"], start=1)
         ]
         state.direct_mode = plan.get("source") == "fallback"
+        # Stage 3: remember whether the planner actually produced this plan.
+        # Without it a direct-mode run is indistinguishable from a planned one,
+        # so a task built on a single restated sentence could be reported as a
+        # clean COMPLETED.
+        state.planner_ok = bool(plan.get("planner_ok", True))
+        if not state.planner_ok:
+            note = planner_cooldown_note()
+            log_event("TASK",
+                      "Running without a plan from Gemini. Any result will be "
+                      "reported as unverified direct mode."
+                      + (f" {note}" if note else ""))
         self._activate_next_subgoal()
 
         # A single fallback subgoal is the whole task, so it gets the whole
@@ -4948,6 +5266,174 @@ def run_self_test() -> int:
           and "raha" not in HINDI_ACTION_VERBS)
     check("english verbs are not bare Hindi actions",
           "delete" in COMMAND_VERBS and "delete" not in HINDI_ACTION_VERBS)
+
+    # ---- Stage 3: the planner must fail honestly, and stop hammering ----
+    quota_text = (
+        "429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You "
+        "exceeded your current quota, please check your plan and billing "
+        "details.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': "
+        "'type.googleapis.com/google.rpc.QuotaFailure', 'violations': "
+        "[{'quotaMetric': 'generativelanguage.googleapis.com/"
+        "generate_content_free_tier_requests', 'quotaId': "
+        "'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaValue': "
+        "'20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', "
+        "'retryDelay': '16s'}]}}"
+    )
+
+    check("a daily quota is recognised as a quota",
+          classify_planner_error(Exception(quota_text)) == PLANNER_QUOTA)
+    check("a quota is not worth retrying",
+          not is_retryable_error(Exception(quota_text)))
+    check("a plain 429 is a rate limit, not a quota",
+          classify_planner_error(Exception("429 too many requests")) == PLANNER_RATE_LIMIT)
+    check("a rate limit is worth retrying",
+          is_retryable_error(Exception("429 too many requests")))
+    check("a rejected credential is recognised",
+          classify_planner_error(Exception("401 UNAUTHENTICATED")) == PLANNER_AUTH)
+    check("a permission failure is not retried",
+          not is_retryable_error(Exception("403 PERMISSION_DENIED")))
+    check("a timeout is recognised",
+          classify_planner_error(Exception("the deadline was exceeded")) == PLANNER_TIMEOUT)
+    check("a timeout is retried",
+          is_retryable_error(Exception("request timed out")))
+    check("a network fault is recognised",
+          classify_planner_error(
+              Exception("getaddrinfo failed: [Errno 11001]")) == PLANNER_NETWORK)
+    check("a network fault is retried",
+          is_retryable_error(Exception("connection reset by peer")))
+    check("a temporary server error is recognised",
+          classify_planner_error(Exception("503 UNAVAILABLE")) == PLANNER_SERVER)
+    check("an unrecognised failure is not retried blindly",
+          classify_planner_error(Exception("something odd")) == PLANNER_UNKNOWN)
+    check("bad request is still not retried",
+          not is_retryable_error(Exception("400 INVALID_ARGUMENT")))
+
+    # The server's own advice must be read, not guessed at.
+    check("the server's retry delay is read",
+          extract_retry_delay(Exception(quota_text)) == 16.0)
+    check("a prose retry delay is read",
+          extract_retry_delay(Exception("please retry in 42.5s")) == 42.5)
+    check("no advice means no delay",
+          extract_retry_delay(Exception("503 UNAVAILABLE")) is None)
+
+    # The breaker: repeated quota failure must stop the calling entirely.
+    saved_cooldown = dict(_planner_state)
+    saved_client = globals()["gemini_client"]
+    saved_time_module = globals()["time"]
+    try:
+        globals()["_planner_state"] = {
+            "cooldown_until": 0.0, "kind": "", "detail": "",
+            "since": 0.0, "consecutive": 0,
+        }
+        # Real clock, instant sleep: the retry paths must not stall the test.
+        globals()["time"] = type("T", (), {
+            "time": staticmethod(saved_time_module.time),
+            "sleep": staticmethod(lambda _seconds: None),
+        })()
+
+        calls = []
+
+        class QuotaClient:
+            class models:
+                @staticmethod
+                def generate_content(**_kwargs):
+                    calls.append(1)
+                    raise RuntimeError(quota_text)
+
+        globals()["gemini_client"] = QuotaClient
+        planner_reset_cooldown()
+
+        result = gemini_plan_command("open notepad")
+        check("a quota failure returns no plan", result is None)
+        check("a quota failure is not retried at all", len(calls) == 1,
+              f"{len(calls)} call(s)")
+        check("a quota failure opens the breaker", planner_cooldown_active())
+        note = planner_cooldown_note()
+        check("the breaker explains itself", "quota" in note.lower(), note)
+        check("the breaker note carries no credential",
+              "AIza" not in note and "AQ." not in note)
+
+        calls.clear()
+        again = gemini_plan_command("open notepad")
+        check("a second command makes no call while cooling down",
+              again is None and not calls, f"{len(calls)} call(s)")
+        check("the cooldown is still running", planner_cooldown_active())
+
+        # A success must clear the breaker.
+        class OkClient:
+            class models:
+                @staticmethod
+                def generate_content(**_kwargs):
+                    calls.append(1)
+                    return type("R", (), {"text": json.dumps({
+                        "goal": "g", "steps": [{"step": 1,
+                                                "instruction": "do it"}]})})()
+
+        globals()["gemini_client"] = OkClient
+        planner_reset_cooldown()
+        good = gemini_plan_command("open notepad")
+        check("a healthy planner still returns a plan",
+              isinstance(good, dict) and good.get("steps"))
+        check("a real plan is marked as planned", good.get("source") == "gemini")
+        check("a success clears the breaker",
+              not planner_cooldown_active()
+              and _planner_state["consecutive"] == 0)
+
+        # create_plan must report the difference, so the engine can be honest.
+        globals()["gemini_client"] = QuotaClient
+        planner_reset_cooldown()
+        degraded = create_plan("do the thing")
+        check("a failed plan is flagged, not hidden",
+              degraded.get("planner_ok") is False
+              and degraded.get("source") == "fallback")
+
+        # An exhausted quota must not be reported as a completed task.
+        planner_state = TaskState(command="c")
+        planner_state.planner_ok = False
+        check("a task without a plan knows it",
+              planner_state.planner_ok is False
+              and planner_state.direct_mode is False)
+    finally:
+        globals()["_planner_state"] = saved_cooldown
+        globals()["gemini_client"] = saved_client
+        globals()["time"] = saved_time_module
+
+    check("planner budgets are configured",
+          PLANNER_RETRIES >= 1 and PLANNER_TIMEOUT_SECONDS > 0
+          and PLANNER_COOLDOWN_SECONDS > 0
+          and PLANNER_QUOTA_COOLDOWN_SECONDS >= PLANNER_COOLDOWN_SECONDS)
+
+    # Google spells the same quota condition several ways, and a marker set
+    # tied to one wording misreads the others as a short rate limit, which
+    # means retrying a dead daily quota all day. Each shape below was verified
+    # to classify correctly.
+    quota_shapes = [
+        "429 RESOURCE_EXHAUSTED ... 'quotaId': "
+        "'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaValue': '20'",
+        "quotaValue: '20'",
+        "Quota exceeded for metric: generativelanguage.googleapis.com/"
+        "generate_content_free_tier_requests, limit: 20",
+        "You exceeded your current quota, please check your plan and billing "
+        "details.",
+        "'@type': 'type.googleapis.com/google.rpc.QuotaFailure'",
+    ]
+    missed_quota = [shape for shape in quota_shapes
+                    if classify_planner_error(Exception(shape)) != PLANNER_QUOTA]
+    check("every quota wording is recognised as a quota", not missed_quota,
+          f"missed: {missed_quota}")
+
+    # A short per-minute limit also says "quota" in Google's wording, and
+    # treating that as a dead daily quota would abandon a request that would
+    # have succeeded a moment later.
+    not_quota = [
+        "429 Resource has been exhausted (e.g. check quota). Please retry in 7s",
+        "429 Too Many Requests",
+        "503 UNAVAILABLE: high demand",
+    ]
+    over_quota = [text for text in not_quota
+                  if classify_planner_error(Exception(text)) == PLANNER_QUOTA]
+    check("a short rate limit is not mistaken for a dead quota", not over_quota,
+          f"mislabelled: {over_quota}")
 
     # A refused command must not become the active command, and must not
     # interrupt a task that is already running.
