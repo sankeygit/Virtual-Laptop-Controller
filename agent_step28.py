@@ -4231,6 +4231,38 @@ def run_self_test() -> int:
         check(f"phase2 action {name}", name in ACTION_SPECS)
         check(f"phase2 handler {name}", name in ACTION_HANDLERS)
 
+    # 10b-bis. browser shortcuts send raw keystrokes, so they must refuse to
+    # fire when the focused window is not a browser. Sending Ctrl+H into
+    # Notepad is worse than doing nothing at all.
+    import agent_browser as _browser
+    _real_foreground = _browser.foreground_title
+    try:
+        fired = []
+        guarded = _browser._shortcut(lambda: fired.append(1) or True)
+
+        _browser.foreground_title = lambda: "quarterly report - Notepad"
+        check("browser shortcut refuses outside a browser",
+              guarded() is False and not fired)
+
+        _browser.foreground_title = lambda: "a page - Google Chrome"
+        check("browser shortcut fires inside a browser",
+              guarded() is True and fired == [1])
+
+        for title in ("a page - Google Chrome", "New Tab - Microsoft Edge",
+                      "x - Mozilla Firefox"):
+            check(f"focused browser detected: {title}",
+                  _browser.is_browser_focused(title))
+        for title in ("report.txt - Notepad", "Program Manager", ""):
+            check(f"non-browser rejected: {title or '(empty)'}",
+                  not _browser.is_browser_focused(title))
+    finally:
+        _browser.foreground_title = _real_foreground
+
+    # The browser zoom used pyautogui key names that do not exist. The bare
+    # except swallowed the error, so zoom silently never worked.
+    check("browser zoom key names are real pyautogui keys",
+          {"add", "subtract"} <= set(pyautogui.KEYBOARD_KEYS))
+
     for name in ("LOCK_PC", "RUN_COMMAND", "CREATE_FILE", "RENAME_FILE",
                  "COPY_FILE", "MOVE_FILE", "DELETE_FILE", "SHUTDOWN_PC",
                  "RESTART_PC", "SIGN_OUT_PC", "SLEEP_PC", "EMPTY_RECYCLE_BIN",

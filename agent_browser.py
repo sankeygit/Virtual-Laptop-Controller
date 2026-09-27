@@ -305,12 +305,15 @@ def zoom(delta):
     """Zoom in or out by one step. delta: +1 in, -1 out, 0 reset."""
     import pyautogui
     try:
+        # pyautogui has no 'plus'/'minus' key names; the numeric keypad and
+        # main-row spellings are 'add'/'subtract'. Passing the old names
+        # raised, the bare except below swallowed it, and zoom did nothing.
         if delta == 0:
             pyautogui.hotkey("ctrl", "0")
         elif delta > 0:
-            pyautogui.hotkey("ctrl", "plus")
+            pyautogui.hotkey("ctrl", "add")
         else:
-            pyautogui.hotkey("ctrl", "minus")
+            pyautogui.hotkey("ctrl", "subtract")
         time.sleep(0.05)
         return True
     except Exception:
@@ -365,7 +368,20 @@ def handle_open_private_window(browser=None, **_):
 
 
 def _shortcut(function):
+    """
+    Wrap a raw-keystroke shortcut so it only fires inside a browser.
+
+    These actions are pure pyautogui hotkeys with no way to tell what they
+    hit. Without this guard, asking for the browser history while Notepad is
+    focused types Ctrl+H into Notepad. Returning False (not a string) is
+    deliberate: a string return is read by the engine as success plus
+    information, and nothing was actually pressed.
+    """
     def handler(**_):
+        if not is_browser_focused(foreground_title()):
+            print("WARNING: no browser window is focused, so the keystroke "
+                  "was not sent. Use OPEN_URL_IN or ACTIVATE_WINDOW first.")
+            return False
         return function()
     return handler
 
@@ -430,6 +446,11 @@ def register(register_spec, register_handler):
 
     for name, function, expect in shortcuts:
         register_spec({
-            "name": name, "example": "", "expect": expect,
+            "name": name, "example": "",
+            # The precondition is part of the expectation, so the model knows
+            # this needs a focused browser rather than discovering it by
+            # failing. These actions send raw keystrokes and cannot recover
+            # on their own once they land in the wrong window.
+            "expect": f"{expect} Requires a browser window to be focused.",
         })
         register_handler(name, _shortcut(function))
