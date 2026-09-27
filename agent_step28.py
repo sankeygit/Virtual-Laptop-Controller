@@ -1984,6 +1984,20 @@ def screens_differ(before, after, threshold=SCREEN_CHANGE_THRESHOLD) -> bool:
     return screen_change_score(before, after) > threshold
 
 
+def screen_change_verdict(before, after) -> Optional[bool]:
+    """
+    Compare two screens, or admit that they cannot be compared.
+
+    Returns True/False when both frames exist, and None when either is
+    missing. None is deliberately not False and deliberately not True: a
+    missing screenshot is the absence of evidence, and treating it as a
+    change is how a claimed success gets corroborated by nothing at all.
+    """
+    if before is None or after is None:
+        return None
+    return screens_differ(before, after)
+
+
 def screen_change_note(before, after) -> str:
     if before is None or after is None:
         return "change unknown"
@@ -3108,7 +3122,12 @@ class TaskEngine:
             return None, False
 
         if before is None:
-            return after, True
+            # No comparison is possible, so no change is claimed. This used to
+            # return True, which meant a missing before-shot silently
+            # corroborated any success the model cared to assert.
+            log_event("SCREEN", f"{action.name}: no before-shot to compare "
+                                "against, so the screen cannot confirm it")
+            return after, False
 
         changed = screens_differ(before, after)
 
@@ -3640,7 +3659,23 @@ class TaskEngine:
                 continue
 
             state.current_screen = screenshot
-            before = self._last_screenshot
+
+            # `screenshot` IS the pre-action screen: the decision was just made
+            # from it, so it is the correct thing to compare the after-shot
+            # against. This used to be self._last_screenshot, which is None on
+            # the first action of a task and one whole decide-and-verify cycle
+            # stale on every action after that. Both are wrong.
+            #
+            # The effect was not subtle. before was always None for a first
+            # action, _observe_after reported "no comparison possible" as
+            # changed=True, and every claimed success was rubber-stamped. In a
+            # direct-mode plan, where every task is a single step, that is every
+            # step of every task -- an end-to-end run reported COMPLETED on a
+            # goal it never achieved, with "change unknown" in 8 verifications
+            # out of 8. The codebase's own convention agrees: recovery already
+            # passes a failed attempt's after-shot as the before for the next
+            # action (_perform_action(recovery_action, after)).
+            before = screenshot
             self._last_screenshot = screenshot
 
             state.status = TaskStatus.EXECUTING
@@ -4375,6 +4410,45 @@ def run_self_test() -> int:
     check("uncorroborated budget is configured",
           isinstance(MAX_UNCORROBORATED_SUCCESSES, int)
           and MAX_UNCORROBORATED_SUCCESSES > 0)
+
+    # ---- Stage 1: a missing screen is not evidence of a change ----
+    # before used to be self._last_screenshot, which is None on the first
+    # action of a task, so every direct-mode step verified against nothing.
+    same_frame = Image.new("RGB", (320, 200), (30, 30, 30))
+    other_frame = Image.new("RGB", (320, 200), (220, 220, 220))
+    check("two comparable frames give a verdict",
+          screen_change_verdict(same_frame, other_frame) is True)
+    check("identical comparable frames give no change",
+          screen_change_verdict(same_frame, same_frame) is False)
+    check("a missing before frame is unknown, not changed",
+          screen_change_verdict(None, other_frame) is None)
+    check("a missing after frame is unknown, not changed",
+          screen_change_verdict(same_frame, None) is None)
+    check("no frames at all is unknown, not changed",
+          screen_change_verdict(None, None) is None)
+
+    # An unknown verdict must not corroborate a claim, but it must not
+    # corroborate a failure either -- the fallback path already handles that.
+    unknown_claim = _parse_verify_response(
+        "RESULT: SUCCESS\nSTEP_COMPLETE: YES\nREASON: done", changed=False,
+        expects_change=True)
+    check("an unknown screen cannot corroborate success",
+          unknown_claim["success"] is True
+          and unknown_claim["corroborated"] is False)
+
+    # The engine must treat a missing before-shot as no change at all.
+    stage1_engine = TaskEngine()
+    stage1_engine.state = TaskState(command="stage1")
+    real_capture = globals()["capture_screen"]
+    try:
+        globals()["capture_screen"] = lambda *a, **k: other_frame
+        stage1_engine.state.last_screenshot = None
+        _, observed_change = stage1_engine._observe_after(
+            Action("WAIT", {"SECONDS": 0}), None)
+        check("a missing before-shot observes no change, not a change",
+              observed_change is False)
+    finally:
+        globals()["capture_screen"] = real_capture
 
     # ---- Phase 3: per subgoal record and timing ----
     goal = Subgoal(index=1, instruction="do the thing")
