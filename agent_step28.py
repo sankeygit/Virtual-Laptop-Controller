@@ -109,6 +109,34 @@ ACTION_TIMEOUT_SECONDS = 30.0      # soft budget for one executor call
 LAUNCH_SETTLE_SECONDS = 2.5       # extra patience for app launch / navigation
 SCREEN_CAPTURE_ATTEMPTS = 3        # retries when a screenshot fails
 
+# How many tokens the model may spend on one decision. This was hard-coded at
+# 96, which is the most likely reason a live run produced
+#   ACTION: OPEN_APP APP: notepad
+#   PARAMETER:
+#   ACTION: DONE
+#   <PARAMETER>:            (x10)
+# The model is told to return exactly one action, and 96 tokens is tight enough
+# that a 2B model runs out of anything worth saying and fills the remainder by
+# repeating itself. Only the first line was ever read, so the repetition was
+# invisible. Raised to 160 and made configurable so it can be tuned, or lowered
+# on a machine with less memory.
+DECISION_MAX_NEW_TOKENS = int(os.environ.get("QWEN_AGENT_DECISION_TOKENS", "160"))
+
+# How many times the same action may appear in one answer before the answer is
+# treated as the model being stuck. Two is already a loop: the model is asked
+# for exactly one action, so a second copy of the same one carries no
+# information.
+DEGENERATE_REPEAT_LIMIT = int(
+    os.environ.get("QWEN_AGENT_DEGENERATE_REPEAT_LIMIT", "3"))
+
+# A backstop for rambling that repetition alone would not catch, such as a
+# model counting parameters upwards: WAIT 1, WAIT 2, WAIT 3. Each action is
+# distinct so none of them repeats, but the model is plainly not returning the
+# single action it was asked for. The limit is generous, because two or three
+# different actions in one answer is verbosity the parser has always tolerated.
+DEGENERATE_CHUNK_LIMIT = int(
+    os.environ.get("QWEN_AGENT_DEGENERATE_CHUNK_LIMIT", "5"))
+
 # Screen observation.
 DECISION_IMAGE_SIZE = (1152, 648)  # image given to Qwen for a decision
 VERIFY_IMAGE_SIZE = (896, 504)     # smaller images for the 2-image verify call
@@ -1702,6 +1730,30 @@ def is_sensitive_action(action):
     return action in SENSITIVE_ACTIONS
 
 
+def search_engine_hint() -> str:
+    """
+    The engine names the browser module can really reach, for the prompt.
+
+    Stage 4c. SEARCH_WEB_ENGINE's example only ever showed "duckduckgo", so the
+    google, bing and youtube templates were implemented but invisible to the
+    model. That is why "open YouTube and search for a song" degraded into
+    hunting for a search box: one action with ENGINE: youtube was never
+    something the model had been shown.
+    """
+    try:
+        import agent_browser
+        names = sorted(agent_browser.SEARCH_ENGINE_TEMPLATES)
+    except Exception as error:
+        return ""
+    if not names:
+        return ""
+    return ("\nSEARCH_WEB_ENGINE: ENGINE must be one of "
+            + ", ".join(names)
+            + ". Use ENGINE: youtube to search YouTube directly, which reaches a "
+              "list of results in one action instead of opening a site and "
+              "clicking through it.")
+
+
 def render_action_list():
     """The exact action vocabulary handed to Qwen (kept in sync automatically)."""
     lines = []
@@ -1715,7 +1767,7 @@ def render_action_list():
 
     lines.append("DONE  (the complete user goal is finished)")
     lines.append("STEP_DONE  (the current plan step is finished, more steps remain)")
-    return "\n".join(lines)
+    return "\n".join(lines) + search_engine_hint()
 
 
 def render_expected(spec: ActionSpec, params: Dict[str, Any]) -> str:
@@ -2074,11 +2126,95 @@ def coerce_params(spec: ActionSpec, text: str) -> Tuple[Dict[str, Any], Optional
     return params, None
 
 
+def action_names_in(text: str) -> List[str]:
+    """Every action name the answer claims, in the order it claims them."""
+    return [match.group(1).upper()
+            for match in ACTION_HEADER.finditer(text or "")]
+
+
+def action_chunks_in(text: str) -> List[Tuple[str, str]]:
+    """
+    The answer split into one (name, signature) per claimed action.
+
+    The signature includes the parameters, which is the point. Counting bare
+    names called "click three different places" a stuck loop, which it is not:
+    CLICK at (10,10), (20,20) and (30,30) is three distinct intentions. The
+    captured failure repeated DONE with no parameters at all, so signatures
+    separate the two cases exactly.
+    """
+    matches = list(ACTION_HEADER.finditer(text or ""))
+    chunks = []
+    for position, match in enumerate(matches):
+        end = (matches[position + 1].start()
+               if position + 1 < len(matches) else len(text))
+        signature = " ".join(text[match.start():end].split())
+        chunks.append((match.group(1).upper(), signature))
+    return chunks
+
+
+def is_degenerate_answer(text: str, repeat_limit: int = None) -> Optional[str]:
+    """
+    Detect a model answer that has stopped thinking, or return None if it is fine.
+
+    The failure this catches was captured in a live run:
+
+        ACTION: OPEN_APP APP: notepad
+        PARAMETER:
+        ACTION: DONE
+        <PARAMETER>:
+        ACTION: DONE            (x10)
+
+    parse_qwen_action reads the first line and ignores the rest, so this looked
+    like a perfectly good answer and the repetition was invisible. It was
+    correct by luck. On another run the arbitrary first line could have been
+    DONE, and the agent would have claimed the whole task finished.
+
+    Two shapes count as degenerate, and nothing else:
+
+    * one identical action repeated, which is the loop above. Repetition is
+      measured on name AND parameters, so three different clicks are not a
+      loop but three identical waits are;
+    * an ACTION: line whose name is not in the vocabulary at all, which is the
+      model emitting structure without content.
+
+    A legitimate answer may contain several DIFFERENT actions. The parser has
+    always tolerated that, and this must not start rejecting it -- being
+    verbose is not the same as being stuck.
+    """
+    if not text:
+        return None
+
+    limit = DEGENERATE_REPEAT_LIMIT if repeat_limit is None else repeat_limit
+    chunks = action_chunks_in(text)
+
+    if not chunks:
+        return None
+
+    counts = {}
+    for name, signature in chunks:
+        counts[signature] = counts.get(signature, 0) + 1
+    worst_signature, worst_count = max(counts.items(), key=lambda item: item[1])
+    if worst_count >= limit:
+        return (f"the answer repeats '{worst_signature}' {worst_count} times, "
+                "which is the model stuck rather than deciding")
+
+    for name, _signature in chunks:
+        key = re.sub(r"[^A-Z0-9]", "", name)
+        if key not in ACTION_NAME_LOOKUP:
+            return (f"the answer contains an action the agent does not have: "
+                    f"{name}")
+
+    if len(chunks) > DEGENERATE_CHUNK_LIMIT:
+        return (f"the answer claims {len(chunks)} actions at once, rather than "
+                "the single action that was requested")
+
+    return None
+
+
 def parse_qwen_action(text: str) -> Optional[Action]:
     """Validate one model answer. Returns None when it is not a legal action."""
     if not text:
         return None
-
     header = ACTION_HEADER.search(text)
     if not header:
         return None
@@ -2450,7 +2586,7 @@ def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Option
         response = _generate_with_images(
             [screenshot],
             build_decision_prompt(state),
-            max_new_tokens=96
+            max_new_tokens=DECISION_MAX_NEW_TOKENS
         )
     except Exception as error:
         log_event("ERROR", f"Screen decision failed: {redact(error)}")
@@ -3842,6 +3978,26 @@ class TaskEngine:
         self._record_progress(action, changed)
         return result, changed
 
+    def _usable_action(self, response) -> Tuple[Optional[Action], str]:
+        """
+        Turn a model answer into an action, or explain why it cannot be used.
+
+        The order matters. A stuck answer is rejected BEFORE parsing, because
+        parse_qwen_action reads the first ACTION line and ignores everything
+        after it. On the captured failure -- a good action followed by nine
+        copies of DONE -- parsing succeeded and the first line happened to be
+        right. Nothing checked the rest, so the answer was accepted for the
+        wrong reason, and on another run the first line could have been DONE,
+        which would have ended the task on its first step.
+        """
+        degenerate = is_degenerate_answer(response)
+        if degenerate is not None:
+            return None, degenerate
+        action = parse_qwen_action(response)
+        if action is None:
+            return None, "no legal action could be read from it"
+        return action, ""
+
     def _decide(self, screenshot) -> Optional[Action]:
         """One decision, with bounded repair of malformed model output."""
         state = self.state
@@ -3850,18 +4006,18 @@ class TaskEngine:
         if response is None:
             return None
 
-        action = parse_qwen_action(response)
+        action, why = self._usable_action(response)
 
         for _ in range(MAX_PARSE_REPAIRS):
             if action is not None:
                 return action
 
-            log_event("QWEN", f"Unusable action output: {response[:160]}")
-            state.errors.append("the model produced an unusable action")
+            log_event("QWEN", f"Discarding the answer ({why}): {response[:160]}")
+            state.errors.append(f"the model produced an unusable action: {why}")
             response = ask_qwen_to_repair(state, screenshot, response)
             if response is None:
                 return None
-            action = parse_qwen_action(response)
+            action, why = self._usable_action(response)
 
         log_event("QWEN", "Still no legal action after repair attempts.")
         return None
@@ -5434,6 +5590,94 @@ def run_self_test() -> int:
                   if classify_planner_error(Exception(text)) == PLANNER_QUOTA]
     check("a short rate limit is not mistaken for a dead quota", not over_quota,
           f"mislabelled: {over_quota}")
+
+    # ---- Stage 4: decision integrity ----
+    # The exact answer captured from a live run. parse_qwen_action reads the
+    # first line and is perfectly happy with it; the nine copies of DONE after
+    # it were invisible.
+    stuck = ("ACTION: OPEN_APP APP: notepad\nPARAMETER: \nACTION: DONE\n"
+             "<PARAMETER>: \n" + "ACTION: DONE\n<PARAMETER>: \n" * 9)
+    check("the captured stuck answer is detected",
+          is_degenerate_answer(stuck) is not None,
+          str(is_degenerate_answer(stuck)))
+    check("the stuck answer still parses to something",
+          parse_qwen_action(stuck) is not None)
+    check("but it is refused before use",
+          TaskEngine()._usable_action(stuck)[0] is None)
+
+    # Being verbose is not being stuck. Several DIFFERENT actions must still be
+    # accepted, because the parser has always tolerated that and rejecting it
+    # would be a regression.
+    verbose_ok = "ACTION: OPEN_APP APP: chrome\nACTION: WAIT SECONDS: 2\nACTION: TYPE TEXT: hello"
+    check("several different actions are not degeneracy",
+          is_degenerate_answer(verbose_ok) is None)
+    check("a verbose answer still yields its first action",
+          TaskEngine()._usable_action(verbose_ok)[0] is not None)
+
+    check("a single clean action is fine",
+          is_degenerate_answer("ACTION: CLICK X: 10 Y: 20") is None)
+    check("the same action twice is tolerated",
+          is_degenerate_answer("ACTION: WAIT SECONDS: 1\nACTION: WAIT SECONDS: 2") is None)
+    check("the same action three times is degeneracy",
+          is_degenerate_answer("ACTION: WAIT SECONDS: 1\n" * 3) is not None)
+    check("the same action with different values is not a loop",
+          is_degenerate_answer(
+              "ACTION: WAIT SECONDS: 1\nACTION: WAIT SECONDS: 2\n"
+              "ACTION: WAIT SECONDS: 3") is None)
+    check("three different clicks are not a loop",
+          is_degenerate_answer(
+              "ACTION: CLICK X: 10 Y: 10\nACTION: CLICK X: 20 Y: 20\n"
+              "ACTION: CLICK X: 30 Y: 30") is None)
+    check("rambling that repeats nothing is still caught",
+          is_degenerate_answer(
+              "ACTION: WAIT SECONDS: 1\nACTION: WAIT SECONDS: 2\n"
+              "ACTION: WAIT SECONDS: 3\nACTION: WAIT SECONDS: 4\n"
+              "ACTION: WAIT SECONDS: 5\nACTION: WAIT SECONDS: 6") is not None)
+    check("a few distinct actions stay allowed",
+          is_degenerate_answer(
+              "ACTION: CLICK X: 1 Y: 1\nACTION: CLICK X: 2 Y: 2\n"
+              "ACTION: CLICK X: 3 Y: 3") is None)
+    check("the chunk limit is configured",
+          isinstance(DEGENERATE_CHUNK_LIMIT, int)
+          and DEGENERATE_CHUNK_LIMIT >= 3)
+    check("an unknown action name is degeneracy",
+          is_degenerate_answer("ACTION: LAUNCH_ROCKET") is not None)
+    check("an empty answer is not called degenerate",
+          is_degenerate_answer("") is None)
+    check("prose with no action is not called degenerate",
+          is_degenerate_answer("I will click the button") is None)
+
+    # 4b: the decision budget, and the limit on repetition.
+    check("decision token budget is configured",
+          isinstance(DECISION_MAX_NEW_TOKENS, int)
+          and DECISION_MAX_NEW_TOKENS >= 96,
+          str(DECISION_MAX_NEW_TOKENS))
+    check("repetition limit is configured",
+          isinstance(DEGENERATE_REPEAT_LIMIT, int)
+          and DEGENERATE_REPEAT_LIMIT >= 2)
+
+    # 4c: the real engines, and only the real ones.
+    import agent_browser as _browser
+    real_engines = set(_browser.SEARCH_ENGINE_TEMPLATES)
+    check("the engine list is the one the browser module supports",
+          real_engines == {"google", "bing", "duckduckgo", "youtube"},
+          str(sorted(real_engines)))
+    rendered = render_action_list()
+    for engine in real_engines:
+        check(f"prompt advertises the {engine} engine", engine in rendered)
+    check("the prompt invents no engine that does not exist",
+          all(f"ENGINE: {name}" not in rendered
+              for name in ("yahoo", "baidu", "startpage", "ecosia", "brave")))
+    check("youtube is reachable in one action",
+          _browser.default_search_url("arijit singh", "youtube")
+          == "https://www.youtube.com/results?search_query=arijit+singh",
+          _browser.default_search_url("arijit singh", "youtube"))
+    check("an unknown engine still falls back to google",
+          _browser.default_search_url("x", "nosuchengine")
+          == "https://www.google.com/search?q=x")
+    check("every action is still advertised once",
+          rendered.count("SEARCH_WEB_ENGINE") >= 1
+          and "CLICK" in rendered and "DONE" in rendered)
 
     # A refused command must not become the active command, and must not
     # interrupt a task that is already running.

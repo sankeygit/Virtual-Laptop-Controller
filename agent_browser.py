@@ -107,16 +107,23 @@ def resolve_browser(name=None):
     return None
 
 
+# Every search engine this project can actually reach, as a name the model may
+# put in the ENGINE parameter. Kept at module level so the decision prompt can
+# list the real options instead of only the one that happened to appear in an
+# example. Do not add a name here unless there is a template for it below.
+SEARCH_ENGINE_TEMPLATES = {
+    "google": "https://www.google.com/search?q={}",
+    "bing": "https://www.bing.com/search?q={}",
+    "duckduckgo": "https://duckduckgo.com/?q={}",
+    "youtube": "https://www.youtube.com/results?search_query={}",
+}
+
+
 def default_search_url(query, engine="google"):
     """A search URL for a query. Used so search never depends on one website."""
     query = urllib.parse.quote_plus(str(query).strip())
-    templates = {
-        "google": "https://www.google.com/search?q={}",
-        "bing": "https://www.bing.com/search?q={}",
-        "duckduckgo": "https://duckduckgo.com/?q={}",
-        "youtube": "https://www.youtube.com/results?search_query={}",
-    }
-    template = templates.get(str(engine).lower(), templates["google"])
+    template = SEARCH_ENGINE_TEMPLATES.get(str(engine).lower(),
+                                           SEARCH_ENGINE_TEMPLATES["google"])
     return template.format(query)
 
 
