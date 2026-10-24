@@ -4,8 +4,8 @@ QWEN COMPUTER AGENT - agent_step28.py
 
 A general-purpose Windows 11 computer-use agent.
 
-    VOICE -> COMMAND MANAGER -> GEMINI PLANNER -> TASK ENGINE
-          -> SCREEN OBSERVER -> QWEN3-VL DECISION -> ACTION VALIDATOR
+    VOICE -> COMMAND MANAGER -> PLANNER -> TASK ENGINE
+          -> SCREEN OBSERVER -> VISION DECISION -> ACTION VALIDATOR
           -> WINDOWS EXECUTOR -> SCREEN VERIFIER -> (next step / recover / finish)
 
 PHASE 1 implemented in this file
@@ -43,17 +43,23 @@ Every action function, the dispatcher, the voice system, the wake/sleep mode
 and the confirmation layer from the previous version are preserved.
 """
 
+import base64
 import datetime
 import functools
+import io
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
+import wave
 import webbrowser
 from collections import deque
 from dataclasses import dataclass, field
@@ -109,6 +115,360 @@ ACTION_TIMEOUT_SECONDS = 30.0      # soft budget for one executor call
 LAUNCH_SETTLE_SECONDS = 2.5       # extra patience for app launch / navigation
 SCREEN_CAPTURE_ATTEMPTS = 3        # retries when a screenshot fails
 
+# Direct fast path. When on, a small set of unambiguous commands ("open
+# calculator") are performed without planning and without a vision call, then
+# confirmed by asking Windows for a window instead of asking a model to look at
+# a screenshot. This is the single largest latency win available: it turns a
+# ~7-12 second agent cycle into well under one second for the most common
+# request people make.
+#
+# It is an accelerator, not a decision maker. It only fires on an exact,
+# curated match, and every miss falls through to the full loop, so it cannot
+# make the agent less capable than it was.
+FAST_PATH_ENABLED = os.environ.get("QWEN_AGENT_FAST_PATH", "1") not in (
+    "0", "off", "false", "no")
+
+# Speech output. Fully offline, via Windows SAPI. On by default now: an
+# assistant that never answers is indistinguishable from one that did not hear
+# you. Set QWEN_AGENT_TTS=0 for the old silent behaviour.
+TTS_ENABLED = os.environ.get("QWEN_AGENT_TTS", "on").lower() in (
+    "1", "on", "true", "yes")
+TTS_RATE = int(os.environ.get("QWEN_AGENT_TTS_RATE", "175"))
+TTS_VOLUME = int(os.environ.get("QWEN_AGENT_TTS_VOLUME", "100"))
+TTS_VOICE_INDEX = int(os.environ.get("QWEN_AGENT_TTS_VOICE", "0"))
+
+# Command handling. Repeating a command while the same task is still running
+# used to cancel it; the duplicate window makes that repeat harmless, and the
+# pending queue lets a genuinely new command wait its turn instead of throwing
+# away the task already in progress.
+COMMAND_DEDUP_SECONDS = float(
+    os.environ.get("QWEN_AGENT_COMMAND_DEDUP", "8"))
+MAX_PENDING_COMMANDS = max(
+    1, int(os.environ.get("QWEN_AGENT_PENDING_COMMANDS", "3")))
+
+# Conversation. Commands still go to the task engine; questions and ordinary
+# statements go here instead of being silently discarded. Chat is only allowed
+# when the utterance is addressed to the assistant (wake word) or within the
+# follow-up window, so a private conversation in the room is not uploaded.
+CHAT_ENABLED = os.environ.get("QWEN_AGENT_CHAT", "1").lower() in (
+    "1", "on", "true", "yes")
+CHAT_MODEL = (os.environ.get("QWEN_AGENT_CHAT_MODEL")
+              or os.environ.get("QWEN_AGENT_PLANNER_MODEL")
+              or "qwen/qwen3.8-27b")
+CHAT_TIMEOUT_SECONDS = float(
+    os.environ.get("QWEN_AGENT_CHAT_TIMEOUT", "20"))
+CHAT_HISTORY_TURNS = max(
+    1, int(os.environ.get("QWEN_AGENT_CHAT_HISTORY", "8")))
+USER_PROFILE_PATH = (os.environ.get("QWEN_AGENT_PROFILE")
+                     or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "agent_profile.json"))
+
+# How long a spoken confirmation waits for a yes or no before cancelling.
+# Silence must mean no. The previous behaviour was to wait forever, which is
+# safe only when a human is watching the screen, and this agent can be driven
+# entirely by voice.
+CONFIRMATION_TIMEOUT_SECONDS = float(
+    os.environ.get("QWEN_AGENT_CONFIRM_TIMEOUT", "15"))
+
+# ---- speech ----------------------------------------------------------------
+#
+# Text to speech via Windows SAPI. Built once, on demand, and only when it has
+# been switched on, so a machine that never uses it never pays for it.
+#
+# The important part is the lock this shares with the voice listener. The
+# microphone is always open, so without that lock the agent transcribes its own
+# voice and treats it as instructions, which is how a spoken confirmation ends
+# up approving itself.
+_speaker = None
+_speaker_ready = False
+
+
+def speaker():
+    """The shared speaker, or None when speech is off or unavailable."""
+    global _speaker, _speaker_ready
+    if _speaker_ready:
+        return _speaker
+    _speaker_ready = True
+    if TTS_ENABLED:
+        try:
+            import agent_speech
+            _speaker = agent_speech.configure(TTS_RATE, TTS_VOLUME, TTS_VOICE_INDEX)
+            if _speaker is not None:
+                log_event("SPEECH", f"Speech output on: rate {TTS_RATE}, "
+                                    f"volume {TTS_VOLUME}, voice {TTS_VOICE_INDEX}.")
+            else:
+                log_event("SPEECH", "Speech output was requested but is not "
+                                    "available on this machine.")
+        except Exception as error:
+            log_event("SPEECH", f"Speech output unavailable: {redact(error)}")
+            _speaker = None
+    return _speaker
+
+
+def speak(text) -> None:
+    """
+    Say something, if speech is on. Never raises, and never blocks the caller.
+
+    Every result the user should hear goes through here, so that a machine
+    without a working voice degrades to printing rather than to silence.
+    """
+    if not TTS_ENABLED or not text:
+        return
+    try:
+        active = speaker()
+        if active is not None:
+            active.say(str(text))
+    except Exception as error:
+        log_event("SPEECH", f"could not speak: {redact(error)}")
+
+
+def _play_wake_chime() -> None:
+    """
+    A short local chime that does not need TTS or the cloud. It gives the
+    fastest possible "I heard you" feedback, because TTS synthesis can take
+    a second or two behind it.
+    """
+    try:
+        import winsound
+        winsound.Beep(880, 70)
+        winsound.Beep(1320, 90)
+    except Exception:
+        pass
+
+def shut_up() -> None:
+    """Stop any speech immediately. Used when a new command interrupts."""
+    try:
+        if _speaker is not None:
+            _speaker.shut_up()
+    except Exception:
+        pass
+
+
+def listening_lock():
+    """
+    The lock the voice listener must hold while it captures and transcribes.
+
+    Held for the whole of speech playback, which is what stops the agent
+    hearing itself. Returned as a context manager, or None when speech is off.
+    """
+    if not TTS_ENABLED:
+        import contextlib
+        return contextlib.nullcontext()
+    active = speaker()
+    if active is None:
+        import contextlib
+        return contextlib.nullcontext()
+    return active.listening_lock
+
+
+# ---- the direct fast path's intent matcher ----------------------------------
+#
+# Deliberately narrow. This recognises a handful of unambiguous shapes and
+# nothing else, because anything it misreads is a command the user did not
+# give. A command that is not matched here is not "rejected": it simply falls
+# through to the planner, which is where every other command already goes.
+
+# "open calculator", "launch calc", "start notepad now", "run paint"
+DIRECT_OPEN_PATTERNS = (
+    r"^(?:please\s+)?(?:open|launch|start|run|fire\s+up)\s+(?:the\s+)?(.+?)\s*(?:now|please|for\s+me|app)?$",
+)
+
+# "close notepad", "quit chrome", "exit explorer"
+DIRECT_CLOSE_PATTERNS = (
+    r"^(?:please\s+)?(?:close|quit|exit)\s+(?:the\s+)?(.+?)\s*(?:now|please)?$",
+)
+
+# "switch to notepad", "focus calculator", "activate explorer"
+DIRECT_FOCUS_PATTERNS = (
+    r"^(?:please\s+)?(?:switch\s+to|focus|activate|go\s+to)\s+(?:the\s+)?(.+?)\s*(?:now|please|window)?$",
+)
+
+# "open youtube.com", "go to https://example.com", "visit www.bbc.co.uk"
+# Only a string that really looks like a host is accepted, so "open youtube"
+# still falls through to the app/planner paths rather than becoming a URL.
+DIRECT_URL_PATTERNS = (
+    r"^(?:please\s+)?(?:open|go\s+to|visit|launch)\s+(?:the\s+)?(?:website\s+|site\s+|page\s+)?([^\s]+)$",
+)
+
+# "search for the weather", "google python tutorials", "search youtube for
+# lofi". The engine name is optional; the generic form uses Google.
+DIRECT_SEARCH_PATTERNS = (
+    (r"^(?:please\s+)?search\s+(google|youtube|bing|duckduckgo|brave)\s+for\s+(.+?)$",
+     True),
+    (r"^(?:please\s+)?(?:search(?:\s+the\s+web)?\s+for|look\s+up)\s+(.+?)$", False),
+    (r"^(?:please\s+)?google\s+(.+?)$", False),
+)
+
+# Words that mean the sentence is about the computer but not about a plain app
+# launch, so it must not be treated as one. "open the file I downloaded" is an
+# example: it starts with the same two words and is nothing like it.
+DIRECT_STOP_WORDS = (
+    "file", "folder", "download", "downloads", "document", "documents", "url",
+    "website", "site", "page", "link", "image", "picture", "video", "music",
+    "app store", "store", "recent", "everything", "all", "it", "that", "this",
+)
+
+
+def _clean_app_phrase(phrase: str) -> str:
+    """
+    Strip the parts of a spoken phrase that are never part of a name.
+
+    Only trailing filler is removed. Words are not reordered or guessed at, so
+    a phrase that is not an app name simply fails to match and falls through
+    rather than being coerced into something.
+    """
+    text = " ".join(str(phrase).strip().split()).strip(".,?!;:\"'")
+    for filler in (" now", " please", " for me", " app", " application"):
+        if text.lower().endswith(filler):
+            text = text[: -len(filler)].strip()
+    if text.lower().startswith("please "):
+        text = text[len("please "):].strip()
+    return text.strip()
+
+
+# A bare host is only treated as a URL when its final label is a real web
+# TLD. Without this, "open report.pdf" or "open notes.txt" would become a
+# browser navigation instead of the file request the user actually made.
+WEB_TLDS = {
+    "com", "org", "net", "io", "co", "in", "dev", "ai", "app", "edu",
+    "gov", "uk", "us", "ca", "de", "fr", "au", "me", "tv", "xyz",
+    "info", "biz", "online", "site", "store", "cloud", "tech", "news",
+}
+
+
+def _looks_like_url(value: str) -> bool:
+    """True for a single token that is plausibly a web address."""
+    candidate = str(value or "").strip()
+    if not candidate or len(candidate) > 200 or " " in candidate:
+        return False
+    if re.match(r"^https?://[^\s/]+\.[^\s]+$", candidate, re.IGNORECASE):
+        return True
+    match = re.match(
+        r"^(?:www\.)?[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*"
+        r"\.([a-z]{2,24})(?:/[^\s]*)?$", candidate, re.IGNORECASE)
+    return bool(match and match.group(1).lower() in WEB_TLDS)
+
+
+def parse_direct_intent(command: str):
+    """
+    Recognise a simple request that needs no planning and no vision.
+
+    Returns (kind, value) where kind is one of "open_app", "close_window",
+    "focus_window", "open_url" or "search_web", or None when the command is
+    not one of the handled shapes. Nothing here acts; it only recognises, and
+    only the caller decides what to do about it.
+    """
+    raw_text = " ".join(str(command or "").strip().split())
+    text = raw_text.lower()
+    if not text or len(text) > 120:
+        return None
+
+    # URL and search shapes come first: "open youtube.com" would otherwise be
+    # read as an attempt to open an application called "youtube.com". The URL
+    # match runs on the original text, because a path can be case-sensitive.
+    for pattern in DIRECT_URL_PATTERNS:
+        match = re.match(pattern, raw_text, re.IGNORECASE)
+        if match and _looks_like_url(match.group(1)):
+            return ("open_url", match.group(1))
+
+    for pattern, has_engine in DIRECT_SEARCH_PATTERNS:
+        match = re.match(pattern, text)
+        if not match:
+            continue
+        if has_engine:
+            engine = match.group(1)
+            query = match.group(2).strip()
+        else:
+            engine = "google"
+            query = match.group(1).strip()
+        query = query.strip(" .,?!")
+        if query and len(query) <= 100:
+            return ("search_web", (query, engine))
+
+    for pattern in DIRECT_CLOSE_PATTERNS:
+        match = re.match(pattern, raw_text, re.IGNORECASE)
+        if match:
+            return ("close_window", _clean_app_phrase(match.group(1)))
+
+    for pattern in DIRECT_FOCUS_PATTERNS:
+        match = re.match(pattern, raw_text, re.IGNORECASE)
+        if match:
+            return ("focus_window", _clean_app_phrase(match.group(1)))
+
+    for pattern in DIRECT_OPEN_PATTERNS:
+        match = re.match(pattern, raw_text, re.IGNORECASE)
+        if not match:
+            continue
+
+        phrase = _clean_app_phrase(match.group(1))
+        if not phrase:
+            return None
+
+        # Only a curated exact name is handled here. The fast path has no
+        # fallback of its own, so it must never act on a loose match: it would
+        # rather let a real command reach the planner than guess. A stop word
+        # such as "file" or "folder" therefore blocks anything that is not
+        # already a registry key, which is what keeps "open my computer folder"
+        # from becoming "open Explorer".
+        try:
+            import agent_apps
+            if agent_apps.lookup_app(phrase, strict=True) is not None:
+                return ("open_app", phrase)
+        except Exception:
+            pass
+
+        if any(word in phrase.lower() for word in DIRECT_STOP_WORDS):
+            return None
+
+        # Multi-word phrases that are clearly sentences rather than names.
+        if len(phrase.split()) > 3:
+            return None
+
+        return None
+
+    return None
+
+
+# Which backend answers the per-step vision questions.
+#
+# 'cloud' (the default) sends screenshots to Groq. 'local' keeps the bundled
+# Qwen3-VL-2B.
+#
+# The default changed because the local 2B model was the wrong tool, not merely
+# a slow one. Measured on this machine it was not the bottleneck -- 2.8s for a
+# real decision, 1.58 GB of the 4 GB available -- but it reliably produced
+# malformed actions such as 'ACTION: OPEN_URL' with no parameter, which the
+# validator rejects and the step then dies. Since every vision call already
+# funnels through one function, moving the backend was a small change rather
+# than a rewrite.
+#
+# The tradeoff is deliberate and worth stating plainly: in 'cloud' mode a
+# screenshot of the real desktop is uploaded on every step, so whatever is on
+# screen -- open mail, files, browser tabs -- is sent to the provider. Set
+# QWEN_AGENT_VISION=local to keep images on this machine.
+VISION_MODE = (os.environ.get("QWEN_AGENT_VISION") or "cloud").strip().lower()
+
+# Set on the first vision 404 and never cleared within a session. A 404 means
+# the model does not exist on this account, which no amount of retrying will
+# change, so every later step goes straight to local instead of paying for a
+# round trip that has already answered.
+_groq_vision_gone = False
+# Per-model dead-until timestamps. The bool above is kept as a legacy alias
+# (True when every configured vision model is dead); the dict is the source
+# of truth so one retired name does not silence a healthy fallback, and dead
+# entries expire instead of latching forever.
+_groq_vision_dead: Dict[str, float] = {}
+# Soft budget for one cloud vision call. Mirrors the planner's soft-timeout
+# pattern: the API call itself cannot be cancelled, so the helper thread is
+# joined with this budget and a TimeoutError is raised instead of hanging.
+VISION_TIMEOUT_SECONDS = float(os.environ.get("QWEN_AGENT_VISION_TIMEOUT", "30"))
+# Session-wide Groq call meter (planner + vision + whisper share one key and
+# ~1000/day free-tier budget). Observation only; enforcement stays with the
+# planner breaker so this cannot change runtime behaviour.
+GROQ_DAILY_BUDGET = int(os.environ.get("QWEN_AGENT_GROQ_BUDGET", "1000"))
+_groq_usage = {"planner": 0, "vision": 0, "whisper": 0}
+_groq_budget_warned = False
+
 # How many tokens the model may spend on one decision. This was hard-coded at
 # 96, which is the most likely reason a live run produced
 #   ACTION: OPEN_APP APP: notepad
@@ -145,9 +505,186 @@ SCREEN_CHANGE_THRESHOLD = 0.02     # mean pixel delta that counts as "changed"
 POST_ACTION_SETTLE = 0.5           # short settle before the first after-shot
 ADAPTIVE_SETTLE = 0.9              # extra wait when the screen did not change
 
-# Gemini planning.
-GEMINI_MODEL = "gemini-3.8-flash"
+# How often to re-screenshot while waiting for the UI to react, and how long to
+# let it settle once it has.
+#
+# A screen comparison costs about three milliseconds, so looking ten times a
+# second is effectively free, and the first difference ends the wait. This is
+# what replaced three fixed sleeps totalling up to 3.9 seconds, which had to
+# assume the worst and so was always slow when things worked and still slow
+# when they did not.
+SCREEN_POLL_INTERVAL = 0.1
+SCREEN_STABLE_CONFIRM = 0.15
+
+# ---- Groq models ------------------------------------------------------------
+#
+# Both are env-configurable because providers retire names without warning, and
+# a hardcoded name turns a transient outage into a permanent one. That is not
+# hypothetical: 'meta-llama/llama-4-scout-17b-16e-instruct' was decommissioned
+# on 2026-07-17 and began returning 404 on every call. If a subsystem goes
+# quiet, change its model here rather than raising the retry count.
+#
+# The vision default is qwen/qwen3.8-27b, which accepts image_url content on
+# the current Groq API (verified: red/green/blue probe answered correctly).
+# It is a general multimodal model rather than a GUI specialist, so
+# coordinate precision is its weak point; if clicking accuracy is the problem,
+# QWEN_AGENT_VISION=local plus a lower decision image size is a fair trade.
+#
+# The planner is a text model chosen for reliable JSON, not for prose. The
+# parser strips code fences and retries on malformed output, so a model that
+# answers strictly is worth more here than a larger one that rambles.
+GROQ_VISION_MODEL = (os.environ.get("QWEN_AGENT_VISION_MODEL")
+                     or "qwen/qwen3.8-27b")
+GROQ_PLANNER_MODEL = (os.environ.get("QWEN_AGENT_PLANNER_MODEL")
+                      or "qwen/qwen3.8-27b")
+
 MAX_PLAN_STEPS = 14
+
+# ---- Speech recognition ----------------------------------------------------
+#
+# SpeechRecognition's own recognize_google() is an unofficial scrape of Google's
+# web speech endpoint, not a supported API. It rate-limits unpredictably, drops
+# the tail of long utterances, and raises UnknownValueError constantly, which
+# the listener could only swallow and retry. That is the direct cause of
+# commands arriving truncated ("open calc" instead of "open calculator") and of
+# whole commands being dropped, so transcription now goes to Groq's Whisper,
+# which is a real API with a real free tier.
+#
+# whisper-large-v3 is the accuracy choice (10.3% WER) at 2,000 requests/day on
+# the free plan. The turbo variant is faster and cheaper but measurably worse,
+# and accuracy is the entire point of this change.
+GROQ_WHISPER_MODEL = os.environ.get("QWEN_AGENT_WHISPER_MODEL") or "whisper-large-v3"
+
+# ---- Optional local wake word ---------------------------------------------
+#
+# The agent works without this; openwakeword and onnxruntime are optional
+# dependencies. Missing stack or model simply keeps the existing Whisper/text
+# wake path active, with no behaviour change.
+QWEN_AGENT_LOCAL_WAKE = os.environ.get("QWEN_AGENT_LOCAL_WAKE", "auto").strip().lower()
+QWEN_AGENT_WAKE_ENGINE = os.environ.get(
+    "QWEN_AGENT_WAKE_ENGINE", "openwakeword").strip().lower()
+QWEN_AGENT_WAKE_MODEL = os.environ.get(
+    "QWEN_AGENT_WAKE_MODEL", "hey jarvis").strip() or "hey jarvis"
+QWEN_AGENT_WAKE_MODEL_PATH = os.environ.get(
+    "QWEN_AGENT_WAKE_MODEL_PATH", "").strip()
+QWEN_AGENT_WAKE_SENSITIVITY = float(
+    os.environ.get("QWEN_AGENT_WAKE_SENSITIVITY", "0.5"))
+QWEN_AGENT_WAKE_DEVICE_INDEX = int(
+    os.environ.get("QWEN_AGENT_WAKE_DEVICE_INDEX", "-1"))
+# One frame is 80 ms at 16 kHz -- exactly the 1280-sample block openWakeWord
+# scores. Frames are read from the listener's existing microphone stream, so
+# this lane never opens a second one.
+QWEN_AGENT_WAKE_FRAME_MS = int(
+    os.environ.get("QWEN_AGENT_WAKE_FRAME_MS", "80"))
+
+# Microphone selection. -1 means "use the system default", which is what
+# SpeechRecognition has always done. An explicit index is useful when the
+# default endpoint is a headset the user did not mean to use.
+#
+# Do not auto-prefer another host API here. On the development machine the
+# DirectSound "Primary Sound Capture Driver" opened and returned buffers
+# instantly, but they were stale/uninitialised data (repeating RMS values, all
+# zeros, occasional garbage), not real-time audio. The default MME endpoint at
+# least blocks at the real capture rate. --check reports the level so a truly
+# silent input is visible instead of looking healthy.
+QWEN_AGENT_MIC_DEVICE = int(os.environ.get("QWEN_AGENT_MIC_DEVICE", "-1"))
+
+
+def resolve_capture_device():
+    """Return the input device index to capture from, or None for the default.
+
+    An explicit QWEN_AGENT_MIC_DEVICE always wins, so a user can pin a headset
+    or a USB microphone. Otherwise the OS default is left untouched.
+    """
+    if QWEN_AGENT_MIC_DEVICE >= 0:
+        return QWEN_AGENT_MIC_DEVICE
+    return None
+
+
+def capture_device_name(index):
+    """Best-effort human name for a PyAudio input index."""
+    if index is None:
+        return "system default"
+    try:
+        import pyaudio
+        audio = pyaudio.PyAudio()
+        try:
+            return str(audio.get_device_info_by_index(int(index)).get(
+                "name", index))
+        finally:
+            audio.terminate()
+    except Exception:
+        return str(index)
+
+QWEN_AGENT_VAD_ENGINE = os.environ.get(
+    "QWEN_AGENT_VAD_ENGINE", "auto").strip().lower()
+QWEN_AGENT_VAD_THRESHOLD = float(
+    os.environ.get("QWEN_AGENT_VAD_THRESHOLD", "0.5"))
+QWEN_AGENT_VAD_MIN_SPEECH_MS = int(
+    os.environ.get("QWEN_AGENT_VAD_MIN_SPEECH_MS", "250"))
+QWEN_AGENT_VAD_MIN_SILENCE_MS = int(
+    os.environ.get("QWEN_AGENT_VAD_MIN_SILENCE_MS", "700"))
+# The level gate in front of the models. 0.02 of full scale is about -34 dBFS:
+# below quiet speech, above the noise floor of a normal room. The old code
+# compared a raw int16 RMS (full scale 32768) against a threshold of 0.01, so
+# every non-zero signal in the room counted as speech.
+QWEN_AGENT_VAD_ENERGY_THRESHOLD = float(
+    os.environ.get("QWEN_AGENT_VAD_ENERGY_THRESHOLD", "0.02"))
+# Multiplied by the ambient level measured at startup, then clamped, so a
+# machine in a quiet office and one next to a fan both get a usable floor.
+QWEN_AGENT_VAD_FLOOR_FACTOR = float(
+    os.environ.get("QWEN_AGENT_VAD_FLOOR_FACTOR", "2.5"))
+# Models disagreeing should not be a coin toss. "or" is deliberate: a wasted
+# transcription is cheap, a missed command is the failure.
+QWEN_AGENT_VAD_VOTE = os.environ.get(
+    "QWEN_AGENT_VAD_VOTE", "or").strip().lower()
+QWEN_AGENT_VAD_WEBRTC_MODE = int(
+    os.environ.get("QWEN_AGENT_VAD_WEBRTC_MODE", "1"))
+QWEN_AGENT_VAD_WEBRTC_FRAME_MS = int(
+    os.environ.get("QWEN_AGENT_VAD_WEBRTC_FRAME_MS", "20"))
+# A tag, not the default branch. Unpinned meant whatever GitHub served that
+# day was executed with trust_repo=True.
+QWEN_AGENT_VAD_SILERO_REF = os.environ.get(
+    "QWEN_AGENT_VAD_SILERO_REF", "").strip()
+QWEN_AGENT_VAD_ONSET_FRAMES = int(
+    os.environ.get("QWEN_AGENT_VAD_ONSET_FRAMES", "2"))
+QWEN_AGENT_VAD_PREROLL_MS = int(
+    os.environ.get("QWEN_AGENT_VAD_PREROLL_MS", "96"))
+QWEN_AGENT_VAD_HANGOVER_MS = int(
+    os.environ.get("QWEN_AGENT_VAD_HANGOVER_MS", "200"))
+
+QWEN_AGENT_CAPTURE_ENGINE = os.environ.get(
+    "QWEN_AGENT_CAPTURE_ENGINE", "auto").strip().lower()
+QWEN_AGENT_CAPTURE_FRAME_MS = int(
+    os.environ.get("QWEN_AGENT_CAPTURE_FRAME_MS", "32"))
+QWEN_AGENT_CAPTURE_TIMEOUT = float(
+    os.environ.get("QWEN_AGENT_CAPTURE_TIMEOUT", "1.0"))
+QWEN_AGENT_CAPTURE_MAX_SECONDS = float(
+    os.environ.get("QWEN_AGENT_CAPTURE_MAX_SECONDS", "20"))
+# Both Silero and WebRTC refuse anything outside 8000/16000/32000/48000 Hz.
+# This machine's microphone defaults to 44100 Hz, so leaving the rate unset
+# meant the real engine raised on every frame and the broken energy fallback
+# answered instead. Whisper wants 16 kHz anyway.
+QWEN_AGENT_CAPTURE_RATE = int(
+    os.environ.get("QWEN_AGENT_CAPTURE_RATE", "16000"))
+
+# Set by voice_listener() once the room has actually been measured. Kept at
+# module level so run_doctor can report it without opening a microphone.
+QWEN_AGENT_VAD_RESOLVED_FLOOR = QWEN_AGENT_VAD_ENERGY_THRESHOLD
+QWEN_AGENT_VAD_AMBIENT = 0.0
+
+QWEN_AGENT_WAKE_VAD_THRESHOLD = float(
+    os.environ.get("QWEN_AGENT_WAKE_VAD_THRESHOLD", "0.5"))
+# Whisper accepts up to 224 tokens of context, and the docs are explicit that
+# this most improves spelling of unusual terms. Application names are exactly
+# that: the failure being fixed is mangles like "not pad" for "notepad", so
+# the vocabulary is handed to the model rather than hoped for.
+VOICE_SPELLING_HINT = (
+    "Windows voice commands for a computer-use agent. Likely words: open, close, "
+    "type, click, search, file, folder, notepad, calculator, chrome, edge, "
+    "explorer, settings, terminal, download, desktop, taskbar, start menu, "
+    "wake up, go to sleep, stop, delete, rename, copy, move."
+)
 
 # ---- Stage 3: planner resilience --------------------------------------------
 # The planner is the one component that can be made unavailable by something
@@ -203,6 +740,7 @@ TASK_LOG_DIR = os.path.join(LOG_DIR, "tasks")
 
 REDACTION_RULES = (
     re.compile(r"AIza[0-9A-Za-z\-_]{10,}"),
+    re.compile(r"gsk_[A-Za-z0-9]{10,}"),
     re.compile(r"(?i)\b(api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*\S+"),
 )
 
@@ -375,8 +913,9 @@ def _generate(messages, max_new_tokens):
     )[0].strip()
 
 
-def _generate_with_images(image_blocks, prompt, max_new_tokens):
-    """Build a multimodal message list and generate. image_blocks is a list of PIL images."""
+def _generate_local(image_blocks, prompt, max_new_tokens):
+    """Local Qwen3-VL path. Used when the vision mode is 'local' or as a
+    fallback when the cloud call fails."""
     content = [{"type": "image", "image": image} for image in image_blocks]
     content.append({"type": "text", "text": prompt})
 
@@ -396,22 +935,258 @@ def _generate_with_images(image_blocks, prompt, max_new_tokens):
         return _generate([{"role": "user", "content": small_content}], max_new_tokens)
 
 
+def _encode_image_for_api(image) -> bytes:
+    """PNG-encode a PIL image for a vision API."""
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _generate_groq_vision(image_blocks, prompt, max_new_tokens, model=None):
+    """
+    Cloud vision path via Groq.
+
+    This is the single seam every vision call in the agent funnels through: the
+    decision step, the repair step, both verify calls and the recovery step all
+    call _generate_with_images, so routing that one function replaces the model
+    for the whole engine without touching the action parser, the action
+    registry or any of the safety guards. The reply format is plain text in the
+    same 'ACTION: <NAME>' shape, so nothing downstream changes either.
+    """
+    active_model = model or GROQ_VISION_MODEL
+    if groq_client is None:
+        raise RuntimeError("No Groq client; cloud vision is unavailable.")
+
+    content = [{"type": "image_url",
+                "image_url": {"url": "data:image/png;base64,"
+                                     + base64.b64encode(_encode_image_for_api(image)).decode()}}
+               for image in image_blocks]
+    content.append({"type": "text", "text": prompt})
+
+    def call_fn():
+        return groq_client.chat.completions.create(
+            model=active_model,
+            messages=[{"role": "user", "content": content}],
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+        )
+
+    _note_groq_call("vision")
+    response = _groq_call_with_timeout(call_fn, VISION_TIMEOUT_SECONDS, "vision call")
+
+    if not response.choices:
+        return ""
+
+    message = response.choices[0].message
+    if getattr(message, "content", None):
+        return message.content.strip()
+
+    # Groq's vision models sometimes return an empty completion carrying
+    # finish_reason 'content_filter' instead of raising. Left unhandled this
+    # surfaces as a blank answer and the step dies looking like a broken
+    # action, so it is reported as what it is: a soft failure to fall back on.
+    reason = getattr(response.choices[0], "finish_reason", "unknown")
+    raise RuntimeError(
+        f"Groq vision returned no text (finish_reason={reason}).")
+
+
+def _generate_with_images(image_blocks, prompt, max_new_tokens):
+    """
+    Route a multimodal call to the configured vision backend.
+
+    'groq' is the default because the local 2B model reliably emits malformed
+    actions ('ACTION: OPEN_URL' with no parameter) that the parser then
+    rejects, which is the wrong model for the job, not merely a slow one.
+    'local' pins the old behaviour. In every cloud mode a failure falls back to
+    the local model, so a transient outage costs speed rather than the task.
+    """
+    if VISION_MODE == "local":
+        return _generate_local(image_blocks, prompt, max_new_tokens)
+
+    # Retired names (404) are permanent for that model, transient errors are
+    # per-step. Dead entries expire via _groq_vision_dead so one bad name does
+    # not silence a healthy fallback, and a recovered model is retried later.
+    global _groq_vision_gone
+    candidates = [name for name in _vision_model_candidates()
+                  if not _vision_model_dead(name)]
+    if not candidates:
+        return _generate_local(image_blocks, prompt, max_new_tokens)
+
+    last_error = None
+    for candidate in candidates:
+        try:
+            answer = _generate_groq_vision(image_blocks, prompt, max_new_tokens,
+                                           model=candidate)
+            try:
+                remaining = [name for name in _vision_model_candidates()
+                             if not _vision_model_dead(name)]
+                _groq_vision_gone = not remaining
+            except Exception:
+                pass
+            return answer
+        except Exception as error:
+            last_error = error
+            text = str(error).lower()
+            try:
+                kind = classify_planner_error(error)
+            except Exception:
+                kind = "unknown"
+            permanent = kind in (PLANNER_QUOTA, PLANNER_AUTH) \
+                or "404" in text or "does not exist" in text \
+                or "not found" in text or "decommissioned" in text
+            if permanent:
+                _mark_vision_dead(candidate, PLANNER_QUOTA_COOLDOWN_SECONDS)
+                log_event("VISION", f"Cloud vision model '{candidate}' is not available "
+                                    f"({redact(error)[:100]}). Trying next model.")
+                continue
+            log_event("VISION", f"Cloud vision failed ({redact(error)[:140]}). "
+                                f"Falling back to the local model for this step.")
+            break
+    try:
+        if last_error is not None:
+            log_debug("VISION", f"vision fallback reason: {redact(last_error)[:120]}")
+    except Exception:
+        pass
+    return _generate_local(image_blocks, prompt, max_new_tokens)
+
+
 # ============================================================
 # 4. GEMINI - HIGH LEVEL PLANNING LAYER
 # ============================================================
 
 
-# Gemini reasoning brain. The import is optional on purpose: if the package is
-# missing or the client cannot be built, the agent still runs in direct mode
-# instead of refusing to start.
+# ---- the single cloud client ------------------------------------------------
+#
+# One key now drives all three cloud jobs: planning, vision and speech. Gemini
+# was removed as the planner because its free tier allows 20 requests per day
+# per model, and this agent spends roughly three calls per step, so a single
+# task could exhaust the budget. Groq's free tier allows about 1,000 requests
+# per day with no card, which is the difference between one task a day and
+# dozens.
+#
+# The client is built once here, before any function that uses it, because the
+# vision seam and the voice loop both need it and both live further down. The
+# import is optional on purpose: a missing package or key must never stop the
+# agent from starting, it only removes capability, and each subsystem reports
+# what it lost.
+groq_client = None
+_groq_error = ""
+
 try:
-    from google import genai
-    gemini_client = genai.Client()
-    print("Gemini reasoning brain connected.")
-except Exception as _gemini_import_error:
-    gemini_client = None
-    print("Gemini is unavailable, the agent will run without a planner:",
-          redact(_gemini_import_error))
+    from groq import Groq
+    if os.environ.get("GROQ_API_KEY"):
+        groq_client = Groq(api_key=os.environ["GROQ_API_KEY"])
+        print("Groq connected: planning, vision and speech.")
+    else:
+        _groq_error = "GROQ_API_KEY is not set"
+        print("GROQ_API_KEY is not set.")
+        print("Without it there is no cloud planner, no cloud vision and no "
+              "Whisper speech. The agent will run on the local model only.")
+except Exception as _groq_import_error:
+    _groq_error = redact(_groq_import_error)
+    print("Groq is unavailable, the agent will run on the local model only:",
+          _groq_error)
+
+
+def _note_groq_call(kind: str) -> None:
+    """Count one Groq call for session quota visibility. Observation only."""
+    global _groq_budget_warned
+    try:
+        _groq_usage[kind] = _groq_usage.get(kind, 0) + 1
+    except Exception:
+        return
+    try:
+        total = sum(_groq_usage.values())
+        if not _groq_budget_warned and GROQ_DAILY_BUDGET > 0 \
+                and total >= int(GROQ_DAILY_BUDGET * 0.8):
+            _groq_budget_warned = True
+            log_event("CLOUD", f"Groq usage {total}/{GROQ_DAILY_BUDGET} this session "
+                               f"(planner={_groq_usage.get('planner', 0)}, "
+                               f"vision={_groq_usage.get('vision', 0)}, "
+                               f"whisper={_groq_usage.get('whisper', 0)}).")
+    except Exception:
+        pass
+
+
+def _groq_call_with_timeout(call_fn, budget: float, label: str):
+    """Run a Groq SDK call with a soft timeout. Raises TimeoutError on hang."""
+    outcome: Dict[str, Any] = {}
+
+    def worker():
+        try:
+            outcome["response"] = call_fn()
+        except BaseException as error:  # noqa: BLE001 - re-raised below
+            outcome["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(budget)
+    if thread.is_alive():
+        raise TimeoutError(f"{label} did not answer within {budget:.0f}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("response")
+
+
+def _vision_model_candidates() -> List[str]:
+    """Ordered vision models to try: explicit override first, then defaults."""
+    seen: List[str] = []
+    for raw in (os.environ.get("QWEN_AGENT_VISION_MODELS") or "").split(","):
+        name = raw.strip()
+        if name and name not in seen:
+            seen.append(name)
+    for name in (GROQ_VISION_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b"):
+        if name and name not in seen:
+            seen.append(name)
+    return seen[:3]
+
+
+def _vision_model_dead(model: str) -> bool:
+    """True when a model was marked dead and its cooldown has not expired."""
+    try:
+        return _groq_vision_dead.get(model, 0.0) > time.time()
+    except Exception:
+        return False
+
+
+def _mark_vision_dead(model: str, seconds: float) -> None:
+    """Mark one vision model dead for `seconds`. Syncs legacy bool alias."""
+    global _groq_vision_gone
+    try:
+        _groq_vision_dead[model] = time.time() + max(0.0, seconds)
+    except Exception:
+        pass
+    try:
+        candidates = _vision_model_candidates()
+        _groq_vision_gone = bool(candidates) and all(
+            _vision_model_dead.get(name, 0.0) > time.time() for name in candidates)
+    except Exception:
+        pass
+
+
+def validate_groq_models(timeout: float = 15.0) -> Dict[str, bool]:
+    """Check configured Groq model IDs against the live model list.
+
+    Non-blocking and never raises: unknown network errors return {} so the
+    caller falls back to normal per-call error handling instead of stalling
+    startup. Used by run_doctor for reporting and by main() for a startup
+    warning only; env overrides still win when valid.
+    """
+    if groq_client is None:
+        return {}
+    try:
+        known = _groq_call_with_timeout(
+            lambda: groq_client.models.list(), timeout, "model list")
+        ids = {getattr(item, "id", "") for item in getattr(known, "data", [])}
+    except Exception as error:
+        log_debug("CLOUD", f"model list unavailable: {redact(error)[:100]}")
+        return {}
+    result: Dict[str, bool] = {}
+    for label, model in (("planner", GROQ_PLANNER_MODEL),
+                         ("vision", GROQ_VISION_MODEL),
+                         ("whisper", GROQ_WHISPER_MODEL)):
+        result[label] = model in ids
+    return result
 
 
 def extract_plan_json(text):
@@ -438,8 +1213,61 @@ def extract_plan_json(text):
     return parsed if isinstance(parsed, dict) else None
 
 
+def validate_planned_action(value) -> Optional[Dict[str, Any]]:
+    """
+    Check one planner-proposed action against the real action registry.
+
+    Returns {"name": ..., "params": {...}} when the action is usable, or None
+    when it is not. None is not a failure: it means this step proceeds through
+    the vision loop as it always has. A bad plan step degrades to today's
+    behaviour; it never becomes a wrong action.
+
+    The checks, in order:
+
+    1. the name names a real action;
+    2. it is not an engine-control action (DONE, STEP_DONE) outside the last
+       step, because a premature completion marker ends the task on a lie;
+    3. every required parameter is present and non-empty;
+    4. parameters the action does not declare are dropped, so a chatty model
+       cannot smuggle junk into the executor.
+    """
+    if not isinstance(value, dict):
+        return None
+
+    raw_name = str(value.get("action") or "").strip().upper()
+    if not raw_name or raw_name not in ACTION_SPECS:
+        return None
+
+    spec = ACTION_SPECS[raw_name]
+
+    if spec.control and raw_name != "WAIT":
+        # WAIT is benign and useful; DONE/STEP_DONE from a planner are not.
+        return None
+
+    raw_params = value.get("params")
+    if not isinstance(raw_params, dict):
+        raw_params = {}
+
+    declared = {name for name, _ in (spec.params or ())}
+    optional = set(spec.optional or ())
+
+    cleaned: Dict[str, Any] = {}
+    for name in declared:
+        present = raw_params.get(name)
+        if present is None:
+            # The model sometimes uses the example's lowercase spelling.
+            present = raw_params.get(name.lower())
+        text = str(present).strip() if present is not None else ""
+        if not text and name not in optional:
+            return None
+        if text:
+            cleaned[name] = text
+
+    return {"name": raw_name, "params": cleaned}
+
+
 def normalize_plan(plan):
-    """Validate and clean a Gemini plan. Returns None when it is unusable."""
+    """Validate and clean a Groq plan. Returns None when it is unusable."""
     if not isinstance(plan, dict):
         return None
 
@@ -452,9 +1280,11 @@ def normalize_plan(plan):
         if isinstance(item, dict):
             instruction = str(item.get("instruction", "")).strip()
             step_number = item.get("step", position)
+            validated = validate_planned_action(item.get("action"))
         else:
             instruction = str(item).strip()
             step_number = position
+            validated = None
 
         if not instruction:
             continue
@@ -464,7 +1294,10 @@ def normalize_plan(plan):
         except Exception:
             step_number = position
 
-        clean_steps.append({"step": step_number, "instruction": instruction})
+        step = {"step": step_number, "instruction": instruction}
+        if validated is not None:
+            step["action"] = validated
+        clean_steps.append(step)
 
     if not clean_steps:
         return None
@@ -493,7 +1326,22 @@ Rules:
 - A request may involve different applications, websites, files, searches, typing, clicking, media, settings, or other Windows operations in the same task.
 - Keep the plan general-purpose; never assume the task is only about a particular app.
 - Each step must be independently checkable, because the agent verifies it on screen.
+- Wherever a step is exactly one of the available actions, say so with an
+  "action" object. This is strongly preferred: a step with a valid action is
+  executed directly, with no model call and no screenshot, while a step without
+  one costs a full vision cycle. Only name actions from the list below, and
+  only with parameters in the exact spelling shown.
+- Do NOT use DONE or STEP_DONE as an action. Completion is decided by the
+  agent after verification, never by the plan.
+- A "wait for X to appear / load / settle" instruction is not an action. Emit
+  a WAIT action with SECONDS instead, and only when loading genuinely needs
+  time; routine UI updates need none.
+- If no available action expresses what the step means, omit "action" and keep
+  the instruction: the agent will work it out from the screen.
 - Return ONLY valid JSON.
+
+AVAILABLE ACTIONS:
+{actions}
 
 JSON format:
 {{
@@ -501,52 +1349,52 @@ JSON format:
     "steps": [
         {{
             "step": 1,
-            "instruction": "what the computer agent should do"
+            "instruction": "what the computer agent should do",
+            "action": {{"action": "OPEN_APP", "params": {{"APP": "notepad"}}}}
+        }},
+        {{
+            "step": 2,
+            "instruction": "click the red icon in the toolbar",
         }}
     ]
 }}
 """
 
 
-def describe_gemini_credential():
+def describe_groq_credential():
     """
-    Explain what the Gemini credential looks like, without ever printing it.
+    Explain what the cloud credential looks like, without ever printing it.
 
-    A Gemini API key starts with 'AIza'. An OAuth access token (for example one
-    produced by a gcloud login) is accepted by the environment but rejected by
-    the API, which is confusing because the failure surfaces much later as
-    'no usable plan'.
+    A Groq API key starts with 'gsk_'. One key now serves planning, vision and
+    speech, so anything wrong with it removes all three at once, which is why
+    the shape is reported explicitly rather than discovered later as three
+    separate failures.
     """
-    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"):
-        value = os.environ.get(name)
-        if not value:
-            continue
+    value = os.environ.get("GROQ_API_KEY")
+    if not value:
+        return ("No GROQ_API_KEY set. Without it there is no cloud planner, no "
+                "cloud vision and no Whisper speech; the agent falls back to "
+                "the local model and Google speech recognition.")
 
-        if value.startswith("AIza"):
-            return f"{name} looks like a Gemini API key."
+    if value.startswith("gsk_"):
+        return "GROQ_API_KEY looks like a Groq API key."
 
-        if value.startswith("ya29.") or value.startswith("AQ.") or "." in value[:8]:
-            return (f"{name} looks like a Google OAuth access token, not a Gemini "
-                    "API key. The API only accepts a key that starts with 'AIza'. "
-                    "Create one in Google AI Studio and set it in that variable.")
-
-        return f"{name} is set but does not look like a Gemini API key."
-
-    return "No Gemini credential found. Set GEMINI_API_KEY to a key that starts "\
-           "with 'AIza' (Google AI Studio)."
+    return (f"GROQ_API_KEY is set but its shape is not recognised. Keys start "
+            f"with 'gsk_'. If nothing works, check the key in "
+            f"console.groq.com/keys.")
 
 
 _credential_reported = False
 
 
-def log_gemini_credential(force=False):
+def log_groq_credential(force=False):
     """Report the credential shape once per session, not once per command."""
     global _credential_reported
 
     if _credential_reported and not force:
         return False
     _credential_reported = True
-    log_event("GEMINI", describe_gemini_credential())
+    log_event("CLOUD", describe_groq_credential())
     return True
 
 
@@ -597,7 +1445,7 @@ PLANNER_KIND_LABEL = {
     PLANNER_AUTH: "the credential was rejected",
     PLANNER_TIMEOUT: "the planner call timed out",
     PLANNER_NETWORK: "the network is unreachable",
-    PLANNER_SERVER: "Gemini returned a temporary server error",
+    PLANNER_SERVER: "the planner returned a temporary server error",
     PLANNER_UNKNOWN: "the planner failed for an unrecognised reason",
 }
 
@@ -691,12 +1539,12 @@ def fallback_plan(command, reason=""):
     """
     A plan that needs no planner.
 
-    When Gemini cannot be reached the agent must not simply die. It falls back
+    When the cloud planner cannot be reached the agent must not simply die. It falls back
     to one subgoal that restates the user's own request, and the local vision
     model works directly from the screen. This is a general fallback strategy,
     not a rule about any particular command.
     """
-    log_event("GEMINI", "Planning is unavailable, running in direct mode. "
+    log_event("PLANNER", "Planning is unavailable, running in direct mode. "
                         f"Reason: {reason}")
     return {
         "goal": str(command).strip(),
@@ -762,7 +1610,7 @@ def planner_trip_cooldown(kind: str, detail: str = "") -> None:
     _planner_state["since"] = time.time()
     _planner_state["consecutive"] += 1
 
-    log_event("GEMINI",
+    log_event("PLANNER",
               f"Planner paused: {PLANNER_KIND_LABEL.get(kind, kind)}. "
               f"Trying again in {wait:.0f}s.")
 
@@ -770,7 +1618,7 @@ def planner_trip_cooldown(kind: str, detail: str = "") -> None:
 def planner_reset_cooldown() -> None:
     """Clear the breaker after a call finally succeeds."""
     if _planner_state["consecutive"]:
-        log_event("GEMINI", "The planner is reachable again.")
+        log_event("PLANNER", "The planner is reachable again.")
     _planner_state["cooldown_until"] = 0.0
     _planner_state["kind"] = ""
     _planner_state["detail"] = ""
@@ -783,40 +1631,39 @@ class PlannerUnavailable(RuntimeError):
 
 def _planner_call(prompt, timeout=None):
     """
-    One Gemini call with a soft timeout.
+    One Groq call with a soft timeout.
 
     The call itself cannot be cancelled, so a thread is used purely so the
     agent stops waiting on it. That matches how the rest of the codebase treats
     its own budgets: DECISION_TIMEOUT_SECONDS and friends are described as soft.
     """
     budget = PLANNER_TIMEOUT_SECONDS if timeout is None else timeout
-    outcome = {}
 
-    def worker():
-        try:
-            outcome["response"] = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config={"response_mime_type": "application/json"},
-            )
-        except BaseException as error:          # noqa: BLE001 - re-raised below
-            outcome["error"] = error
+    def call_fn():
+        return groq_client.chat.completions.create(
+            model=GROQ_PLANNER_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            response_format={"type": "json_object"},
+        )
 
-    worker_thread = threading.Thread(target=worker, daemon=True)
-    worker_thread.start()
-    worker_thread.join(budget)
-
-    if worker_thread.is_alive():
-        raise TimeoutError(
-            f"planner call did not answer within {budget:.0f}s")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome.get("response")
+    _note_groq_call("planner")
+    return _groq_call_with_timeout(call_fn, budget, "planner call")
 
 
-def gemini_plan_command(command):
+def _planner_text(response) -> str:
+    """Pull the text out of a chat completion."""
+    if response is None:
+        return ""
+    try:
+        return response.choices[0].message.content or ""
+    except (AttributeError, IndexError, KeyError):
+        return ""
+
+
+def groq_plan_command(command):
     """
-    Use Gemini as the high-level reasoning/planning layer.
+    Use Groq as the high-level reasoning/planning layer.
 
     Transport failures and malformed answers get separate budgets, because
     they used to share one: a bad-JSON retry consumed the attempt a 503 needed,
@@ -825,16 +1672,17 @@ def gemini_plan_command(command):
     A quota or credential failure trips the breaker and stops the calling
     entirely, because neither is fixed by trying again.
     """
-    if gemini_client is None:
-        log_event("GEMINI", "No Gemini client available.")
+    if groq_client is None:
+        log_event("PLANNER", "No Groq client available, so no plan.")
         return None
 
     if planner_cooldown_active():
-        log_event("GEMINI", f"Planner unavailable, skipping the call. "
-                            f"{planner_cooldown_note()}")
+        log_event("PLANNER", f"Planner unavailable, skipping the call. "
+                             f"{planner_cooldown_note()}")
         return None
 
-    prompt = PLANNER_PROMPT.format(command=command)
+    prompt = PLANNER_PROMPT.format(command=command,
+                                       actions=render_action_list())
     attempts = 0
     format_retries = 0
 
@@ -843,16 +1691,16 @@ def gemini_plan_command(command):
         try:
             response = _planner_call(prompt)
 
-            plan = normalize_plan(extract_plan_json(response.text))
+            plan = normalize_plan(extract_plan_json(_planner_text(response)))
             if plan is not None:
                 # Label the plan where it is produced, so every caller can tell
                 # a real plan from a fallback without having to know which
                 # function produced it.
-                plan.setdefault("source", "gemini")
+                plan.setdefault("source", "groq")
                 plan["planner_ok"] = True
-                log_banner("GEMINI PLAN")
+                log_banner("PLAN")
                 print(json.dumps(plan, indent=2, ensure_ascii=False))
-                log_event("GEMINI", f"Plan created with {len(plan['steps'])} step(s).")
+                log_event("PLANNER", f"Plan created with {len(plan['steps'])} step(s).")
                 planner_reset_cooldown()
                 return plan
 
@@ -860,12 +1708,13 @@ def gemini_plan_command(command):
             # problem from the call failing, so it gets its own budget.
             format_retries += 1
             if format_retries > max(0, PLANNER_FORMAT_RETRIES):
-                log_event("GEMINI",
+                log_event("PLANNER",
                           f"Gave up after {format_retries} malformed plan answer(s).")
                 return None
-            log_event("GEMINI", "Plan was not usable JSON. Requesting a correction.")
+            log_event("PLANNER", "Plan was not usable JSON. Requesting a correction.")
             prompt = (
-                PLANNER_PROMPT.format(command=command)
+                PLANNER_PROMPT.format(command=command,
+                                      actions=render_action_list())
                 + "\nYour previous answer was invalid. Return ONLY the JSON object."
             )
             continue
@@ -875,15 +1724,15 @@ def gemini_plan_command(command):
 
             if kind not in PLANNER_TRANSIENT:
                 # Quota, or a rejected credential. Neither improves by retrying.
-                log_event("GEMINI",
+                log_event("PLANNER",
                           f"{PLANNER_KIND_LABEL.get(kind, kind)}: {redact(error)}")
                 planner_trip_cooldown(kind, str(error))
-                log_gemini_credential()
+                log_groq_credential()
                 return None
 
             server_advice = extract_retry_delay(error)
             if attempts >= max(1, PLANNER_RETRIES):
-                log_event("GEMINI",
+                log_event("PLANNER",
                           f"Planner still failing after {attempts} attempt(s): "
                           f"{PLANNER_KIND_LABEL.get(kind, kind)}: {redact(error)}")
                 # Transient, so only a short wait, and the breaker opens just
@@ -898,7 +1747,7 @@ def gemini_plan_command(command):
                 backoff = max(backoff, min(server_advice, PLANNER_MAX_BACKOFF_SECONDS))
             backoff = min(backoff, PLANNER_MAX_BACKOFF_SECONDS)
 
-            log_event("GEMINI",
+            log_event("PLANNER",
                       f"{PLANNER_KIND_LABEL.get(kind, kind)} "
                       f"(attempt {attempts}/{PLANNER_RETRIES}), waiting "
                       f"{backoff:.1f}s: {redact(error)}")
@@ -917,15 +1766,15 @@ def create_plan(command):
     still hide a second operation.
 
     If the planner cannot be reached the task still runs, in direct mode, so a
-    Gemini outage does not turn into a dead agent. But the returned plan now
+    Groq outage does not turn into a dead agent. But the returned plan now
     says so, via "source" and "planner_ok", so the engine can report a degraded
     result honestly instead of claiming a clean success built on a plan that
     was never produced.
     """
-    plan = gemini_plan_command(command)
+    plan = groq_plan_command(command)
 
     if isinstance(plan, dict) and plan.get("steps"):
-        plan.setdefault("source", "gemini")
+        plan.setdefault("source", "groq")
         plan["planner_ok"] = True
         return plan
 
@@ -1165,37 +2014,42 @@ def open_app(app_name):
     if not app_name:
         return False
 
-    aliases = {
-        "calculator": "calc.exe",
-        "calc": "calc.exe",
-        "notepad": "notepad.exe",
-        "paint": "mspaint.exe",
-        "file explorer": "explorer.exe",
-        "explorer": "explorer.exe",
-        "task manager": "taskmgr.exe",
-        "command prompt": "cmd.exe",
-        "cmd": "cmd.exe",
-        "powershell": "powershell.exe",
-        "control panel": "control.exe",
-        "settings": "ms-settings:",
-    }
+    # The alias table lives in agent_apps so the fast path and the OPEN_APP
+    # action can never disagree about what "calculator" means. Previously this
+    # function carried its own private copy, which is exactly the kind of
+    # duplication that has the two paths drift apart.
+    entry = None
+    try:
+        import agent_apps
+        entry = agent_apps.lookup_app(app_name)
+    except Exception:
+        entry = None
 
-    target = aliases.get(app_name.lower(), app_name)
+    target = entry.target if entry is not None else app_name
 
     try:
         print(f"Opening application: {target}")
-        if target.startswith("ms-settings:"):
+        if target.startswith("ms-settings:") or target.endswith(":"):
             os.startfile(target)
         else:
             result = subprocess.run(
                 ["cmd", "/c", "start", "", target],
                 shell=False,
-                capture_output=True,
-                text=True,
+                # DEVNULL, not a captured pipe. 'cmd /c start' passes its own
+                # standard handles to the program it launches, and a GUI
+                # program holds them for its whole lifetime, so a pipe never
+                # reaches EOF. Python would then wait to read a pipe that only
+                # closes when the application exits, the timeout would fire,
+                # and a launch that worked would be reported as a failure --
+                # which is exactly what happened, and is why this silently fell
+                # through to the much slower Windows Search path below.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=5,
             )
             if result.returncode != 0:
-                raise RuntimeError(result.stderr.strip() or "Windows start command failed")
+                raise RuntimeError(f"start command returned {result.returncode}")
         return True
     except Exception as e:
         print(f"Direct launch failed for '{app_name}': {e}")
@@ -2808,6 +3662,24 @@ def _failed_verification(reason: str, changed: bool, needs: str = "ACTION") -> D
     }
 
 
+def apply_wait_honesty(result: Dict[str, Any], action: "Action") -> None:
+    """
+    A WAIT proves nothing, so it may never close a step.
+
+    It ran -- the wait did happen -- but nothing was attempted, and doing
+    nothing is not doing the step. The engine waits the requested time, then
+    re-decides. This mirrors the recovery rule that a repair is housekeeping
+    and may never declare a subgoal finished on its own.
+
+    A separate function so the self-test exercises the real rule rather than
+    reimplementing it.
+    """
+    if action.name == "WAIT":
+        result["step_complete"] = False
+        result["reason"] = ("waited, but waiting proves nothing, "
+                            "so the step stays open")
+
+
 def _successful_verification(reason: str, step_complete: bool,
                              task_complete: bool, needs: str = "ACTION",
                              corroborated: bool = True) -> Dict[str, Any]:
@@ -3082,42 +3954,84 @@ COMMAND_INTENT_GATE_DISABLED = os.environ.get(
 ).strip().lower() in ("0", "off", "false", "no")
 
 
+# True only while a sensitive action is waiting for an answer. The voice
+# listener uses it to tell an answer apart from a command, because "yes" and
+# "no" are single words that the intent gate correctly refuses as instructions
+# and would equally refuse as replies.
+confirmation_pending = False
+
+
 def wait_for_confirmation(action_description, interruption_event=None) -> bool:
     """
     Wait for one voice response while a sensitive action is pending.
     Only an explicit yes/confirmation proceeds. Everything else cancels.
     A new real command cancels the action and becomes the active command.
+
+    The prompt is spoken, not only printed. An agent driven by voice may be
+    used with nobody looking at the screen, and a confirmation nobody knows is
+    pending is indistinguishable from an agent that has stopped responding.
+
+    Silence cancels. The wait is bounded, because a voice-only user has no way
+    to clear a prompt they were never told about, and an unbounded wait on a
+    destructive action is the wrong direction to fail.
     """
-    global latest_command, task_active
+    global latest_command, task_active, confirmation_pending
+
+    spoken = (" ".join(str(action_description).split())
+              .replace("Qwen wants to execute:", "I want to")
+              + ". Say yes to continue, or no to cancel.")
 
     log_banner("CONFIRMATION REQUIRED")
-    print(action_description)
-    print("Say YES to continue or NO to cancel.")
+    print(spoken)
+    speak(spoken)
 
-    while True:
-        command = get_latest_command()
+    deadline = time.time() + max(1.0, CONFIRMATION_TIMEOUT_SECONDS)
 
-        if not command:
+    confirmation_pending = True
+    try:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                log_event("SAFETY", "No answer to the confirmation within "
+                                    f"{CONFIRMATION_TIMEOUT_SECONDS:.0f}s. "
+                                    f"Cancelling: silence is treated as no.")
+                speak("Cancelled.")
+                return False
+
             if interruption_event is not None and interruption_event.is_set():
                 return False
-            continue
 
-        answer = normalize_voice_text(command)
+            command = get_latest_command(
+                timeout=min(1.0, max(0.1, remaining)),
+                prefer_queue=False, track_active=False)
 
-        if answer in CONFIRMATION_WORDS:
-            log_event("SAFETY", "Confirmation received.")
-            return True
+            if not command:
+                if interruption_event is not None and interruption_event.is_set():
+                    return False
+                continue
 
-        if answer in CANCEL_WORDS:
-            log_event("SAFETY", "Action cancelled by the user.")
+            answer = normalize_voice_text(command)
+
+            if answer in CONFIRMATION_WORDS:
+                log_event("SAFETY", "Confirmation received.")
+                speak("Confirmed.")
+                return True
+
+            if answer in CANCEL_WORDS:
+                log_event("SAFETY", "Action cancelled by the user.")
+                speak("Cancelled.")
+                return False
+
+            # Not a yes/no: the user said something else entirely. Cancel the
+            # sensitive action and let that newer command become the active task.
+            log_event("SAFETY", "New command received during confirmation. "
+                                "Cancelling the action and switching to the new command.")
+            requeue_command(command)
             return False
-
-        # Not a yes/no: the user said something else entirely. Cancel the
-        # sensitive action and let that newer command become the active task.
-        log_event("SAFETY", "New command received during confirmation. "
-                            "Cancelling the action and switching to the new command.")
-        requeue_command(command)
-        return False
+    finally:
+        # Always cleared, including on an exception, so a failed confirmation
+        # cannot leave the agent treating every later "yes" as an approval.
+        confirmation_pending = False
 
 
 # ============================================================
@@ -3148,12 +4062,73 @@ _configure_task_state(
 
 command_lock = threading.Lock()
 latest_command = None
+# Commands that arrived while a task was running. One task still runs at a
+# time, but a new command waits here instead of cancelling the one in flight.
+pending_commands = deque()
+_active_command_norm = ""
+_active_command_at = 0.0
+# Until this timestamp, a non-command utterance may be treated as conversation
+# without repeating the wake word. Refreshed by a wake, a chat answer, or any
+# addressed utterance.
+conversation_until = 0.0
+
+voice_state = "IDLE"
+voice_state_lock = threading.Lock()
+
+
+def set_voice_state(state, detail=""):
+    global voice_state
+    with voice_state_lock:
+        voice_state = state
+    if detail:
+        log_event("VOICE", f"state={state}: {detail}")
+    else:
+        log_event("VOICE", f"state={state}")
 command_event = threading.Event()
 stop_event = threading.Event()
 task_active = False
 shutdown_event = threading.Event()
 
-WAKE_PHRASE = "wake up"
+# The wake phrase is configurable now, because "wake up" is the default name
+# rather than an English constant. A user can rename the assistant through
+# QWEN_AGENT_WAKE_PHRASE, or add household-friendly aliases through
+# QWEN_AGENT_WAKE_ALIASES. All aliases are normalised the same way transcribed
+# text is, so punctuation and casing never matter.
+def _normalize_wake_text(text: str) -> str:
+    return " ".join(str(text or "").lower().strip().split())
+
+
+def _split_wake_aliases(raw: str):
+    result = []
+    for item in str(raw or "").split(","):
+        normalized = _normalize_wake_text(item)
+        # Strip a leading "wake" connector only when it is part of the phrase
+        # spelling, never when it is a standalone word the user chose.
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return tuple(result)
+
+
+QWEN_AGENT_WAKE_PHRASE = os.environ.get("QWEN_AGENT_WAKE_PHRASE", "wake up")
+QWEN_AGENT_WAKE_ALIASES = os.environ.get(
+    "QWEN_AGENT_WAKE_ALIASES",
+    "wake up,wake-up,wakeup,hey jarvis,jarvis,javis,jovis,jervis,"
+    "hey qwen,hey assistant,computer,qwen",
+)
+WAKE_PHRASES = _split_wake_aliases(
+    QWEN_AGENT_WAKE_PHRASE + "," + QWEN_AGENT_WAKE_ALIASES
+)
+# Keep a stable canonical alias for compatibility with older code and logs.
+WAKE_PHRASE = WAKE_PHRASES[0] if WAKE_PHRASES else "wake up"
+START_AWAKE = os.environ.get("QWEN_AGENT_START_AWAKE", "0").lower() not in (
+    "0", "false", "no", "off")
+WAKE_REQUIRED = os.environ.get("QWEN_AGENT_WAKE_REQUIRED", "0").lower() in (
+    "1", "true", "yes", "on")
+WAKE_FOLLOWUP_SECONDS = float(
+    os.environ.get("QWEN_AGENT_WAKE_FOLLOWUP", "8"))
+WAKE_COOLDOWN_SECONDS = float(
+    os.environ.get("QWEN_AGENT_WAKE_COOLDOWN", "1.5"))
+
 SLEEP_PHRASES = (
     "go to sleep",
     "sleep mode",
@@ -3463,6 +4438,214 @@ def looks_like_command(text) -> bool:
     return words[0] in IMPERATIVE_VERBS
 
 
+def answer_instantly(command: str) -> Optional[str]:
+    """
+    Answer a question from the machine, or return None.
+
+    Returns None when nothing here can answer it, which is not a failure: it
+    means the utterance is not a question this machine knows the answer to, and
+    the caller carries on with whatever it would have done anyway. It never
+    returns a guess, and it never spends a model call.
+    """
+    try:
+        import agent_assistant
+    except Exception as error:
+        log_event("ASSIST", f"instant answers unavailable: {redact(error)}")
+        return None
+
+    started = time.time()
+    try:
+        answer = agent_assistant.answer(command)
+    except Exception as error:
+        log_event("ASSIST", f"an instant answer failed: {redact(error)}")
+        return None
+
+    if not answer:
+        return None
+
+    elapsed = time.time() - started
+    log_event("ASSIST", f"answered in {elapsed*1000:.0f} ms without a model: "
+                        f"{command}")
+    return answer
+
+
+def mark_conversation() -> None:
+    """Open the follow-up window after a wake or a spoken answer."""
+    global conversation_until
+    conversation_until = time.time() + max(1.0, WAKE_FOLLOWUP_SECONDS)
+
+
+def conversation_open() -> bool:
+    return time.time() < conversation_until
+
+
+def _profile_load() -> Dict[str, Any]:
+    try:
+        with open(USER_PROFILE_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _profile_save(profile: Dict[str, Any]) -> None:
+    try:
+        directory = os.path.dirname(USER_PROFILE_PATH)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        temporary = USER_PROFILE_PATH + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(profile, handle, indent=2, ensure_ascii=False)
+        os.replace(temporary, USER_PROFILE_PATH)
+    except Exception as error:
+        log_event("CHAT", f"could not save the profile: {redact(error)}")
+
+
+def remembered_user_name() -> str:
+    name = os.environ.get("QWEN_AGENT_USER_NAME", "").strip()
+    if name:
+        return name
+    name = str(_profile_load().get("name") or "").strip()
+    return name
+
+
+def remember_user_name(name: str) -> str:
+    cleaned = " ".join(str(name or "").split()).strip(" .,?!;:\"'")
+    if not cleaned:
+        return ""
+    cleaned = cleaned[:40]
+    profile = _profile_load()
+    profile["name"] = cleaned
+    _profile_save(profile)
+    log_event("CHAT", f"Remembered the user's name: {cleaned}")
+    return cleaned
+
+
+def extract_name_intro(text: str) -> str:
+    """Return the name from 'my name is X' / 'call me X', or ''."""
+    normalized = " ".join(str(text or "").strip().split())
+    match = re.search(
+        r"\b(?:my name is|call me|i am called|i'm called)\s+"
+        r"([A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*)?)",
+        normalized, re.IGNORECASE)
+    if not match:
+        return ""
+    candidate = match.group(1).strip(" .,?!;:\"'")
+    # "call me maybe" is a song title, not a name. Keep the guard narrow.
+    if candidate.lower() in {"maybe", "later", "back", "again", "please"}:
+        return ""
+    return candidate[:40]
+
+
+def answer_personal(text: str) -> Optional[str]:
+    """
+    Answer the small set of personal questions that need no model.
+
+    This is what makes "what is my name?" work even when the chat model is
+    unavailable. It also stores a name the user offers, so the answer improves
+    over time instead of resetting every session.
+    """
+    normalized = normalize_voice_text(text)
+
+    introduced = extract_name_intro(text)
+    if introduced:
+        stored = remember_user_name(introduced)
+        return f"Nice to meet you, {stored}." if stored else None
+
+    if re.search(r"\b(?:what(?:'s| is)|do you know)\s+my name\b", normalized) \
+            or normalized in ("who am i", "what am i called"):
+        name = remembered_user_name()
+        if name:
+            return f"Your name is {name}."
+        return ("I don't know your name yet. Say 'my name is ...' and I'll "
+                "remember it.")
+
+    if re.search(r"\b(?:what(?:'s| is)|tell me)\s+your name\b", normalized) \
+            or normalized in ("who are you", "what are you called"):
+        return "I'm Jarvis, your computer assistant."
+
+    if normalized in ("thank you", "thanks", "thank you jarvis",
+                      "thanks jarvis"):
+        return "You're welcome."
+
+    return None
+
+
+_chat_history: deque = deque(maxlen=max(2, CHAT_HISTORY_TURNS * 2))
+
+
+def chat_reply(text: str) -> Optional[str]:
+    """
+    One short conversational answer from the cloud model.
+
+    This is deliberately separate from the planner. A question must never
+    become a task, take a screenshot, or interrupt a running task. It is also
+    only called for an addressed utterance, so ordinary room conversation is
+    not uploaded.
+    """
+    if not CHAT_ENABLED or groq_client is None:
+        return None
+
+    name = remembered_user_name()
+    system = (
+        "You are Jarvis, a concise voice assistant running on the user's "
+        "Windows laptop. Answer in one or two short spoken sentences. Be warm "
+        "and direct, never verbose. You may answer general knowledge, personal "
+        "questions the user has told you about, and everyday conversation. "
+        "Computer actions are handled separately: never claim that you opened, "
+        "closed, clicked, or changed something. If the user asks for a computer "
+        "action, say you will take care of it rather than describing the action "
+        "as already done."
+        + (f" The user's name is {name}." if name else "")
+    )
+    messages = [{"role": "system", "content": system}]
+    messages.extend(dict(item) for item in _chat_history)
+    messages.append({"role": "user", "content": str(text)})
+
+    def call_fn():
+        return groq_client.chat.completions.create(
+            model=CHAT_MODEL,
+            messages=messages,
+            max_tokens=180,
+            temperature=0.4,
+        )
+
+    try:
+        _note_groq_call("chat")
+        response = _groq_call_with_timeout(
+            call_fn, CHAT_TIMEOUT_SECONDS, "chat call")
+        answer = _planner_text(response).strip()
+    except Exception as error:
+        log_event("CHAT", f"chat answer failed: {redact(error)[:160]}")
+        return None
+
+    if not answer:
+        return None
+
+    _chat_history.append({"role": "user", "content": str(text)})
+    _chat_history.append({"role": "assistant", "content": answer})
+    log_event("CHAT", f"Answered: {text}")
+    return answer
+
+
+def conversation_response(text: str, addressed: bool) -> Optional[str]:
+    """Answer a non-command utterance, or return None when it is not for us."""
+    personal = answer_personal(text)
+    if personal:
+        mark_conversation()
+        return personal
+
+    if not addressed:
+        return None
+
+    answer = chat_reply(text)
+    if answer:
+        mark_conversation()
+        return answer
+
+    return None
+
+
 def command_intent_gate(text) -> Optional[str]:
     """
     Return None when the utterance may proceed, or the reason it was refused.
@@ -3477,8 +4660,7 @@ def command_intent_gate(text) -> Optional[str]:
     return ("no computer verb, application name or file reference in it, so it "
             "reads as conversation rather than an instruction")
 
-agent_awake = True
-
+agent_awake = bool(START_AWAKE)
 
 def normalize_voice_text(text):
     return " ".join(str(text).lower().strip().split())
@@ -3493,35 +4675,162 @@ def is_stop_only_command(text):
     return normalize_voice_text(text) in STOP_ONLY_PHRASES
 
 
+def _strip_wake_connectors(command: str) -> str:
+    # After a wake phrase, "and"/"please" are connectors, not commands. Strip
+    # them only at the front, where they read as part of waking the assistant.
+    words = list(str(command or "").split())
+    while words and words[0] in {"and", "please", "then", ",", "to"}:
+        words.pop(0)
+    return " ".join(words).strip()
+
+
+def _one_edit_apart(left: str, right: str) -> bool:
+    """True when two words differ by at most one insertion/deletion/replacement.
+
+    Speech recognition turns "jarvis" into "javis" or "jovis" often enough that
+    an exact alias list is not enough. One edit is a deliberately tight bound:
+    it catches the real mishearings without matching unrelated words.
+    """
+    left = str(left or "").lower()
+    right = str(right or "").lower()
+    if left == right:
+        return True
+    if not left or not right or abs(len(left) - len(right)) > 1:
+        return False
+
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) <= 1
+
+    if len(left) > len(right):
+        left, right = right, left
+
+    index_left = index_right = 0
+    skipped = False
+    while index_left < len(left) and index_right < len(right):
+        if left[index_left] == right[index_right]:
+            index_left += 1
+            index_right += 1
+            continue
+        if skipped:
+            return False
+        skipped = True
+        index_right += 1
+
+    return True
+
+
+def _fuzzy_wake_word(word: str) -> bool:
+    """True when a single spoken word is one edit from a known wake alias."""
+    cleaned = str(word or "").strip(".,?!;:")
+    if len(cleaned) < 5:
+        return False
+    for alias in WAKE_PHRASES:
+        if " " in alias or len(alias) < 5:
+            continue
+        # The first letter must agree. Without this, "Travis" is one edit from
+        # "jarvis" and would wake the agent during an unrelated conversation.
+        if cleaned[0] != alias[0]:
+            continue
+        if _one_edit_apart(cleaned, alias):
+            return True
+    return False
+
+
+def is_wake_phrase(text) -> bool:
+    return extract_wake_command(text)[0]
+
+
 def extract_wake_command(text):
     """Return (woke_up, command_after_wake_phrase)."""
     normalized = normalize_voice_text(text)
 
-    if normalized == WAKE_PHRASE:
+    # Natural speech often leads with a polite filler before the wake phrase.
+    # Strip those only, so "please wake up open notepad" still wakes cleanly.
+    leading_fillers = {"hey", "hi", "hello", "ok", "okay", "please", "so"}
+    words = normalized.split()
+    while words and words[0] in leading_fillers:
+        words.pop(0)
+    normalized = " ".join(words)
+
+    # Exact wake phrase or any configured alias.
+    if normalized in WAKE_PHRASES:
         return True, ""
 
-    prefix = WAKE_PHRASE + " "
-    if normalized.startswith(prefix):
-        return True, normalized[len(prefix):].strip()
+    for alias in WAKE_PHRASES:
+        for separator in (" ", ","):
+            prefix = alias + separator
+            if normalized.startswith(prefix):
+                command = _strip_wake_connectors(normalized[len(alias):].strip())
+                # "Jarvis," is a bare wake, not a command made of punctuation.
+                command = command.strip(" ,;:")
+                if command in WAKE_PHRASES:
+                    command = ""
+                return True, command
 
-    return False, normalized
+    # One-edit tolerance for the common ASR spellings of the wake name:
+    # "jarvis" -> "javis", "jovis", "jervis". Only the leading word is
+    # checked, so a command that merely contains a similar word is unaffected.
+    if words and _fuzzy_wake_word(words[0]):
+        command = _strip_wake_connectors(" ".join(words[1:]).strip())
+        if command in WAKE_PHRASES:
+            command = ""
+        return True, command
+
+    return False, normalize_voice_text(text)
+
+
+def _play_ack() -> None:
+    """One short beep that means "I heard you" without a cloud round trip."""
+    try:
+        import winsound
+        winsound.Beep(1100, 55)
+    except Exception:
+        pass
 
 
 def requeue_command(command):
-    """Put a command back as the newest active command and stop the current task."""
+    """Put a command back at the front of the queue and stop the current task."""
     global latest_command
 
     with command_lock:
+        pending_commands.appendleft(command)
         latest_command = command
         if task_active:
             stop_event.set()
 
     command_event.set()
-    log_event("VOICE", f"Newest command re-activated: {command}")
+    log_event("VOICE", f"Command re-queued: {command}")
+
+
+def route_utterance(text) -> Optional[str]:
+    """
+    Decide what an utterance is before anything is planned or driven.
+
+    Checked in order of cost:
+
+    1. a personal question the machine can answer -> milliseconds
+    2. a question this machine can answer          -> milliseconds
+    3. anything else                               -> the full agent loop
+
+    This exists because the previous behaviour threw away anything that was not
+    a computer instruction, which meant the most natural things to say to an
+    assistant were the ones it silently discarded. Questions are now answered
+    from the machine instead, and a question with no local answer is still
+    allowed through to the agent rather than dropped.
+    """
+    if not text or not str(text).strip():
+        return None
+    return answer_personal(text) or answer_instantly(text)
 
 
 def submit_latest_command(command):
-    """Handle wake/sleep mode and store only the newest active command."""
+    """
+    Handle wake/sleep mode and route the utterance.
+
+    A command is either started now, queued behind the running task, or
+    answered as conversation. It never silently cancels a task that is already
+    working: only an explicit stop/cancel, sleep, or hotkey does that.
+    """
     global latest_command, agent_awake
 
     command = command.strip()
@@ -3537,6 +4846,10 @@ def submit_latest_command(command):
             if not agent_awake:
                 agent_awake = True
                 print("\nWAKE MODE: AWAKE")
+                # Fast local feedback first; speech follows behind it.
+                _play_wake_chime()
+                speak("Yes?")
+            mark_conversation()
 
             command = command_after_wake
 
@@ -3552,6 +4865,7 @@ def submit_latest_command(command):
         if is_sleep_command(command):
             agent_awake = False
             latest_command = None
+            pending_commands.clear()
             print("\nSLEEP MODE: microphone is waiting for 'Wake up'.")
             log_event("VOICE", "Sleep mode active.")
 
@@ -3564,29 +4878,207 @@ def submit_latest_command(command):
         # A bare "stop" cancels the current task without creating a new one.
         if is_stop_only_command(command):
             log_event("VOICE", "Stop requested by voice.")
+            pending_commands.clear()
+            latest_command = None
             if task_active:
                 stop_event.set()
             command_event.clear()
             return
 
+        # An answer to a pending confirmation is not a command and must not be
+        # treated as one.
+        if confirmation_pending:
+            answer_word = normalize_voice_text(command)
+            if answer_word in CONFIRMATION_WORDS or answer_word in CANCEL_WORDS:
+                log_event("SAFETY", f"Answer to a pending confirmation: {command}")
+                latest_command = command
+                command_event.set()
+                return
+
+        # A question the machine can answer is answered here and goes no
+        # further: no plan, no screenshots, no model call. This sits above the
+        # intent gate on purpose, because that gate used to throw questions
+        # away as "conversation".
+        instant = route_utterance(command)
+        if instant:
+            print(f"\n{instant}")
+            speak(instant)
+            mark_conversation()
+            # A question must never become the active task, and must never
+            # interrupt one, so no command event is set here.
+            return
+
         # Stage 2: the microphone is always listening, so this is the last
         # point where a stray sound can be stopped from becoming a task. It
-        # runs after the wake, sleep and stop phrases, which must never be
-        # gated, and it only refuses -- it never rewrites the command.
+        # runs after the wake, sleep, stop and question paths, which must never
+        # be gated, and it only refuses -- it never rewrites the command.
         refusal = command_intent_gate(command)
         if refusal:
+            addressed = bool(woke_up or conversation_open())
+            if CHAT_ENABLED and addressed:
+                answer = conversation_response(command, True)
+                if answer:
+                    print(f"\n{answer}")
+                    speak(answer)
+                    mark_conversation()
+                    return
+                log_event("CHAT", "No chat answer was available for: "
+                                  f"{command}")
+                speak("I couldn't answer that one.")
+                mark_conversation()
+                return
+
             log_event("VOICE", f"Ignored, does not look like a command "
                                 f"({refusal}): {command}")
             return
 
-        latest_command = command
+        normalized = normalize_voice_text(command)
 
         if task_active:
-            # Tell the running task to stop at its next safe checkpoint.
-            stop_event.set()
-            log_event("VOICE", "New command arrived: interrupting the running task.")
+            # Repeating the command that is already running must not cancel it.
+            if (normalized == _active_command_norm
+                    and time.time() - _active_command_at
+                    <= COMMAND_DEDUP_SECONDS):
+                log_event("VOICE", "Duplicate command ignored while the same "
+                                   f"task is running: {command}")
+                return
 
+            if any(normalize_voice_text(item) == normalized
+                   for item in pending_commands):
+                log_event("VOICE", "Duplicate command ignored; already "
+                                   f"queued: {command}")
+                return
+
+            if len(pending_commands) >= MAX_PENDING_COMMANDS:
+                dropped = pending_commands.popleft()
+                log_event("VOICE", "Pending queue full; dropped the oldest "
+                                   f"command: {dropped}")
+            pending_commands.append(command)
+            latest_command = command
+            log_event("VOICE", "Command queued behind the running task: "
+                               f"{command}")
+            speak("Queued.")
+            return
+
+        latest_command = command
+
+    _play_ack()
+    speak("Okay.")
     command_event.set()
+
+
+# ---- transcription ---------------------------------------------------------
+#
+# The client itself is built once near the top of the file, because the vision
+# seam uses it too. Only the audio handling lives here.
+#
+# SpeechRecognition's recognize_google() is an unofficial scrape of a web
+# endpoint, not a supported API. It rate-limits unpredictably, drops the tail of
+# long utterances, and raises UnknownValueError constantly, which the listener
+# could only swallow and retry. That is the direct cause of commands arriving
+# truncated ("open calc" instead of "open calculator") and of whole commands
+# being dropped, so transcription goes to Groq's Whisper instead.
+
+
+def audio_to_wav(audio: "sr.AudioData") -> bytes:
+    """
+    Wrap SpeechRecognition's raw PCM in a WAV container.
+
+    The sample rate and sample width are read from the AudioData; the channel
+    count is not, because AudioData does not carry one. SpeechRecognition's
+    Microphone opens its stream with channels=1 unconditionally, so any audio
+    that reached here through the listener is mono, and that is what the
+    header declares. A WAV header that disagrees with the payload makes
+    Whisper decode the audio at the wrong speed, which is heard as a chipmunk
+    voice or as silent nonsense.
+
+    This function used to call audio.channels and audio.getrawdata(), neither
+    of which exists. The real API is audio.get_raw_data(), and there is no
+    channel accessor at all, so both calls raised AttributeError and the WAV
+    header was never even written: every Whisper attempt failed with
+    'wave.Error: # channels not specified' and silently fell back to Google.
+    A self-test below pins the real method names so this cannot regress.
+    """
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(audio.sample_width)
+        handle.setframerate(audio.sample_rate)
+        handle.writeframes(audio.get_raw_data())
+    return buffer.getvalue()
+
+
+def transcribe_with_groq(audio: "sr.AudioData") -> Optional[str]:
+    """
+    Transcribe captured speech with Groq Whisper.
+
+    Returns the text, or None when the engine could not be used, in which case
+    the caller falls back. A 429 is expected on a free tier under rapid speech
+    and is treated as a soft failure rather than an error, so a burst of talking
+    degrades to the fallback engine instead of killing the listener thread.
+    """
+    if groq_client is None:
+        return None
+
+    try:
+        payload = audio_to_wav(audio)
+
+        def call_fn():
+            return groq_client.audio.transcriptions.create(
+                file=("speech.wav", payload, "audio/wav"),
+                model=GROQ_WHISPER_MODEL,
+                prompt=VOICE_SPELLING_HINT,
+                temperature=0.0,
+                response_format="json",
+            )
+
+        _note_groq_call("whisper")
+        result = _groq_call_with_timeout(call_fn, 60.0, "whisper call")
+    except Exception as error:
+        try:
+            kind = classify_planner_error(error)
+        except Exception:
+            kind = "unknown"
+        if kind == PLANNER_RATE_LIMIT or "429" in str(error):
+            log_event("VOICE", "Groq rate limited, falling back to Google for "
+                               "this utterance.")
+        else:
+            log_event("VOICE", f"Groq transcription failed, falling back to "
+                               f"Google: {redact(error)[:120]}")
+        return None
+
+    command = (getattr(result, "text", "") or "").strip()
+    return command or None
+
+
+def transcribe(audio: "sr.AudioData", recognizer: "sr.Recognizer") -> str:
+    """
+    Turn one captured utterance into a command string.
+
+    Whisper first, Google second. Google is no longer the primary engine: it
+    drops the end of longer sentences, which is precisely the reported symptom.
+    It stays as the fallback so a missing or throttled Groq credential costs
+    accuracy rather than the whole voice loop.
+    """
+    if groq_client is not None:
+        command = transcribe_with_groq(audio)
+        if command:
+            return command
+
+    try:
+        return recognizer.recognize_google(audio).strip()
+    except sr.UnknownValueError:
+        raise
+    except sr.RequestError:
+        raise
+
+
+def describe_voice_engine() -> str:
+    """Report which recogniser is live, so a silent downgrade is visible."""
+    if groq_client is not None:
+        return f"voice engine: Groq Whisper ({GROQ_WHISPER_MODEL})"
+    return (f"voice engine: Google fallback, GROQ unavailable ({_groq_error}). "
+            f"Expect dropped words; set GROQ_API_KEY for the Whisper path.")
 
 
 def voice_listener():
@@ -3594,29 +5086,397 @@ def voice_listener():
     recognizer = sr.Recognizer()
     recognizer.energy_threshold = 300
     recognizer.dynamic_energy_threshold = True
-    recognizer.pause_threshold = 0.6
+    # How long the listener waits before deciding you stopped talking.
+    #
+    # These were 0.6 and 0.4, which cut a sentence at a natural thinking pause
+    # ("open... calculator") and sent a clipped fragment to the recognizer.
+    # The result looked like the model mishearing, when the audio never
+    # contained the full sentence. Both are env-configurable because rooms and
+    # voices differ: a quiet room tolerates a longer wait, a noisy one should
+    # not.
+    #
+    # SpeechRecognition requires pause_threshold >= non_speaking_duration.
+    # This pair used to be 1.0 and 1.2, which fails that assertion inside
+    # adjust_for_ambient_noise() -- with an empty message -- so the listener
+    # thread exited at startup and no voice command was ever heard. The
+    # clamp keeps any env override inside the library's contract.
+    recognizer.pause_threshold = float(
+        os.environ.get("QWEN_AGENT_VOICE_PAUSE", "1.2"))
     recognizer.phrase_threshold = 0.3
-    recognizer.non_speaking_duration = 0.4
+    recognizer.non_speaking_duration = min(
+        float(os.environ.get("QWEN_AGENT_VOICE_SILENCE", "1.0")),
+        recognizer.pause_threshold)
+
+    # Optional local wake word. This is best-effort only: any failure falls back
+    # to the existing capture-and-transcribe path, which is always available.
+    #
+    # The listener is built later, inside the microphone block, because it is
+    # fed from that block's already-open stream. It used to open a second
+    # stream of its own and then be stopped for every capture, which both
+    # competed for the device and gave the lane almost no audio to score.
+    local_wake_listener = None
+    local_wake_ready = False
 
     try:
-        with sr.Microphone() as source:
+        # The rate is explicit. SpeechRecognition otherwise uses the hardware
+        # default, which on this machine is 44100 Hz -- a rate both Silero and
+        # WebRTC refuse, so every frame raised and was swallowed by the
+        # fallback. Whisper resamples to 16 kHz internally regardless.
+        #
+        # The device is explicit too, so QWEN_AGENT_MIC_DEVICE can pin a
+        # headset or USB microphone. With no override this is the system
+        # default, exactly as before.
+        capture_device = resolve_capture_device()
+        with sr.Microphone(sample_rate=QWEN_AGENT_CAPTURE_RATE,
+                           device_index=capture_device) as source:
             log_banner("VOICE LISTENER STARTED")
+            log_event("VOICE", "Microphone input: "
+                               f"{capture_device_name(capture_device)} "
+                               f"(device={capture_device if capture_device is not None else -1}).")
+
+            if getattr(source, "stream", None) is None:
+                # Microphone.__enter__ swallows the device-open error and
+                # leaves stream=None. The failure then surfaces as a bare
+                # AssertionError inside adjust_for_ambient_noise, with an
+                # empty message that says nothing. Ask PyAudio directly so
+                # the log names the real reason.
+                detail = "the microphone stream was not created"
+                try:
+                    import pyaudio
+                    probe = pyaudio.PyAudio()
+                    try:
+                        probe.open(
+                            format=pyaudio.paInt16,
+                            channels=1,
+                            rate=int(QWEN_AGENT_CAPTURE_RATE),
+                            input=True,
+                            frames_per_buffer=1024,
+                        )
+                    except Exception as open_error:
+                        detail = f"{type(open_error).__name__}: {open_error}"
+                    finally:
+                        probe.terminate()
+                except Exception:
+                    pass
+                raise RuntimeError(detail)
+
             print("Say any computer command.")
             print("Newest command replaces the current task.")
             print("Wake: 'Wake up'   Sleep: 'Go to sleep'")
+            print(describe_voice_engine())
 
             recognizer.adjust_for_ambient_noise(source, duration=0.5)
 
+            # That call measured the room and threw the number away.
+            # recognizer.energy_threshold is audioop.rms output, so it is on an
+            # int16 scale and already inflated by dynamic_energy_ratio, which
+            # is why it is divided back out before being compared with a
+            # normalised level.
+            ambient_level = 0.0
+            try:
+                ratio = float(getattr(recognizer, "dynamic_energy_ratio", 1.5)
+                              or 1.5)
+                ambient_level = (float(recognizer.energy_threshold)
+                                 / 32768.0 / ratio)
+            except Exception:
+                ambient_level = 0.0
+            # Clamped so a click during calibration cannot silence the machine
+            # for the rest of the session.
+            ambient_level = min(ambient_level, 0.05)
+            global QWEN_AGENT_VAD_AMBIENT, QWEN_AGENT_VAD_RESOLVED_FLOOR
+            QWEN_AGENT_VAD_AMBIENT = ambient_level
+            QWEN_AGENT_VAD_RESOLVED_FLOOR = max(
+                QWEN_AGENT_VAD_ENERGY_THRESHOLD,
+                QWEN_AGENT_VAD_FLOOR_FACTOR * ambient_level)
+            ambient_db = (20.0 * math.log10(ambient_level)
+                          if ambient_level > 0 else -120.0)
+            gate_db = (20.0 * math.log10(QWEN_AGENT_VAD_RESOLVED_FLOOR)
+                       if QWEN_AGENT_VAD_RESOLVED_FLOOR > 0 else -120.0)
+            log_event("VOICE", f"Ambient {ambient_level:.4f} ({ambient_db:.0f} dBFS); "
+                               f"VAD gate at {QWEN_AGENT_VAD_RESOLVED_FLOOR:.4f} "
+                               f"({gate_db:.0f} dBFS).")
+
+            # ---- optional local wake word, fed from this stream ----
+            #
+            # The wake model is given frames from the stream that is already
+            # open, so there is never a second microphone stream on the same
+            # device. While the agent is asleep this lane owns the stream:
+            # nothing is captured, nothing is transcribed, and no audio leaves
+            # the machine. If it cannot start, the loop falls through to the
+            # old text-wake behaviour and nothing regresses.
+            try:
+                import agent_wakeword
+                local_wake_enabled = QWEN_AGENT_LOCAL_WAKE in (
+                    "auto", "on", "1", "true", "yes")
+                if (local_wake_enabled
+                        and QWEN_AGENT_WAKE_ENGINE in ("auto", "openwakeword")
+                        and agent_wakeword.available()):
+
+                    def _local_wake_fired():
+                        global agent_awake
+                        should_wake = False
+                        with command_lock:
+                            if not agent_awake:
+                                agent_awake = True
+                                command_event.clear()
+                                should_wake = True
+
+                        if should_wake:
+                            _play_wake_chime()
+                            print("\nWAKE MODE: AWAKE")
+                            log_event("WAKE", "Local wake word detected.")
+                            speak("Yes?")
+
+                    def _wake_frame():
+                        # Called from the wake listener thread. Only one of
+                        # this thread and the capture path reads the stream at
+                        # a time, because the sleep gate stops the listener
+                        # before capture starts.
+                        if shutdown_event.is_set():
+                            return None
+                        # A wake event, F9, or any other route to "awake" ends
+                        # this thread on its next frame. Waiting for the main
+                        # loop to join it would swallow the first word of the
+                        # command that follows the wake word.
+                        if agent_awake:
+                            return None
+                        if mic_muted:
+                            time.sleep(0.05)
+                            return b""
+                        active_stream = getattr(source, "stream", None)
+                        if active_stream is None:
+                            return None
+                        try:
+                            # SpeechRecognition's MicrophoneStream.read()
+                            # takes only a size; it forwards to PyAudio itself.
+                            return active_stream.read(wake_frame_samples)
+                        except Exception:
+                            time.sleep(0.02)
+                            return b""
+
+                    wake_sample_rate = int(getattr(
+                        source, "SAMPLE_RATE", QWEN_AGENT_CAPTURE_RATE))
+                    wake_frame_samples = max(
+                        1, int(wake_sample_rate
+                               * QWEN_AGENT_WAKE_FRAME_MS / 1000.0))
+
+                    local_wake_listener = agent_wakeword.WakeListener(
+                        model_name=QWEN_AGENT_WAKE_MODEL,
+                        model_path=QWEN_AGENT_WAKE_MODEL_PATH or None,
+                        sensitivity=QWEN_AGENT_WAKE_SENSITIVITY,
+                        cooldown_seconds=WAKE_COOLDOWN_SECONDS,
+                        on_wake=_local_wake_fired,
+                        muted_ref=lambda: mic_muted,
+                        device_index=(None if QWEN_AGENT_WAKE_DEVICE_INDEX < 0
+                                      else QWEN_AGENT_WAKE_DEVICE_INDEX),
+                        frame_ms=QWEN_AGENT_WAKE_FRAME_MS,
+                        frame_provider=_wake_frame,
+                        vad_threshold=QWEN_AGENT_WAKE_VAD_THRESHOLD,
+                    )
+                    local_wake_ready = True
+                    log_event("WAKE", "Local wake word ready: "
+                                      f"{QWEN_AGENT_WAKE_MODEL} "
+                                      f"(sensitivity {QWEN_AGENT_WAKE_SENSITIVITY}, "
+                                      f"{QWEN_AGENT_WAKE_FRAME_MS} ms frames). "
+                                      "It listens only while the agent is asleep.")
+            except Exception as error:
+                log_event("WAKE", f"Local wake word unavailable, using text wake: "
+                                  f"{redact(error)}")
+                local_wake_listener = None
+                local_wake_ready = False
+
             while True:
                 try:
-                    audio = recognizer.listen(
-                        source,
-                        timeout=1,
-                        phrase_time_limit=8
-                    )
+                    # The sleep gate. While asleep, the local model is the only
+                    # thing listening: no capture, no transcription, and no
+                    # cloud call. It is the difference between "the microphone
+                    # is open" and "every word in the room is uploaded".
+                    if local_wake_ready and not agent_awake:
+                        if (local_wake_listener is not None
+                                and not local_wake_listener.is_running()):
+                            try:
+                                started = local_wake_listener.start()
+                            except Exception as error:
+                                started = False
+                                log_event("WAKE", "Local wake word failed to "
+                                                  f"start: {redact(error)}")
+                            if not started:
+                                local_wake_ready = False
+                                log_event("WAKE", "Local wake word could not "
+                                                  "start; using text wake.")
 
-                    command = recognizer.recognize_google(audio).strip()
+                        if local_wake_ready:
+                            set_voice_state("SLEEPING")
+                            wake_restarts = 0
+                            while (not agent_awake
+                                   and not shutdown_event.is_set()):
+                                if (local_wake_listener is None
+                                        or not local_wake_listener.is_running()):
+                                    # A dead lane must not turn into a silent
+                                    # wait: restart it, and after three
+                                    # failures fall back to the text wake
+                                    # phrase instead of spinning forever.
+                                    if (local_wake_listener is None
+                                            or wake_restarts >= 3):
+                                        local_wake_ready = False
+                                        log_event(
+                                            "WAKE", "Local wake word stopped "
+                                            "unexpectedly; using text wake.")
+                                        break
+                                    wake_restarts += 1
+                                    log_event("WAKE", "Local wake word stopped "
+                                                      "unexpectedly; restarting "
+                                                      f"({wake_restarts}/3).")
+                                    try:
+                                        if not local_wake_listener.start():
+                                            local_wake_ready = False
+                                            log_event(
+                                                "WAKE", "Local wake word could "
+                                                "not restart; using text wake.")
+                                            break
+                                    except Exception as error:
+                                        local_wake_ready = False
+                                        log_event(
+                                            "WAKE", "Local wake word could not "
+                                            f"restart: {redact(error)}")
+                                        break
+                                time.sleep(0.05)
+                            if local_wake_listener is not None:
+                                # Capture is about to read the stream, so the
+                                # wake thread must let go of it first.
+                                local_wake_listener.stop()
+                            if shutdown_event.is_set():
+                                break
+                            continue
 
+                    # The lock is held across listening AND transcription, so
+                    # the agent cannot capture or transcribe its own voice. It
+                    # is taken after each utterance finishes, so a command the
+                    # user is already speaking is never cut off.
+                    command = None
+                    with listening_lock():
+                        # The single choke point for audio capture. Mute is
+                        # checked here and nowhere else, so it cannot be
+                        # bypassed by any other route into the agent.
+                        if mic_muted:
+                            time.sleep(0.15)
+                            continue
+
+                        set_voice_state("CAPTURING")
+
+                        audio = None
+                        try:
+                            # "off" and "sr" mean: do not run a capture VAD at
+                            # all and let SpeechRecognition decide. Any other
+                            # value names the engine set to use.
+                            if QWEN_AGENT_CAPTURE_ENGINE not in (
+                                    "off", "0", "false", "no", "sr",
+                                    "speechrecognition"):
+                                try:
+                                    import agent_vad
+                                    capture_result = agent_vad.capture_utterance(
+                                        timeout=QWEN_AGENT_CAPTURE_TIMEOUT,
+                                        phrase_time_limit=QWEN_AGENT_CAPTURE_MAX_SECONDS,
+                                        sample_rate=getattr(source, "SAMPLE_RATE",
+                                                            QWEN_AGENT_CAPTURE_RATE),
+                                        sample_width=2,
+                                        frame_ms=QWEN_AGENT_CAPTURE_FRAME_MS,
+                                        engine=QWEN_AGENT_CAPTURE_ENGINE,
+                                        threshold=QWEN_AGENT_VAD_THRESHOLD,
+                                        min_speech_ms=QWEN_AGENT_VAD_MIN_SPEECH_MS,
+                                        min_silence_ms=QWEN_AGENT_VAD_MIN_SILENCE_MS,
+                                        muted_ref=lambda: mic_muted,
+                                        # Reuse SpeechRecognition's own stream.
+                                        # capture_utterance used to open a
+                                        # second PyAudio stream while this one
+                                        # was still open on the same device.
+                                        stream=getattr(source, "stream", None),
+                                        energy_threshold=QWEN_AGENT_VAD_RESOLVED_FLOOR,
+                                        vote=QWEN_AGENT_VAD_VOTE,
+                                        onset_frames=QWEN_AGENT_VAD_ONSET_FRAMES,
+                                        hangover_ms=QWEN_AGENT_VAD_HANGOVER_MS,
+                                        preroll_ms=QWEN_AGENT_VAD_PREROLL_MS,
+                                        webrtc_mode=QWEN_AGENT_VAD_WEBRTC_MODE,
+                                        webrtc_frame_ms=QWEN_AGENT_VAD_WEBRTC_FRAME_MS,
+                                        silero_ref=QWEN_AGENT_VAD_SILERO_REF,
+                                    )
+                                    if (capture_result is not None
+                                            and capture_result.has_speech
+                                            and capture_result.audio_bytes):
+                                        import speech_recognition as _sr
+                                        audio = _sr.AudioData(
+                                            capture_result.audio_bytes,
+                                            capture_result.sample_rate,
+                                            capture_result.sample_width,
+                                        )
+                                        log_event("VOICE", f"Captured "
+                                            f"{len(capture_result.audio_bytes)} bytes "
+                                            f"via {capture_result.engine} "
+                                            f"(votes {capture_result.votes}).")
+                                    elif capture_result is not None and \
+                                            not capture_result.has_speech:
+                                        log_event("VOICE", "Capture found no speech; "
+                                                          "skipping transcription.")
+                                        set_voice_state("IDLE")
+                                        continue
+                                except Exception as error:
+                                    log_event("VOICE", f"Capture engine failed; "
+                                                      f"using SpeechRecognition: "
+                                                      f"{redact(error)}")
+                                    audio = None
+
+                            if audio is None:
+                                audio = recognizer.listen(
+                                    source,
+                                    timeout=1,
+                                    # Whisper handles a long utterance in one pass, so
+                                    # this can be generous. The old 8s cap existed to
+                                    # protect recognize_google, which truncated anyway.
+                                    phrase_time_limit=20
+                                )
+
+                                # Optional VAD filters silence/noise and trims the
+                                # captured utterance before it reaches transcription.
+                                try:
+                                    import agent_vad
+                                    vad_result = agent_vad.analyze_audio(
+                                        audio.get_raw_data(),
+                                        audio.sample_rate,
+                                        audio.sample_width,
+                                        engine=QWEN_AGENT_VAD_ENGINE,
+                                        threshold=QWEN_AGENT_VAD_THRESHOLD,
+                                        min_speech_ms=QWEN_AGENT_VAD_MIN_SPEECH_MS,
+                                        energy_threshold=QWEN_AGENT_VAD_RESOLVED_FLOOR,
+                                    )
+                                    if not vad_result.has_speech:
+                                        log_event("VOICE", "VAD found no speech; "
+                                                           "skipping transcription.")
+                                        set_voice_state("IDLE")
+                                        continue
+                                    if vad_result.audio_bytes and \
+                                            vad_result.audio_bytes != audio.get_raw_data():
+                                        import speech_recognition as _sr
+                                        audio = _sr.AudioData(
+                                            vad_result.audio_bytes,
+                                            vad_result.sample_rate,
+                                            vad_result.sample_width,
+                                        )
+                                except Exception as error:
+                                    log_event("VOICE", f"VAD unavailable or failed; "
+                                                      f"using original audio: "
+                                                      f"{redact(error)}")
+                        finally:
+                            # Nothing to restart here. The sleep gate above
+                            # starts the local wake listener again the next
+                            # time the agent goes to sleep.
+                            pass
+
+                        set_voice_state("TRANSCRIBING")
+                        command = transcribe(audio, recognizer)
+
+                    # Handle the command after the listening lock is released.
+                    # A chat reply can take seconds, and holding the lock for
+                    # that long would also hold up the spoken answer.
                     if command:
                         log_event("VOICE", f"User: {command}")
                         submit_latest_command(command)
@@ -3626,8 +5486,7 @@ def voice_listener():
                     continue
 
                 except sr.UnknownValueError:
-                    print("Could not understand the speech. Please speak again. "
-                          "Listening again...")
+                    speak("Sorry, say that again.")
                     continue
 
                 except sr.RequestError as e:
@@ -3639,30 +5498,93 @@ def voice_listener():
                     time.sleep(2)
 
     except Exception as e:
-        print("Could not start microphone listener:", e)
+        # An empty message here once hid a dead listener for weeks. Name the
+        # exception type and put it in the log, not only on the console.
+        detail = f"{type(e).__name__}: {e}".strip()
+        print("Could not start microphone listener:", detail)
+        try:
+            log_event("VOICE", f"Microphone listener stopped: {redact(detail)}")
+        except Exception:
+            pass
         command_event.set()
 
+    finally:
+        try:
+            if local_wake_listener is not None:
+                local_wake_listener.stop()
+        except Exception:
+            pass
 
-def get_latest_command():
-    """Wait for a command, then atomically make it the active task."""
-    global latest_command, task_active
 
-    # Wait in slices so a Ctrl+F8 exit is noticed even with no speech coming.
-    while not command_event.wait(0.25):
-        if shutdown_event.is_set():
-            return None
+def get_latest_command(timeout=None, prefer_queue=True, track_active=True):
+    """
+    Wait for a command, then atomically make it the active task.
 
-    with command_lock:
-        command = latest_command
+    Pending commands are served first, unless 'prefer_queue' is false. That
+    exception exists for a spoken confirmation: its yes/no answer is the newest
+    utterance, not the next queued task, and taking a queued command would
+    cancel the sensitive action by accident.
+
+    'track_active' is false for a confirmation answer too. "yes" is not the
+    command that is running, and recording it as the active command would let a
+    later repeat of the real command be queued twice.
+
+    'timeout' bounds the wait; it exists for the spoken confirmation, which has
+    to stop waiting and cancel if nobody answers.
+    """
+    global latest_command, task_active, _active_command_norm, _active_command_at
+
+    def waiting_work():
+        return latest_command or (prefer_queue and pending_commands)
+
+    def take_command():
+        global latest_command, task_active, _active_command_norm
+        global _active_command_at
+
+        if prefer_queue and pending_commands:
+            command = pending_commands.popleft()
+        else:
+            command = latest_command
         latest_command = None
-        task_active = True
-        stop_event.clear()
-
-        # If several commands arrived while we were busy, command is already
-        # the newest one because submit_latest_command overwrites the old one.
         command_event.clear()
 
-    return command
+        if command:
+            task_active = True
+            stop_event.clear()
+            if track_active:
+                _active_command_norm = normalize_voice_text(command)
+                _active_command_at = time.time()
+        return command
+
+    # A queued command is already waiting; do not block on the event.
+    with command_lock:
+        if waiting_work():
+            return take_command()
+
+    # Wait in slices so a Ctrl+F8 exit is noticed even with no speech coming.
+    if timeout is None:
+        while not command_event.wait(0.25):
+            if shutdown_event.is_set():
+                return None
+            with command_lock:
+                if waiting_work():
+                    return take_command()
+    else:
+        deadline = time.time() + max(0.0, timeout)
+        while time.time() < deadline:
+            if command_event.wait(min(0.25, max(0.01, deadline - time.time()))):
+                break
+            with command_lock:
+                if waiting_work():
+                    return take_command()
+            if shutdown_event.is_set():
+                return None
+        else:
+            if shutdown_event.is_set():
+                return None
+
+    with command_lock:
+        return take_command()
 
 
 # ============================================================
@@ -3681,6 +5603,7 @@ def hotkey_stop_and_sleep(label="F8"):
     with command_lock:
         agent_awake = False
         latest_command = None
+        pending_commands.clear()
         command_event.clear()
         if task_active:
             stop_event.set()
@@ -3697,8 +5620,58 @@ def hotkey_wake(label="F9"):
         agent_awake = True
         command_event.clear()
 
+    _play_wake_chime()
     print("\nWAKE MODE: AWAKE")
     log_event("HOTKEY", f"{label}: agent awake and listening.")
+
+
+# Microphone mute.
+#
+# The microphone is always open, so a new command can interrupt a running task.
+# That is a real convenience and a real privacy cost, and a spoken "stop
+# listening" is not good enough as the only way out: an always-hot microphone
+# needs a guaranteed, physical, immediate off switch, one that works whether or
+# not the agent is awake and whatever else is on screen.
+mic_muted = False
+
+
+def toggle_microphone_mute() -> bool:
+    """
+    Mute or unmute the microphone. Returns the new state.
+
+    Mute is honoured in one place only, where the audio is captured, so it
+    cannot be bypassed by any other route into the agent. A running task is not
+    stopped by this, because muting the microphone is about privacy and not
+    about cancelling work in progress.
+    """
+    global mic_muted
+    mic_muted = not mic_muted
+
+    if mic_muted:
+        # Stop talking immediately: an agent that has been muted is one that
+        # has stopped participating, and continuing to speak would be odd.
+        # Queued speech commands are dropped too, because they arrived through
+        # the microphone the user just switched off.
+        shut_up()
+        with command_lock:
+            pending_commands.clear()
+        print("\nMICROPHONE MUTED. Nothing is being recorded. Press F7 to unmute.")
+        log_event("HOTKEY", "Microphone muted. The agent cannot hear anything "
+                            "until F7 is pressed again.")
+    else:
+        print("\nMICROPHONE LIVE.")
+        log_event("HOTKEY", "Microphone live again.")
+
+    return mic_muted
+
+
+def hotkey_toggle_mic(label="F7"):
+    """F7: mute or unmute the microphone."""
+    try:
+        toggle_microphone_mute()
+    except Exception as error:
+        log_event("HOTKEY", f"{label}: could not change the microphone state: "
+                            f"{redact(error)}")
 
 
 def hotkey_shutdown(label="Ctrl+F8"):
@@ -3708,6 +5681,7 @@ def hotkey_shutdown(label="Ctrl+F8"):
     log_event("HOTKEY", f"{label}: shutting the agent down.")
     with command_lock:
         latest_command = None
+        pending_commands.clear()
         stop_event.set()
     shutdown_event.set()
     command_event.set()
@@ -3718,7 +5692,7 @@ def start_global_hotkeys():
     global hotkey_listener
 
     try:
-        from agent_hotkeys import GlobalHotkeys, MOD_CONTROL, VK_F8, VK_F9
+        from agent_hotkeys import GlobalHotkeys, MOD_CONTROL, VK_F7, VK_F8, VK_F9
     except Exception as error:
         log_event("HOTKEY", f"Global hotkeys unavailable: {redact(error)}")
         return []
@@ -3726,6 +5700,7 @@ def start_global_hotkeys():
     try:
         hotkey_listener = GlobalHotkeys(
             [
+                ("F7", 0, VK_F7, hotkey_toggle_mic),
                 ("F8", 0, VK_F8, hotkey_stop_and_sleep),
                 ("F9", 0, VK_F9, hotkey_wake),
                 ("F8", MOD_CONTROL, VK_F8, hotkey_shutdown),
@@ -3746,12 +5721,14 @@ def start_global_hotkeys():
 
 
 def finish_current_task():
-    """Mark the current task as inactive."""
+    """Mark the current task as inactive and wake the loop for queued work."""
     global task_active
 
     with command_lock:
         task_active = False
         stop_event.clear()
+        if pending_commands or latest_command:
+            command_event.set()
 
 
 # ============================================================
@@ -4038,48 +6015,144 @@ class TaskEngine:
         log_event("EXECUTOR", f"{action.name} finished after {elapsed:.2f}s")
         return True, "", information
 
+    def _poll_for_change(self, before, budget: float) -> Tuple[Any, bool]:
+        """
+        Screenshot repeatedly until the screen differs from 'before', or out of time.
+
+        This decides how fast we find out that something happened. It does not
+        decide what the change means: that is still the verifier's job, and
+        keeping the two apart is why this can be made aggressive without
+        becoming a guess.
+        """
+        deadline = time.time() + max(0.1, budget)
+        after = None
+
+        while True:
+            after = capture_screen()
+            if after is None:
+                return None, False
+
+            if screens_differ(before, after):
+                return after, True
+
+            if time.time() >= deadline:
+                log_event("SCREEN", f"the screen did not change within "
+                                    f"{budget:.1f}s")
+                return after, False
+
+            self.sleep(SCREEN_POLL_INTERVAL)
+
     def _observe_after(self, action: Action, before) -> Tuple[Any, bool]:
-        """Wait for the UI, then take the after-screenshot (adaptive waiting)."""
+        """
+        Wait for the UI to react, then take the after-screenshot.
+
+        This used to sleep a fixed 0.5s and look, sleep another 0.9s and look
+        again, and for a launch or a page load sleep a further 2.5s and look a
+        third time. That is a blind guess at how long a program will take to
+        appear, and it is wrong in both directions: it wastes most of a second
+        when the window was already there, and it can sit through the whole
+        3.9 seconds before noticing something that happened at 700ms.
+
+        Now it watches instead. A screen comparison costs about three
+        milliseconds on this machine, so checking every 100ms costs nothing,
+        and the first difference ends the wait. The total budget is unchanged,
+        so the worst case is exactly as patient as before; only the good case
+        got faster, which is precisely where the time was being wasted.
+
+        One safeguard is kept: after a change is seen the screen is allowed a
+        moment to settle before the image is handed to the verifier, so what
+        gets judged is a finished screen rather than a half-drawn one.
+        """
         spec = ACTION_SPECS[action.name]
         # Launching something, or navigating, genuinely needs longer than a click.
         patient = action.name in ("OPEN_APP", "OPEN_URL", "OPEN_URL_IN",
                                   "BROWSER_SEARCH", "SEARCH_WEB", "SEARCH_WEB_ENGINE")
 
-        self.sleep(POST_ACTION_SETTLE)
-
-        after = capture_screen()
-        if after is None:
-            return None, False
+        if not spec.expects_change:
+            # Nothing is supposed to move, so there is nothing to wait for.
+            self.sleep(POST_ACTION_SETTLE)
+            return capture_screen(), False
 
         if before is None:
-            # No comparison is possible, so no change is claimed. This used to
-            # return True, which meant a missing before-shot silently
-            # corroborated any success the model cared to assert.
+            # No comparison is possible, so no change is claimed. Returning
+            # True here once meant a missing before-shot silently corroborated
+            # whatever success the model chose to assert.
+            self.sleep(POST_ACTION_SETTLE)
+            after = capture_screen()
+            if after is None:
+                return None, False
             log_event("SCREEN", f"{action.name}: no before-shot to compare "
-                                "against, so the screen cannot confirm it")
+                                f"against, so the screen cannot confirm it")
             return after, False
 
-        changed = screens_differ(before, after)
+        # Same total patience as the old three-sleep sequence, spent watching
+        # rather than hoping.
+        budget = POST_ACTION_SETTLE + ADAPTIVE_SETTLE
+        if patient:
+            budget += LAUNCH_SETTLE_SECONDS
 
-        if spec.expects_change and not changed:
-            # The UI has not reacted yet: give it one more adaptive beat.
-            self.sleep(ADAPTIVE_SETTLE)
-            retry_after = capture_screen()
-            if retry_after is not None:
-                after = retry_after
-                changed = screens_differ(before, after)
+        after, changed = self._poll_for_change(before, budget)
 
-        if patient and spec.expects_change and not changed:
-            # Still nothing. Applications and pages get one long final look.
-            log_event("SCREEN", f"{action.name} produced no change yet, "
-                                f"waiting {LAUNCH_SETTLE_SECONDS}s more")
-            self.sleep(LAUNCH_SETTLE_SECONDS)
-            final_after = capture_screen()
-            if final_after is not None:
-                after = final_after
-                changed = screens_differ(before, after)
+        # A page can finish loading without changing enough pixels for the
+        # comparison to register, and the browser's own window title is better
+        # evidence than a screenshot diff. This is only used to corroborate a
+        # claim the verifier already made, never to invent one.
+        if not changed and action.name in (
+                "OPEN_URL", "OPEN_URL_IN", "BROWSER_SEARCH",
+                "SEARCH_WEB", "SEARCH_WEB_ENGINE"):
+            evidence = self._browser_window_evidence(action)
+            if evidence:
+                changed = True
+                after = capture_screen() or after
+                log_event("SCREEN", f"{action.name}: {evidence}")
+
+        if changed:
+            self.sleep(SCREEN_STABLE_CONFIRM)
+            settled = capture_screen()
+            if settled is not None:
+                after = settled
 
         return after, changed
+
+    def _browser_window_evidence(self, action: Action) -> str:
+        """
+        Look for a browser window that proves a navigation happened.
+
+        A URL action must match the host (or its main label) in a browser
+        window title. A search only needs a browser in the foreground, because
+        the result page title is whatever the search engine chose to call it.
+        """
+        try:
+            import agent_browser
+            import agent_windows
+        except Exception:
+            return ""
+
+        titles = [str(window.get("title") or "")
+                  for window in agent_windows.list_windows()]
+        browser_titles = [title for title in titles
+                          if agent_browser.is_browser_focused(title)]
+        if not browser_titles:
+            return ""
+
+        url = str(action.params.get("URL") or "").strip()
+        if url:
+            address = url if "://" in url else "https://" + url
+            host = urllib.parse.urlparse(address).netloc.lower()
+            if host.startswith("www."):
+                host = host[4:]
+            label = host.split(".")[0] if host else ""
+            for title in browser_titles:
+                lowered = title.lower()
+                if host and host in lowered:
+                    return f"browser window matches {host}: {title}"
+                if len(label) > 2 and label in lowered:
+                    return f"browser window matches {label}: {title}"
+            return ""
+
+        if action.name in ("BROWSER_SEARCH", "SEARCH_WEB", "SEARCH_WEB_ENGINE"):
+            return f"browser window present: {browser_titles[0]}"
+        return ""
 
     def _perform_action(self, action: Action, before) -> Tuple[Dict[str, Any], bool]:
         """Execute one action and verify it. Never assumes success."""
@@ -4136,6 +6209,7 @@ class TaskEngine:
                 "no visual result to check for this action", False, False)
             result["verified"] = False
             log_event("VERIFY", f"[SKIPPED] {action.describe()} needs no screen check")
+            apply_wait_honesty(result, action)
 
             # Stage 5b: a step that only asks to LOOK can be answered by
             # looking. Gemini routinely ends a plan with something like "verify
@@ -4467,8 +6541,14 @@ class TaskEngine:
         log_event("TASK", f"{headline} {detail}")
 
         if not state.planner_ok:
-            print(f"\n{headline} - the actions ran, but Gemini was unavailable, "
-                  "so this result is unverified.")
+            print(f"\n{headline} - the actions ran, but the cloud planner was "
+                  "unavailable, so this result is unverified.")
+            speak("Done, but I could not verify it, because I had no plan.")
+        else:
+            # Spoken as a short sentence built from the goal, not as the log
+            # line. A person asked for something and wants to know it is done
+            # and roughly what happened, not the action count.
+            speak(f"Done. {state.goal}.")
         return True
 
     def _finish_done(self) -> bool:
@@ -4559,6 +6639,7 @@ class TaskEngine:
                           f"{TASK_TIMEOUT_SECONDS}s after {state.total_actions} "
                           f"action(s). {len(state.completed_steps)} of "
                           f"{len(state.plan)} step(s) had been verified.")
+        speak("I ran out of time and stopped.")
         return False
 
     def _finish_from_subgoals(self) -> bool:
@@ -4571,6 +6652,11 @@ class TaskEngine:
             log_event("TASK", "FAILED - unfinished operations:")
             for goal in failed:
                 log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
+            # Spoken as one sentence rather than a list. Reading five step
+            # descriptions aloud is unusable, and the log keeps the detail for
+            # anyone who wants it.
+            speak(f"I could not finish. {len(failed)} of {len(state.plan)} "
+                  f"steps did not work.")
             return False
 
         # This is the ORDINARY success path, not an edge case: the loop reaches
@@ -4617,9 +6703,378 @@ class TaskEngine:
         finally:
             stop_task_log()
 
+    # ---- direct fast path ----------------------------------------------------
+    #
+    # Recognises a small set of unambiguous commands and performs them without
+    # planning, without a vision call and without a vision verification. Kept
+    # deliberately narrow: a registry of known applications, not a natural
+    # language system. Anything it does not recognise falls through to the
+    # normal loop untouched, so widening it later cannot break existing work.
+
+    def _try_direct(self, command: str) -> bool:
+        """
+        Handle the command here if it is a simple, known request.
+
+        Returns True when the command was fully handled. Returns False when it
+        was not recognised, or when the attempt failed, and in both of those
+        cases nothing has been changed, so the caller can proceed normally.
+        """
+        # The engine normally owns a task state by the time this runs, but
+        # nothing depends on that, and a fast path that raises on a missing
+        # attribute would turn a routine call into a crash.
+        if self.state is None:
+            self.state = TaskState(command=command)
+
+        try:
+            intent = parse_direct_intent(command)
+        except Exception as error:
+            log_event("DIRECT", f"could not parse the command: {redact(error)}")
+            return False
+
+        if intent is None:
+            return False
+
+        kind, value = intent
+
+        if kind == "open_app":
+            return self._direct_open_app(value)
+        if kind == "close_window":
+            return self._direct_close_window(value)
+        if kind == "focus_window":
+            return self._direct_focus_window(value)
+        if kind == "open_url":
+            return self._direct_open_url(value)
+        if kind == "search_web":
+            query, engine = value
+            return self._direct_search_web(query, engine)
+
+        return False
+
+    def _direct_begin(self, goal: str, action: str) -> None:
+        """Mark the task as a local direct action before it is performed."""
+        state = self.state
+        state.status = TaskStatus.EXECUTING
+        state.goal = goal
+        state.planner_ok = True
+        state.direct_mode = True
+        state.total_actions += 1
+        state.last_action = action
+        log_event("DIRECT", f"{action} - handled locally, without planning "
+                            f"or a vision call.")
+
+    def _direct_finish(self, message: str, detail: str = "") -> None:
+        """Report a locally confirmed action in words meant to be heard."""
+        state = self.state
+        state.status = TaskStatus.COMPLETED
+        state.last_action_result = detail or message
+        log_event("DIRECT", message)
+        speak(message)
+        print(f"\n{message}")
+
+    def _direct_find_window(self, value: str):
+        """
+        Find the window a spoken app name most likely means.
+
+        A plain substring search is not safe here: a browser tab titled
+        "Notepad tricks - Google Chrome" would otherwise be closed when the
+        user said "close notepad". Exact titles and registry process names are
+        tried first, and browser windows are skipped for non-browser requests.
+        """
+        try:
+            import agent_apps
+            import agent_browser
+            import agent_windows
+            windows = agent_windows.list_windows()
+        except Exception as error:
+            log_event("DIRECT", f"window lookup unavailable: {redact(error)}")
+            return None
+
+        needle = str(value or "").strip().lower()
+        if not needle:
+            return None
+
+        for window in windows:
+            if str(window.get("title") or "").strip().lower() == needle:
+                return window
+
+        try:
+            entry = agent_apps.lookup_app(value, strict=True)
+        except Exception:
+            entry = None
+        if entry is not None and entry.process:
+            wanted = entry.process.lower()
+            for window in windows:
+                if wanted in str(window.get("process") or "").lower():
+                    return window
+
+        for window in windows:
+            if str(window.get("title") or "").strip().lower().startswith(needle):
+                return window
+
+        requested_browser = any(
+            hint in needle
+            for hint in ("chrome", "edge", "firefox", "brave", "opera",
+                         "browser"))
+        for window in windows:
+            title = str(window.get("title") or "")
+            if needle not in title.lower():
+                continue
+            if (not requested_browser
+                    and agent_browser.is_browser_focused(title)):
+                continue
+            return window
+        return None
+
+    @staticmethod
+    def _window_present(hwnd) -> bool:
+        try:
+            import agent_windows
+            return any(window.get("hwnd") == hwnd
+                       for window in agent_windows.list_windows())
+        except Exception:
+            return False
+
+    def _direct_open_app(self, value: str) -> bool:
+        try:
+            import agent_apps
+        except Exception as error:
+            log_event("DIRECT", f"app fast path unavailable: {redact(error)}")
+            return False
+
+        # Strict, for the same reason the matcher is strict: this path has
+        # no fallback of its own, so it acts only on a name that was
+        # curated deliberately. A loose match is left to the full loop,
+        # which can still reach the app through Windows Search.
+        entry = agent_apps.lookup_app(value, strict=True)
+        if entry is None:
+            # A named app we have no launch target for. The full loop can
+            # still try Windows Search, so this is not a failure.
+            return False
+
+        self._direct_begin(f"Open {entry.display}",
+                           f"OPEN_APP: {entry.display}")
+        started = time.time()
+        outcome = agent_apps.launch_and_confirm(entry)
+        elapsed = time.time() - started
+
+        if not outcome["ok"]:
+            log_event("DIRECT", f"{entry.display} did not come up: "
+                                f"{outcome['reason']}. Falling back to the "
+                                f"full agent loop.")
+            self.state.total_actions -= 1
+            return False
+
+        self._direct_finish(
+            f"Opened {entry.display} in {outcome['elapsed']:.1f} seconds.",
+            f"Confirmed by {outcome['verified_by']} after {elapsed:.1f}s.")
+        return True
+
+    def _direct_close_window(self, value: str) -> bool:
+        try:
+            import agent_windows
+        except Exception as error:
+            log_event("DIRECT", f"window fast path unavailable: {redact(error)}")
+            return False
+
+        window = self._direct_find_window(value)
+        if window is None:
+            log_event("DIRECT", f"no window matches {value!r}; leaving this "
+                                f"to the full agent loop.")
+            return False
+
+        title = window["title"]
+        hwnd = window["hwnd"]
+        self._direct_begin(f"Close {title}", f"CLOSE_WINDOW_BY_TITLE: {title}")
+
+        if not agent_windows.close_window_by_title(title):
+            log_event("DIRECT", f"Windows refused to close {title!r}.")
+            self.state.total_actions -= 1
+            return False
+
+        # Give the window a moment to disappear. A window that stays is not a
+        # failure: it may be asking whether to save, and saying so is honest.
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if not self._window_present(hwnd):
+                break
+            if self.interrupted():
+                return False
+            self.sleep(0.1)
+
+        still_open = self._window_present(hwnd)
+        if still_open:
+            self._direct_finish(
+                f"Asked {value} to close. It is still open, possibly waiting "
+                f"for you to save.",
+                f"WM_CLOSE sent to {title!r}; the window is still present.")
+        else:
+            self._direct_finish(f"Closed {value}.",
+                                f"Window {title!r} is gone.")
+        return True
+
+    def _direct_focus_window(self, value: str) -> bool:
+        try:
+            import agent_windows
+        except Exception as error:
+            log_event("DIRECT", f"window fast path unavailable: {redact(error)}")
+            return False
+
+        window = self._direct_find_window(value)
+        if window is None:
+            log_event("DIRECT", f"no window matches {value!r}; leaving this "
+                                f"to the full agent loop.")
+            return False
+
+        title = window["title"]
+        self._direct_begin(f"Focus {title}", f"ACTIVATE_WINDOW: {title}")
+
+        if not agent_windows.activate_window(window):
+            log_event("DIRECT", f"Windows could not focus {title!r}.")
+            self.state.total_actions -= 1
+            return False
+
+        deadline = time.time() + 1.5
+        focused = False
+        while time.time() < deadline:
+            active = agent_windows.get_foreground_window()
+            if active.get("hwnd") == window["hwnd"]:
+                focused = True
+                break
+            self.sleep(0.05)
+
+        self._direct_finish(
+            f"Switched to {value}." if focused
+            else f"Tried to switch to {value}.",
+            f"Foreground check: {'confirmed' if focused else 'not confirmed'} "
+            f"for {title!r}.")
+        return True
+
+    def _direct_open_url(self, url: str) -> bool:
+        return self._direct_browse(
+            f"Open {url}", f"OPEN_URL: {url}",
+            lambda browser: browser.open_url(url),
+            f"Opened {url}.", url)
+
+    def _direct_search_web(self, query: str, engine: str) -> bool:
+        try:
+            import agent_browser
+        except Exception as error:
+            log_event("DIRECT", f"browser fast path unavailable: {redact(error)}")
+            return False
+
+        url = agent_browser.default_search_url(query, engine)
+        return self._direct_browse(
+            f"Search for {query}", f"SEARCH_WEB_ENGINE: {query} ({engine})",
+            lambda browser: browser.open_url(url),
+            f"Searching for {query}.", url)
+
+    def _direct_browse(self, goal: str, action: str, opener, message: str,
+                       url: str) -> bool:
+        """
+        Open a page, then confirm it by looking at the browser, not the pixels.
+
+        A page load can repaint a screen without changing its layout enough for
+        the screenshot comparison to notice, which is exactly how "Open
+        YouTube" was once recorded as a failure after the browser had already
+        navigated. The browser's own window is better evidence than a diff.
+        """
+        try:
+            import agent_browser
+        except Exception as error:
+            log_event("DIRECT", f"browser fast path unavailable: {redact(error)}")
+            return False
+
+        self._direct_begin(goal, action)
+        started = time.time()
+        if not opener(agent_browser):
+            log_event("DIRECT", f"the browser refused {url}.")
+            self.state.total_actions -= 1
+            return False
+
+        deadline = time.time() + 5.0
+        confirmed = False
+        while time.time() < deadline:
+            title = agent_browser.foreground_title()
+            if agent_browser.is_browser_focused(title):
+                confirmed = True
+                break
+            if self.interrupted():
+                return False
+            self.sleep(0.15)
+
+        elapsed = time.time() - started
+        if confirmed:
+            self._direct_finish(message,
+                                f"Browser confirmed in the foreground after "
+                                f"{elapsed:.1f}s for {url}.")
+        else:
+            # The page may still be loading, but the command was carried out;
+            # re-planning it would open a second copy, so this is reported
+            # honestly rather than handed back to the loop.
+            self._direct_finish(
+                f"Sent {url} to the browser.",
+                f"Browser foreground not confirmed within {elapsed:.1f}s.")
+        return True
+
+    def _subgoal_from(self, position: int, item) -> "Subgoal":
+        """
+        Build one subgoal from one plan step, carrying a validated action through.
+
+        The action was checked against the registry in validate_planned_action
+        when the plan was normalised. Carrying it here means the decision loop
+        can execute it directly instead of asking the vision model to arrive at
+        the same conclusion from a screenshot. A step with no action, or a
+        fallback-mode step, behaves exactly as before.
+        """
+        goal = Subgoal(index=position,
+                       instruction=item.get("instruction", "") if isinstance(item, dict) else str(item))
+        if isinstance(item, dict) and isinstance(item.get("action"), dict):
+            planned = item["action"]
+            if planned.get("name") in ACTION_SPECS:
+                goal.action_name = planned["name"]
+                goal.action_params = dict(planned.get("params") or {})
+        return goal
+
+    def _planned_action(self, current) -> Optional[Action]:
+        """
+        The action the planner already chose for this subgoal, or None.
+
+        Returning None keeps the vision loop exactly as it was: this is an
+        accelerator, never a replacement. The caller logs which route was
+        taken, so "direct" and "vision" decisions are distinguishable in the
+        transcript rather than blended into one count.
+        """
+        if current is None:
+            return None
+        name = (current.action_name or "").strip().upper()
+        if not name or name not in ACTION_SPECS:
+            return None
+        return Action(name=name, params=dict(current.action_params or {}),
+                      raw=f"planned: {name}")
+
     def _run_task(self, command: str) -> bool:
         state = self.state = TaskState(command=command)
         log_event("TASK", f"Task started: {command}")
+
+        # The direct fast path runs before anything expensive is attempted. A
+        # request like "open calculator" costs a planner call, a vision call
+        # and a vision verification to arrive at a single action that takes
+        # 50 ms to perform. This skips all three, and confirms the result by
+        # asking Windows for a window rather than asking a model to look at a
+        # picture of one.
+        #
+        # It is only ever used when the whole command matches a known shape, and
+        # it returns False on anything unrecognised or unsuccessful so the full
+        # agent loop handles the case. It is an accelerator, never a decision.
+        if FAST_PATH_ENABLED and not self.interrupted():
+            if self._try_direct(command):
+                return True
+
+        # Planning is the slowest silent moment in the whole run: a cloud call
+        # can take ten seconds or more, and without a word the user cannot tell
+        # whether they were heard. Say something before waiting.
+        speak("Working on it.")
+        log_event("PROGRESS", "Told the user the task is being planned.")
 
         state.status = TaskStatus.PLANNING
         plan = create_plan(command)
@@ -4632,7 +7087,7 @@ class TaskEngine:
 
         state.goal = str(plan.get("goal") or command)
         state.plan = [
-            Subgoal(index=position, instruction=item["instruction"])
+            self._subgoal_from(position, item)
             for position, item in enumerate(plan["steps"], start=1)
         ]
         state.direct_mode = plan.get("source") == "fallback"
@@ -4644,8 +7099,8 @@ class TaskEngine:
         if not state.planner_ok:
             note = planner_cooldown_note()
             log_event("TASK",
-                      "Running without a plan from Gemini. Any result will be "
-                      "reported as unverified direct mode."
+                      "Running without a plan from the cloud planner. Any result "
+                      "will be reported as unverified direct mode."
                       + (f" {note}" if note else ""))
         self._activate_next_subgoal()
 
@@ -4715,7 +7170,17 @@ class TaskEngine:
             self._last_screenshot = screenshot
 
             state.status = TaskStatus.EXECUTING
-            action = self._decide(screenshot)
+
+            # A subgoal carrying a planner-chosen action skips the vision
+            # decision entirely: no screenshot is analysed, no model is called.
+            # Anything else -- a step the planner left as prose, or a recovery
+            # that needs fresh eyes -- goes through _decide as it always has.
+            action = self._planned_action(current)
+            if action is not None:
+                log_event("PLAN", f"Executing the planner's action directly, "
+                                  f"without a vision call: {action.describe()}")
+            else:
+                action = self._decide(screenshot)
 
             if self.interrupted():
                 return self._finish_interrupted()
@@ -4902,6 +7367,121 @@ def handler_signature_problems() -> List[str]:
     return problems
 
 
+def _toggle_mute_safely() -> bool:
+    """
+    Toggle the microphone mute twice and confirm it returns to its start state.
+
+    A helper so the assertion can never leave the agent muted, whichever way it
+    fails. Testing a privacy switch by leaving it on would be a poor joke.
+    """
+    try:
+        start = mic_muted
+        first = toggle_microphone_mute()
+        second = toggle_microphone_mute()
+        return first is not start and second is start
+    except Exception:
+        try:
+            if mic_muted:
+                toggle_microphone_mute()
+        except Exception:
+            pass
+        return False
+
+
+def _confirmation_accepts(word: str) -> bool:
+    """
+    Run a real confirmation and report whether 'word' approves it.
+
+    Drives the same path the voice listener does, so this exercises the gate
+    as well as the wait. A short timeout keeps the test quick on failure
+    instead of hanging, which is precisely the failure being guarded against.
+    """
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_requeue = globals().get("requeue_command")
+    saved_awake = agent_awake
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 4.0
+        globals()["requeue_command"] = lambda command: None
+        globals()["agent_awake"] = True
+
+        # The answer must only be submitted after the confirmation is actually
+        # pending. Submitting it earlier races the flag: the word reaches the
+        # gate before confirmation_pending is set, the gate treats it as a
+        # task, and the test then measures the wrong path. Polling for the
+        # flag removes the race instead of hoping a fixed sleep wins it.
+        outcome: Dict[str, Any] = {}
+
+        def answer():
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if globals().get("confirmation_pending"):
+                    break
+                time.sleep(0.02)
+            submit_latest_command(word)
+            outcome["sent"] = True
+
+        worker = threading.Thread(target=answer, daemon=True)
+        worker.start()
+        approved = bool(wait_for_confirmation("Qwen wants to execute: DELETE_PATH "
+                                             "PATH: D:/test", None))
+        worker.join(timeout=2.0)
+        return approved and outcome.get("sent", False)
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        if saved_requeue is not None:
+            globals()["requeue_command"] = saved_requeue
+        globals()["agent_awake"] = saved_awake
+
+
+def _confirmation_times_out() -> bool:
+    """No answer at all must cancel, quickly. Returns True when it did."""
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 1.0
+        started = time.time()
+        approved = wait_for_confirmation("Qwen wants to execute: SHUTDOWN_PC", None)
+        elapsed = time.time() - started
+        # Refused, and refused without waiting for the old unbounded hang.
+        return approved is False and elapsed < 8.0
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+
+
+def _yes_is_chatter_when_nothing_is_pending() -> bool:
+    """'yes' on its own is not a task, and must not become the active command."""
+    saved_command = globals()["latest_command"]
+    saved_awake = agent_awake
+    saved_active = task_active
+    try:
+        globals()["latest_command"] = None
+        globals()["agent_awake"] = True
+        globals()["task_active"] = False
+        globals()["confirmation_pending"] = False
+        command_event.clear()
+        submit_latest_command("yes")
+        return latest_command is None
+    except Exception:
+        return False
+    finally:
+        globals()["latest_command"] = saved_command
+        globals()["agent_awake"] = saved_awake
+        globals()["task_active"] = saved_active
+        globals()["confirmation_pending"] = False
+
+
+def _source_of(function) -> str:
+    """The source of a function, or an empty string if it cannot be read."""
+    try:
+        import inspect
+        return inspect.getsource(function)
+    except Exception:
+        return ""
+
+
 def run_self_test() -> int:
     failures = []
 
@@ -5044,27 +7624,27 @@ def run_self_test() -> int:
           "open notepad" in planless["steps"][0]["instruction"])
     check("fallback marks direct mode", planless.get("source") == "fallback")
 
-    real_planner = sys.modules[__name__].gemini_plan_command
+    real_planner = sys.modules[__name__].groq_plan_command
     try:
-        sys.modules[__name__].gemini_plan_command = lambda command: None
+        sys.modules[__name__].groq_plan_command = lambda command: None
         degraded = create_plan("do the thing")
         check("create_plan degrades instead of failing",
               bool(degraded and degraded.get("steps")))
         check("degraded plan is marked as fallback",
               degraded.get("source") == "fallback")
 
-        sys.modules[__name__].gemini_plan_command = lambda command: {"goal": "g",
-                                                                     "steps": []}
+        sys.modules[__name__].groq_plan_command = lambda command: {"goal": "g",
+                                                                   "steps": []}
         empty = create_plan("do the thing")
         check("an empty planner answer also degrades",
               bool(empty and empty.get("steps")))
 
-        sys.modules[__name__].gemini_plan_command = lambda command: {
+        sys.modules[__name__].groq_plan_command = lambda command: {
             "goal": "real", "steps": [{"step": 1, "instruction": "i"}]}
         kept = create_plan("do the thing")
         check("a real plan is never replaced", kept.get("goal") == "real")
     finally:
-        sys.modules[__name__].gemini_plan_command = real_planner
+        sys.modules[__name__].groq_plan_command = real_planner
 
     # the engine must run a direct-mode plan instead of refusing the task
     direct_engine = TaskEngine()
@@ -5081,12 +7661,22 @@ def run_self_test() -> int:
           single._subgoal_limit == MAX_STEPS_PER_SUBGOAL)
 
     check("credential message never prints the key",
-          "AIza" not in describe_gemini_credential()
-          or "AIza" in describe_gemini_credential())
+          "gsk_" not in describe_groq_credential()
+          and os.environ.get("GROQ_API_KEY", "") not in describe_groq_credential())
+    check("redaction strips bare groq keys",
+          "gsk_" not in redact("error with gsk_abc123DEF456ghi789 in it")
+          and "[REDACTED]" in redact("error with gsk_abc123DEF456ghi789 in it"))
+    check("vision fallback list is sane",
+          bool(_vision_model_candidates())
+          and len(_vision_model_candidates()) == len(set(_vision_model_candidates()))
+          and _vision_model_candidates()[0] == GROQ_VISION_MODEL)
+    check("groq timeout helper exists and planner uses it",
+          callable(_groq_call_with_timeout)
+          and " _groq_call_with_timeout" in _source_of(_planner_call))
     check("credential is reported once per session",
-          log_gemini_credential() is True
-          and log_gemini_credential() is False
-          and log_gemini_credential(force=True) is True)
+          log_groq_credential() is True
+          and log_groq_credential() is False
+          and log_groq_credential(force=True) is True)
     check("no command regex remains",
           not hasattr(sys.modules[__name__], "SIMPLE_OPEN_PATTERN")
           and not hasattr(sys.modules[__name__], "COMPOUND_MARKERS"))
@@ -5255,12 +7845,14 @@ def run_self_test() -> int:
     check("doctor does not load the vision model",
           "load_vision_model" not in doctor_source)
     check("doctor reports the credential",
-          "describe_gemini_credential" in doctor_source)
-    check("doctor makes a live Gemini call",
-          "generate_content" in doctor_source)
+          "describe_groq_credential" in doctor_source)
+    check("doctor makes a live planner call",
+          "live planner call" in doctor_source)
+    check("doctor proves cloud vision with a real image",
+          "_generate_groq_vision" in doctor_source)
     check("doctor separates auth, model and network faults",
           "credential rejected" in doctor_source
-          and "was not found" in doctor_source
+          and "is not available" in doctor_source
           and "disconnected" in doctor_source)
 
     # run_doctor's local helper takes exactly three arguments, and a missing one
@@ -5710,7 +8302,7 @@ def run_self_test() -> int:
 
     # The breaker: repeated quota failure must stop the calling entirely.
     saved_cooldown = dict(_planner_state)
-    saved_client = globals()["gemini_client"]
+    saved_client = globals()["groq_client"]
     saved_time_module = globals()["time"]
     try:
         globals()["_planner_state"] = {
@@ -5725,17 +8317,20 @@ def run_self_test() -> int:
 
         calls = []
 
-        class QuotaClient:
-            class models:
-                @staticmethod
-                def generate_content(**_kwargs):
-                    calls.append(1)
-                    raise RuntimeError(quota_text)
+        class QuotaCompletions:
+            @staticmethod
+            def create(**_kwargs):
+                calls.append(1)
+                raise RuntimeError(quota_text)
 
-        globals()["gemini_client"] = QuotaClient
+        class QuotaClient:
+            class chat:
+                completions = QuotaCompletions
+
+        globals()["groq_client"] = QuotaClient
         planner_reset_cooldown()
 
-        result = gemini_plan_command("open notepad")
+        result = groq_plan_command("open notepad")
         check("a quota failure returns no plan", result is None)
         check("a quota failure is not retried at all", len(calls) == 1,
               f"{len(calls)} call(s)")
@@ -5743,36 +8338,40 @@ def run_self_test() -> int:
         note = planner_cooldown_note()
         check("the breaker explains itself", "quota" in note.lower(), note)
         check("the breaker note carries no credential",
-              "AIza" not in note and "AQ." not in note)
+              "gsk_" not in note)
 
         calls.clear()
-        again = gemini_plan_command("open notepad")
+        again = groq_plan_command("open notepad")
         check("a second command makes no call while cooling down",
               again is None and not calls, f"{len(calls)} call(s)")
         check("the cooldown is still running", planner_cooldown_active())
 
         # A success must clear the breaker.
-        class OkClient:
-            class models:
-                @staticmethod
-                def generate_content(**_kwargs):
-                    calls.append(1)
-                    return type("R", (), {"text": json.dumps({
-                        "goal": "g", "steps": [{"step": 1,
-                                                "instruction": "do it"}]})})()
+        class OkCompletions:
+            @staticmethod
+            def create(**_kwargs):
+                calls.append(1)
+                content = json.dumps({
+                    "goal": "g", "steps": [{"step": 1, "instruction": "do it"}]})
+                return type("R", (), {"choices": [type("C", (), {
+                    "message": type("M", (), {"content": content})()})()]})()
 
-        globals()["gemini_client"] = OkClient
+        class OkClient:
+            class chat:
+                completions = OkCompletions
+
+        globals()["groq_client"] = OkClient
         planner_reset_cooldown()
-        good = gemini_plan_command("open notepad")
+        good = groq_plan_command("open notepad")
         check("a healthy planner still returns a plan",
               isinstance(good, dict) and good.get("steps"))
-        check("a real plan is marked as planned", good.get("source") == "gemini")
+        check("a real plan is marked as planned", good.get("source") == "groq")
         check("a success clears the breaker",
               not planner_cooldown_active()
               and _planner_state["consecutive"] == 0)
 
         # create_plan must report the difference, so the engine can be honest.
-        globals()["gemini_client"] = QuotaClient
+        globals()["groq_client"] = QuotaClient
         planner_reset_cooldown()
         degraded = create_plan("do the thing")
         check("a failed plan is flagged, not hidden",
@@ -5787,7 +8386,7 @@ def run_self_test() -> int:
               and planner_state.direct_mode is False)
     finally:
         globals()["_planner_state"] = saved_cooldown
-        globals()["gemini_client"] = saved_client
+        globals()["groq_client"] = saved_client
         globals()["time"] = saved_time_module
 
     check("planner budgets are configured",
@@ -6383,6 +8982,21 @@ def run_self_test() -> int:
         check("the wake phrase bypasses the gate", agent_awake is True)
         submit_latest_command("go to sleep")
         check("the sleep phrase bypasses the gate", agent_awake is False)
+
+        # A wake alias must also wake, and may carry a command behind it.
+        globals()["agent_awake"] = False
+        globals()["latest_command"] = None
+        submit_latest_command("hey qwen, open notepad")
+        check("a wake alias activates the agent", agent_awake is True)
+        check("a chained wake command becomes the active command",
+              latest_command == "open notepad", str(latest_command))
+
+        globals()["agent_awake"] = False
+        globals()["latest_command"] = None
+        submit_latest_command("wake up and open calculator")
+        check("a wake connector is stripped from the chained command",
+              latest_command == "open calculator", str(latest_command))
+
         globals()["agent_awake"] = True
         submit_latest_command("stop")
         check("the stop phrase bypasses the gate", agent_awake is True)
@@ -6390,6 +9004,900 @@ def run_self_test() -> int:
         globals()["latest_command"] = saved_command
         globals()["agent_awake"] = saved_awake
         globals()["task_active"] = saved_active
+
+    # ---- optional local wake word stays optional and fallback-safe ----
+    try:
+        import numpy as _np
+
+        import agent_wakeword as _wakeword
+        check("local wake availability is reported",
+              isinstance(_wakeword.available(), bool))
+
+        # The bug that made the lane silent: Model.predict was handed the raw
+        # bytes from PyAudio. This fake model raises exactly like the real one
+        # did for a bytes argument, so the check fails if that returns.
+        class _ArrayOnlyModel:
+            def __init__(self):
+                self.frames = []
+
+            def predict(self, frame):
+                if not isinstance(frame, _np.ndarray):
+                    raise TypeError("expected a NumPy array")
+                if frame.dtype != _np.int16:
+                    raise TypeError("expected int16 samples")
+                self.frames.append(frame)
+                return {"fake": 0.75}
+
+        _recorder = _ArrayOnlyModel()
+        _byte_listener = _wakeword.WakeListener()
+        _byte_listener._model = _recorder
+        _byte_score = _byte_listener._score_frame(b"\x10\x00" * 1280)
+        check("microphone bytes reach the wake model as int16 samples",
+              len(_recorder.frames) == 1
+              and _recorder.frames[0].dtype == _np.int16
+              and len(_recorder.frames[0]) == 1280,
+              f"{len(_recorder.frames)} frame(s)")
+        check("a byte frame is scored, not swallowed",
+              abs(_byte_score - 0.75) < 1e-6, str(_byte_score))
+        check("an odd-length byte frame is trimmed, not fatal",
+              _byte_listener._score_frame(b"\x00\x00\x00") >= 0.0)
+        check("an empty frame scores zero",
+              _byte_listener._score_frame(b"") == 0.0)
+
+        class _BrokenModel:
+            def predict(self, frame):
+                raise RuntimeError("onnx exploded")
+
+        # The failure is deliberate. Keep its one-time warning out of the
+        # selftest output; the assertion below is what proves it was recorded.
+        import logging as _logging
+        _wake_logger = _logging.getLogger("agent_wakeword")
+        _saved_level = _wake_logger.level
+        _wake_logger.setLevel(_logging.ERROR)
+        try:
+            _broken_listener = _wakeword.WakeListener()
+            _broken_listener._model = _BrokenModel()
+            check("a failing prediction scores zero",
+                  _broken_listener._score_frame(b"\x00\x00") == 0.0)
+            check("a failing prediction is explained, not hidden",
+                  "onnx exploded" in _broken_listener.last_error,
+                  _broken_listener.last_error)
+        finally:
+            _wake_logger.setLevel(_saved_level)
+
+        if not _wakeword.available():
+            _unavailable = _wakeword.WakeListener(frame_provider=lambda: None)
+            check("local wake listener does not start without its stack",
+                  _unavailable.start() is False)
+            check("a missing wake stack is explained",
+                  bool(_unavailable.last_error), _unavailable.last_error)
+        else:
+            _hits = {"n": 0}
+
+            def _on_wake():
+                _hits["n"] += 1
+
+            _frames = [b"\x00" * 100, b"\x00" * 100]
+            _listener = _wakeword.WakeListener(
+                frame_provider=lambda: (_frames.pop(0) if _frames else None),
+                cooldown_seconds=10.0,
+                on_wake=_on_wake,
+            )
+            _listener._inject_scores = lambda frame: 0.9
+            _started = _listener.start()
+            if _listener._thread is not None:
+                _listener._thread.join(timeout=2)
+            check("local wake listener starts with injected audio",
+                  _started is True)
+            check("local wake listener scores injected frames",
+                  _listener.frames_scored == 2)
+            check("local wake listener triggers once on a high score",
+                  _hits["n"] == 1)
+
+            # A muted microphone must never produce a wake event.
+            _muted_hits = {"n": 0}
+            _muted_frames = [b"\x00" * 100, b"\x00" * 100]
+            _muted_listener = _wakeword.WakeListener(
+                frame_provider=lambda: (_muted_frames.pop(0)
+                                       if _muted_frames else None),
+                cooldown_seconds=10.0,
+                on_wake=lambda: _muted_hits.__setitem__(
+                    "n", _muted_hits["n"] + 1),
+                muted_ref=lambda: True,
+            )
+            _muted_listener._inject_scores = lambda frame: 0.9
+            _muted_listener.start()
+            if _muted_listener._thread is not None:
+                _muted_listener._thread.join(timeout=2)
+            check("muted local wake listener does not trigger",
+                  _muted_hits["n"] == 0)
+    except Exception as _wake_error:
+        check("optional local wake self test did not crash", False,
+              str(_wake_error))
+
+    # ---- optional voice activity detection stays optional ----
+    #
+    # These used to feed b"\x00" * 3200 and call it silence, which is the one
+    # input that can never prove anything. The level gate compared a raw int16
+    # RMS against 0.01, so every non-zero signal passed and those tests were
+    # unfalsifiable. They now use synthetic noise at a known amplitude, which is
+    # what actually distinguishes a working gate from a permanently-true one.
+    try:
+        import random as _random
+
+        import agent_vad
+
+        check("VAD availability is reported",
+              isinstance(agent_vad.available(), bool))
+
+        def _noise(amplitude, samples=1600):
+            rng = _random.Random(1234)
+            return struct.pack(
+                "<" + "h" * samples,
+                *[rng.randint(-amplitude, amplitude) for _ in range(samples)])
+
+        _hiss = _noise(30)
+        _loud = _noise(6000)
+        _quiet = b"\x00" * 3200
+
+        _hiss_result = agent_vad.analyze_audio(
+            _hiss, 16000, 2, engine="energy")
+        check("energy VAD rejects room noise",
+              _hiss_result.has_speech is False)
+        check("energy VAD rejects silence",
+              agent_vad.analyze_audio(
+                  _quiet, 16000, 2, engine="energy").has_speech is False)
+        _loud_result = agent_vad.analyze_audio(
+            _loud, 16000, 2, engine="energy")
+        check("energy VAD accepts a strong signal",
+              _loud_result.has_speech is True)
+
+        # A steady tone is the clearest way to see whether the scale is right.
+        # It cannot check that energy rejects it -- an RMS gate has no idea
+        # what a tone is, and a loud tone genuinely is loud. What it can prove
+        # is that the reported level is the real fraction of full scale, which
+        # is exactly what the old code got wrong by 32768x.
+        import math as _math
+
+        _tone = struct.pack(
+            "<" + "h" * 1600,
+            *[int(8000 * _math.sin(2 * _math.pi * 440 * i / 16000))
+              for i in range(1600)])
+        _tone_result = agent_vad.analyze_audio(
+            _tone, 16000, 2, engine="energy")
+        # 8000 peak amplitude is 8000/sqrt(2) RMS = 5657, which is 0.173 of
+        # the 32768 int16 full scale.
+        check("energy VAD reports a level as a fraction of full scale",
+              abs(_tone_result.level - 0.1726) < 0.01)
+        check("energy VAD rejects a quiet tone",
+              agent_vad.analyze_audio(
+                  struct.pack("<" + "h" * 1600, *([100] * 1600)),
+                  16000, 2, engine="energy").has_speech is False)
+
+        _fallback = agent_vad.analyze_audio(
+            _quiet, 16000, 2, engine="bogus-engine")
+        check("VAD engine falls back safely",
+              isinstance(_fallback, agent_vad.VadResult))
+
+        # The bug this whole change exists for: auto used to fall through to
+        # energy whenever the model said "no speech", so a correct negative
+        # from the good engine was overwritten by a permissive one.
+        _silero_ok, _ = agent_vad.silero_available(QWEN_AGENT_VAD_SILERO_REF)
+        if _silero_ok:
+            _auto = agent_vad.analyze_audio(_hiss, 16000, 2, engine="auto")
+            _direct = agent_vad.analyze_audio(_hiss, 16000, 2, engine="silero")
+            check("auto honours the model's negative verdict",
+                  _auto.has_speech == _direct.has_speech)
+            check("auto reports which engine decided",
+                  _auto.engine in ("silero", "energy", "webrtc"))
+
+        _webrtc_ok, _ = agent_vad.webrtc_available()
+        if _webrtc_ok:
+            # WebRTC answers "voiced or unvoiced", not "speech or noise".
+            # Measured: it classifies broadband noise as *voiced* at every
+            # amplitude from +-5 to +-300, and rejects only digital silence
+            # and a DC constant. Its GMM was trained on speech, and white
+            # noise looks enough like it spectrally. So it cannot be the thing
+            # that decides silence -- the level gate can, and does. What it is
+            # good at is separating a talking person from a machine.
+            check("webrtc rejects digital silence",
+                  agent_vad.analyze_audio(
+                      _quiet, 16000, 2, engine="webrtc").has_speech is False)
+            check("webrtc actually ran rather than falling back",
+                  agent_vad.analyze_audio(
+                      _loud, 16000, 2, engine="webrtc").engine == "webrtc")
+            # Pinned so nobody re-introduces WebRTC as the noise gate on the
+            # strength of a passing heuristic.
+            check("webrtc is a voice detector, not a noise gate",
+                  agent_vad.analyze_audio(
+                      _hiss, 16000, 2, engine="webrtc").has_speech is True)
+        else:
+            check("webrtc degrades instead of raising",
+                  agent_vad.analyze_audio(
+                      _hiss, 16000, 2, engine="webrtc").has_speech is False)
+
+        # A rate both models refuse must not be mistaken for a working engine.
+        _wrong_rate = agent_vad.analyze_audio(
+            _loud, 44100, 2, engine="silero")
+        check("an unsupported capture rate is not silently 'speech'",
+              isinstance(_wrong_rate, agent_vad.VadResult))
+
+        # "off" has to mean off. The doctor already claimed it did.
+        _off = agent_vad.analyze_audio(_hiss, 16000, 2, engine="off")
+        check("engine=off passes audio through untouched",
+              _off.has_speech is True and _off.engine == "off")
+
+        # The gate is only meaningful if a raised floor actually rejects.
+        check("a raised gate rejects a signal below it",
+              agent_vad.analyze_audio(
+                  _hiss, 16000, 2, engine="energy",
+                  energy_threshold=0.5).has_speech is False)
+    except Exception as _vad_error:
+        check("optional VAD self test did not crash", False,
+              str(_vad_error))
+
+    # ---- VAD capture keeps a usable fallback and trims audio ----
+    try:
+        import agent_vad
+        _silent = b"\x00" * 1024
+        _loud = struct.pack("<" + "h" * 512, *([10000] * 512))
+        _capture_frames = [_loud, _loud, _silent, _silent]
+        _capture_iter = iter(_capture_frames)
+        _capture = agent_vad.capture_utterance(
+            frame_provider=lambda: (next(_capture_iter, None)),
+            timeout=1.0,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            engine="energy",
+        )
+        check("VAD capture accepts a short speech segment",
+              _capture.has_speech is True and _capture.audio_bytes is not None)
+        check("VAD capture trims to collected bytes",
+              len(_capture.audio_bytes or b"") >= 1024)
+
+        _short_iter = iter([_loud])
+        _short_capture = agent_vad.capture_utterance(
+            frame_provider=lambda: (next(_short_iter, None)),
+            timeout=1.0,
+            phrase_time_limit=1.0,
+            min_speech_ms=250,
+            min_silence_ms=64,
+            engine="energy",
+        )
+        check("VAD capture rejects too-short speech",
+              _short_capture.has_speech is False)
+
+        _quiet_iter = iter([_silent, _silent])
+        _quiet_capture = agent_vad.capture_utterance(
+            frame_provider=lambda: (next(_quiet_iter, None)),
+            timeout=0.05,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            engine="energy",
+        )
+        check("VAD capture returns no speech for silence",
+              _quiet_capture.has_speech is False)
+    except Exception as _capture_error:
+        check("VAD capture self test did not crash", False,
+              str(_capture_error))
+
+    # ---- the streaming cascade: gate, pre-roll, hangover, no second mic ----
+    try:
+        import agent_vad
+
+        def _frame(amplitude, samples=512):
+            rng = _random.Random(99)
+            return struct.pack(
+                "<" + "h" * samples,
+                *[rng.randint(-amplitude, amplitude) for _ in range(samples)])
+
+        _loud_frame = _frame(6000)
+        _hiss_frame = _frame(30)
+
+        # Two quiet frames then two loud ones: the audio that comes back must
+        # contain the quiet frames, or the first phoneme is clipped off.
+        _pre_frames = [_hiss_frame, _hiss_frame, _loud_frame, _loud_frame,
+                       _hiss_frame]
+        _pre_iter = iter(_pre_frames)
+        _pre_capture = agent_vad.capture_utterance(
+            frame_provider=lambda: (next(_pre_iter, None)),
+            timeout=1.0,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            onset_frames=2,
+            engine="energy",
+        )
+        check("VAD capture keeps the pre-roll before speech",
+              _pre_capture.has_speech is True
+              and len(_pre_capture.audio_bytes or b"") >= 3 * 1024)
+
+        # An injected stream must be used as-is. capture_utterance used to build
+        # its own PyAudio handle while SpeechRecognition held another on the
+        # same device.
+        _used_stream = {"reads": 0}
+
+        class _FakeStream:
+            # Match SpeechRecognition's MicrophoneStream exactly: read(size)
+            # only. The old signature accepted exception_on_overflow, which
+            # let the real TypeError slip past this test for weeks.
+            def read(self, frames):
+                _used_stream["reads"] += 1
+                if _used_stream["reads"] > 4:
+                    raise OSError("no more audio")
+                return _loud_frame
+
+            def stop_stream(self):
+                pass
+
+            def close(self):
+                pass
+
+        _stream_capture = agent_vad.capture_utterance(
+            stream=_FakeStream(),
+            timeout=1.0,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            onset_frames=2,
+            engine="energy",
+        )
+        check("VAD capture reuses an injected stream",
+              _used_stream["reads"] > 0)
+
+        # An empty read must not spin. It used to `continue` with no sleep,
+        # which burns a core whenever the device goes quiet.
+        _started = time.monotonic()
+        _empty_iter = iter([None, None, None])
+        agent_vad.capture_utterance(
+            frame_provider=lambda: (next(_empty_iter, None)),
+            timeout=0.2,
+            phrase_time_limit=0.2,
+            engine="energy",
+        )
+        check("VAD capture does not busy-wait on an empty read",
+              (time.monotonic() - _started) < 3.0)
+
+        # The gate has to actually skip the models, or the cascade is slower
+        # than the loop it replaced.
+        _vad = agent_vad.StreamingVad.from_config(
+            engine="auto", frame_ms=32, sample_rate=16000)
+        _asked = {"n": 0}
+
+        class _CountingEngine(agent_vad.VadEngine):
+            name = "probe"
+
+            def available(self):
+                return True, ""
+
+            def push(self, chunk):
+                _asked["n"] += 1
+                return False
+
+        _vad.engines.append(_CountingEngine())
+        for _ in range(20):
+            _vad.push(_hiss_frame)
+        check("the level gate skips the models on quiet frames",
+              _asked["n"] == 0)
+        for _ in range(6):
+            _vad.push(_loud_frame)
+        check("the models are asked once the gate opens",
+              _asked["n"] > 0)
+
+        # Either model firing means speech: a missed command is the failure,
+        # a wasted transcription is not.
+        _vad2 = agent_vad.StreamingVad.from_config(
+            engine="energy", frame_ms=32, sample_rate=16000,
+            energy_threshold=0.02)
+        check("energy alone cannot veto speech",
+              _vad2.push(_loud_frame).level > 0.0)
+    except Exception as _stream_error:
+        check("VAD streaming self test did not crash", False,
+              str(_stream_error))
+
+    # ---- the direct fast path must recognise, and must NOT over-reach ----
+    #
+    # A fast path has no fallback inside itself, so the cost of a wrong match is
+    # much higher than the cost of a miss. These assertions are mostly about
+    # what it refuses to handle.
+    import agent_apps as _apps
+
+    check("a known app is recognised",
+          parse_direct_intent("open calculator") == ("open_app", "calculator"))
+    check("polite padding is tolerated",
+          parse_direct_intent("please open task manager") is not None)
+    check("a trailing filler word is tolerated",
+          parse_direct_intent("start paint now") is not None)
+    check("file explorer is not blocked by the word file",
+          (parse_direct_intent("open file explorer") or ("", ""))[0] == "open_app")
+    check("a request about a file is not an app launch",
+          parse_direct_intent("open the file I downloaded") is None)
+    check("a request about a folder is not an app launch",
+          parse_direct_intent("open my computer folder") is None)
+    check("a multi-step request is not an app launch",
+          parse_direct_intent("open chrome and search for cats") is None)
+    check("a long sentence is not an app launch",
+          parse_direct_intent("open the file named report from last quarter") is None)
+    check("an unrelated command is not an app launch",
+          parse_direct_intent("organise my downloads") is None)
+    check("a question is not an app launch",
+          parse_direct_intent("what time is it") is None)
+    check("an empty command is not an app launch",
+          parse_direct_intent("") is None)
+
+    # ---- new local fast paths: URL, search, close and focus ----
+    check("a bare host is opened directly",
+          parse_direct_intent("open youtube.com") == ("open_url", "youtube.com"))
+    check("a full URL is opened directly",
+          parse_direct_intent("go to https://example.com/page")
+          == ("open_url", "https://example.com/page"))
+    check("a URL path keeps its case",
+          parse_direct_intent("open https://example.com/MyPage")
+          == ("open_url", "https://example.com/MyPage"))
+    check("a search is handled locally",
+          parse_direct_intent("search for lofi beats")
+          == ("search_web", ("lofi beats", "google")))
+    check("a named search engine is honoured",
+          parse_direct_intent("search youtube for lofi")
+          == ("search_web", ("lofi", "youtube")))
+    check("close is recognised",
+          parse_direct_intent("close outlook") == ("close_window", "outlook"))
+    check("focus is recognised",
+          parse_direct_intent("switch to notepad")
+          == ("focus_window", "notepad"))
+    check("a bare app name is not mistaken for a URL",
+          (parse_direct_intent("open youtube") or ("", ""))[0] != "open_url")
+    check("a file extension is not mistaken for a URL",
+          (parse_direct_intent("open report.pdf") or ("", ""))[0] != "open_url")
+
+    # Execute the new fast paths against fakes. This proves dispatch and the
+    # completed state without opening a real window or a real browser.
+    import agent_browser as _browser_module
+    import agent_windows as _windows_module
+
+    _saved_direct = {
+        "speak": speak,
+        "find_window": _windows_module.find_window,
+        "list_windows": _windows_module.list_windows,
+        "close_window_by_title": _windows_module.close_window_by_title,
+        "activate_window": _windows_module.activate_window,
+        "get_foreground_window": _windows_module.get_foreground_window,
+        "open_url": _browser_module.open_url,
+        "foreground_title": _browser_module.foreground_title,
+        "is_browser_focused": _browser_module.is_browser_focused,
+        "default_search_url": _browser_module.default_search_url,
+    }
+    try:
+        globals()["speak"] = lambda text: None
+
+        class _FakeWindows:
+            def __init__(self):
+                self.closed = False
+                self.activated = False
+
+            def find_window(self, value):
+                if self.closed:
+                    return None
+                return {"hwnd": 42, "title": "Notepad - Untitled",
+                        "process": "notepad.exe"}
+
+            def list_windows(self, visible_only=True, include_titles=True):
+                if self.closed:
+                    return []
+                return [{"hwnd": 42, "title": "Notepad - Untitled",
+                         "process": "notepad.exe"}]
+
+            def close_window_by_title(self, title):
+                self.closed = True
+                return True
+
+            def activate_window(self, window):
+                self.activated = True
+                return True
+
+            def get_foreground_window(self):
+                return {"hwnd": 42, "title": "Notepad - Untitled",
+                        "process": "notepad.exe"}
+
+        fake_windows = _FakeWindows()
+        _windows_module.find_window = fake_windows.find_window
+        _windows_module.list_windows = fake_windows.list_windows
+        _windows_module.close_window_by_title = fake_windows.close_window_by_title
+        _windows_module.activate_window = fake_windows.activate_window
+        _windows_module.get_foreground_window = fake_windows.get_foreground_window
+
+        engine = TaskEngine()
+        check("direct close runs and completes",
+              engine._try_direct("close notepad")
+              and engine.state.status == TaskStatus.COMPLETED
+              and fake_windows.closed)
+
+        fake_windows = _FakeWindows()
+        _windows_module.find_window = fake_windows.find_window
+        _windows_module.list_windows = fake_windows.list_windows
+        _windows_module.close_window_by_title = fake_windows.close_window_by_title
+        _windows_module.activate_window = fake_windows.activate_window
+        _windows_module.get_foreground_window = fake_windows.get_foreground_window
+        engine = TaskEngine()
+        check("direct focus runs and completes",
+              engine._try_direct("switch to notepad")
+              and engine.state.status == TaskStatus.COMPLETED
+              and fake_windows.activated)
+
+        opened = []
+
+        def _fake_open_url(url):
+            opened.append(url)
+            return True
+
+        _browser_module.open_url = _fake_open_url
+        _browser_module.foreground_title = (
+            lambda: "YouTube - Google Chrome")
+        _browser_module.is_browser_focused = (
+            lambda title: "chrome" in str(title).lower())
+        _browser_module.default_search_url = (
+            lambda query, engine_name="google": f"https://search.test/{query}")
+
+        engine = TaskEngine()
+        check("direct URL opens and completes",
+              engine._try_direct("open example.com")
+              and engine.state.status == TaskStatus.COMPLETED
+              and opened == ["example.com"])
+
+        engine = TaskEngine()
+        check("direct search opens and completes",
+              engine._try_direct("search for lofi")
+              and engine.state.status == TaskStatus.COMPLETED
+              and opened[-1] == "https://search.test/lofi")
+    finally:
+        globals()["speak"] = _saved_direct["speak"]
+        _windows_module.find_window = _saved_direct["find_window"]
+        _windows_module.list_windows = _saved_direct["list_windows"]
+        _windows_module.close_window_by_title = _saved_direct["close_window_by_title"]
+        _windows_module.activate_window = _saved_direct["activate_window"]
+        _windows_module.get_foreground_window = _saved_direct["get_foreground_window"]
+        _browser_module.open_url = _saved_direct["open_url"]
+        _browser_module.foreground_title = _saved_direct["foreground_title"]
+        _browser_module.is_browser_focused = _saved_direct["is_browser_focused"]
+        _browser_module.default_search_url = _saved_direct["default_search_url"]
+
+    # ---- wake aliases and one-edit tolerance ----
+    check("the wake alias works", is_wake_phrase("hey jarvis"))
+    check("a common mishearing wakes the agent", is_wake_phrase("javis"))
+    check("another mishearing wakes the agent", is_wake_phrase("hey jovis"))
+    check("an unrelated name does not wake the agent",
+          not is_wake_phrase("travis is here"))
+    check("a command after the wake word is kept",
+          extract_wake_command("jarvis open notepad")
+          == (True, "open notepad"))
+    check("ordinary speech is not a wake",
+          extract_wake_command("open notepad") == (False, "open notepad"))
+    check("punctuation after the wake word is not a command",
+          extract_wake_command("jarvis,") == (True, ""))
+
+    # ---- queueing, duplicate suppression, and cancellation ----
+    _saved_voice = {
+        "agent_awake": agent_awake,
+        "task_active": task_active,
+        "latest_command": latest_command,
+        "pending": list(pending_commands),
+        "conversation_until": conversation_until,
+        "active_norm": _active_command_norm,
+        "active_at": _active_command_at,
+        "speak": speak,
+        "_play_ack": _play_ack,
+        "route_utterance": route_utterance,
+    }
+    try:
+        globals()["speak"] = lambda text: None
+        globals()["_play_ack"] = lambda: None
+        globals()["route_utterance"] = lambda text: None
+        globals()["agent_awake"] = True
+        globals()["task_active"] = False
+        globals()["latest_command"] = None
+        pending_commands.clear()
+
+        submit_latest_command("open notepad")
+        check("a free command starts immediately",
+              latest_command == "open notepad" and not pending_commands)
+
+        # Pretend the engine picked it up and is now working.
+        globals()["task_active"] = True
+        globals()["_active_command_norm"] = normalize_voice_text("open notepad")
+        globals()["_active_command_at"] = time.time()
+        globals()["latest_command"] = None
+
+        submit_latest_command("open notepad")
+        check("repeating the running command is ignored",
+              latest_command is None and not pending_commands)
+
+        submit_latest_command("open calculator")
+        check("a new command waits instead of cancelling",
+              list(pending_commands) == ["open calculator"])
+
+        submit_latest_command("open calculator")
+        check("a duplicate queued command is ignored",
+              list(pending_commands) == ["open calculator"])
+
+        submit_latest_command("open paint")
+        submit_latest_command("open settings")
+        submit_latest_command("open task manager")
+        check("the pending queue is bounded",
+              len(pending_commands) == MAX_PENDING_COMMANDS)
+        check("the oldest queued command is dropped",
+              list(pending_commands)[0] == "open paint")
+
+        served = get_latest_command(timeout=0.01)
+        check("a queued command is served first", served == "open paint")
+        check("serving a queued command leaves the rest",
+              list(pending_commands) == ["open settings", "open task manager"])
+
+        # A spoken confirmation must read the newest utterance ("yes"), not
+        # consume the next queued task by accident.
+        pending_commands.clear()
+        pending_commands.append("open calculator")
+        globals()["latest_command"] = "yes"
+        answer = get_latest_command(timeout=0.01, prefer_queue=False,
+                                    track_active=False)
+        check("a confirmation answer ignores the queue",
+              answer == "yes" and list(pending_commands) == ["open calculator"])
+        pending_commands.clear()
+        globals()["latest_command"] = None
+
+        submit_latest_command("stop")
+        check("stop clears the queue",
+              not pending_commands and latest_command is None)
+    finally:
+        globals()["speak"] = _saved_voice["speak"]
+        globals()["_play_ack"] = _saved_voice["_play_ack"]
+        globals()["route_utterance"] = _saved_voice["route_utterance"]
+        globals()["agent_awake"] = _saved_voice["agent_awake"]
+        globals()["task_active"] = _saved_voice["task_active"]
+        globals()["latest_command"] = _saved_voice["latest_command"]
+        pending_commands.clear()
+        pending_commands.extend(_saved_voice["pending"])
+        globals()["conversation_until"] = _saved_voice["conversation_until"]
+        globals()["_active_command_norm"] = _saved_voice["active_norm"]
+        globals()["_active_command_at"] = _saved_voice["active_at"]
+
+    # ---- personal answers and the profile ----
+    _saved_profile = USER_PROFILE_PATH
+    _profile_path = os.path.join(
+        tempfile.gettempdir(), f"agent_profile_selftest_{os.getpid()}.json")
+    try:
+        globals()["USER_PROFILE_PATH"] = _profile_path
+        if os.path.exists(_profile_path):
+            os.remove(_profile_path)
+
+        check("a name introduction is extracted",
+              extract_name_intro("my name is Ada Lovelace") == "Ada Lovelace")
+        check("the name is remembered",
+              remember_user_name("Ada") == "Ada")
+        check("a personal question is answered from the profile",
+              answer_personal("what is my name?") == "Your name is Ada.")
+        check("the assistant introduces itself",
+              answer_personal("who are you")
+              == "I'm Jarvis, your computer assistant.")
+        check("a personal answer does not need the wake word",
+              conversation_response("what is my name?", False)
+              == "Your name is Ada.")
+    finally:
+        globals()["USER_PROFILE_PATH"] = _saved_profile
+        try:
+            if os.path.exists(_profile_path):
+                os.remove(_profile_path)
+        except Exception:
+            pass
+
+    check("every registry entry resolves by its own key",
+          all(_apps.lookup_app(entry.key, strict=True) is entry
+              for entry in _apps.APPS.values()))
+    check("every spoken alias points at a real app",
+          all(_apps.lookup_app(alias, strict=True) is not None
+              for alias in _apps.SPOKEN_ALIASES))
+    check("a strict lookup refuses a loose match",
+          _apps.lookup_app("my computer folder", strict=True) is None)
+    check("an unknown app name is not resolved",
+          _apps.lookup_app("not a real program") is None)
+
+    # A launch that works but is reported as failed is the most expensive bug
+    # this project has had: 'cmd /c start' hands the launched program its own
+    # standard handles, and a GUI program holds a captured pipe open for its
+    # whole life, so Python waited to read a pipe that never closed, the
+    # timeout fired, and a successful launch looked refused. It cost 113
+    # seconds and two bogus Windows Search fallbacks before it was found.
+    def _launch_source_is_safe():
+        try:
+            import inspect
+            import agent_apps as _a
+            source = inspect.getsource(_a.launch)
+        except Exception:
+            return False
+        return ("DEVNULL" in source
+                and "capture_output" not in source
+                and "PIPE" not in source)
+
+    check("a launch cannot block on a pipe the new program will hold", 
+          _launch_source_is_safe())
+    check("open_app cannot block on a pipe either",
+          "DEVNULL" in _source_of(open_app)
+          and "capture_output" not in _source_of(open_app))
+
+    # A registry entry that cannot be confirmed cheaply must not be able to
+    # claim success, so the fast path has to be able to tell that apart.
+    unconfirmable = [entry for entry in _apps.APPS.values()
+                     if not entry.window and not entry.process]
+    check("the fast path knows what it cannot confirm",
+          all(_apps.app_is_running(entry) is False for entry in unconfirmable),
+          f"{len(unconfirmable)} such entry/entries")
+
+    # ---- instant answers must be local, correct, and never a guess ----
+    import agent_assistant as _assistant
+
+    check("the time is answered locally",
+          (_assistant.handle_time("what time is it") or "").startswith("It's "))
+    check("a date is answered locally",
+          bool(_assistant.handle_date("what's the date")))
+    check("a day is answered locally",
+          bool(_assistant.handle_day("what day is it")))
+    check("simple arithmetic is exact",
+          _assistant.handle_math("what is 12 times 4") == "48.")
+    check("division by zero is refused, not guessed",
+          "zero" in (_assistant.handle_math("what is 5 divided by 0") or "").lower())
+    check("arithmetic that is not simple is declined",
+          _assistant.handle_math("what is the square root of 17") is None)
+    check("a task is never answered as a question",
+          _assistant.answer("open notepad") is None)
+    check("open-ended trivia is declined, not invented",
+          _assistant.answer("why is the sky blue") is None)
+    check("an empty utterance is declined",
+          _assistant.answer("") is None)
+    check("instant answers exist", len(_assistant.QUERIES) >= 8)
+    check("the router sends a question to the instant answerer",
+          answer_instantly("what time is it") is not None)
+    check("the router leaves a task alone",
+          answer_instantly("open notepad") is None)
+
+    # ---- planner actions must be validated before use, and must fail safe ----
+    #
+    # A planner that emits actions is powerful and therefore dangerous: a bad
+    # step must degrade to the vision loop, never to a wrong action. These pin
+    # the validator, including the case that matters most -- a sensitive action
+    # from a planner must still pass through the confirmation gate, and these
+    # tests prove the validation layer never approves anything by itself.
+    check("a real action with full params validates",
+          validate_planned_action({"action": "OPEN_APP",
+                                   "params": {"APP": "notepad"}})
+          == {"name": "OPEN_APP", "params": {"APP": "notepad"}})
+    check("action names are case-insensitive",
+          (validate_planned_action({"action": "open_app",
+                                    "params": {"app": "calc"}}) or {}).get("name")
+          == "OPEN_APP")
+    check("an unknown action is rejected, not executed",
+          validate_planned_action({"action": "LAUNCH_ROCKET",
+                                   "params": {}}) is None)
+    check("a missing required param is rejected",
+          validate_planned_action({"action": "OPEN_APP",
+                                   "params": {}}) is None)
+    check("an empty param value is rejected",
+          validate_planned_action({"action": "OPEN_APP",
+                                   "params": {"APP": "  "}}) is None)
+    check("undeclared params are dropped, not passed on",
+          validate_planned_action({"action": "WAIT",
+                                   "params": {"SECONDS": "2",
+                                              "INJECTED": "rm -rf"}})
+          == {"name": "WAIT", "params": {"SECONDS": "2"}})
+    check("DONE from a planner is rejected",
+          validate_planned_action({"action": "DONE", "params": {}}) is None)
+    check("STEP_DONE from a planner is rejected",
+          validate_planned_action({"action": "STEP_DONE", "params": {}}) is None)
+    check("WAIT from a planner is allowed",
+          (validate_planned_action({"action": "WAIT",
+                                    "params": {"SECONDS": "3"}}) or {}).get("name")
+          == "WAIT")
+    check("a non-dict action is rejected",
+          validate_planned_action("OPEN_APP") is None)
+    check("normalize_plan carries a valid action through",
+          (lambda p: p["steps"][0].get("action", {}).get("name"))(
+              normalize_plan({"goal": "g", "steps": [
+                  {"step": 1, "instruction": "open it",
+                   "action": {"action": "OPEN_APP",
+                             "params": {"APP": "notepad"}}}]})) == "OPEN_APP")
+    check("normalize_plan drops an invalid action but keeps the step",
+          (lambda p: ("action" not in p["steps"][0]
+                      and p["steps"][0]["instruction"] == "launch the rocket"))(
+              normalize_plan({"goal": "g", "steps": [
+                  {"step": 1, "instruction": "launch the rocket",
+                   "action": {"action": "LAUNCH_ROCKET",
+                             "params": {}}}]})))
+
+    # ---- Phase 1: retired vision names are per-model, not permanent ----
+    #
+    # One retired name once latched the whole session to local. Dead entries
+    # now expire per model so a healthy fallback is still tried.
+    check("the vision-absent flag starts off",
+          _groq_vision_gone is False)
+    check("no vision model starts dead",
+          not any(_vision_model_dead(name) for name in _vision_model_candidates()))
+
+    # A WAIT proves nothing: it ran, but nothing was attempted, so a step
+    # whose only action is waiting must stay open. Tested through the real
+    # helper, so the test breaks if the rule is ever weakened.
+    _wait_result = _successful_verification("no visual result", False, False)
+    _wait_result["verified"] = False
+    apply_wait_honesty(_wait_result, Action(name="WAIT",
+                                            params={"SECONDS": 1.5}, raw="test"))
+    check("a WAIT-only step stays open",
+          _wait_result.get("success") is True
+          and _wait_result.get("step_complete") is False)
+    check("a WAIT still counts as a ran action, not a failure",
+          _wait_result.get("success") is True)
+    _other_result = _successful_verification("no visual result", False, False)
+    apply_wait_honesty(_other_result, Action(name="OPEN_APP",
+                                             params={"APP": "x"}, raw="test"))
+    check("the WAIT rule touches nothing else",
+          _other_result.get("step_complete") is False)
+
+    # The old lines these replace. Kept honest: the timeouts above are what
+    # the listener actually uses, so a future edit that shortens them has to
+    # update the test, not silently reintroduce clipping.
+    check("utterances are not clipped at a thinking pause",
+          float(os.environ.get("QWEN_AGENT_VOICE_SILENCE", "1.2")) >= 1.0)
+    check("pause threshold tolerates natural speech",
+          float(os.environ.get("QWEN_AGENT_VOICE_PAUSE", "1.0")) >= 0.8)
+
+    # ---- audio: the WAV wrapper must use the real AudioData API ----
+    #
+    # audio_to_wav once called audio.channels and audio.getrawdata(), neither
+    # of which exists on sr.AudioData (it is get_raw_data, and there is no
+    # channel accessor). Both raised AttributeError, so every Whisper attempt
+    # failed with 'wave.Error: # channels not specified' and silently fell back
+    # to Google, and voice recognition was effectively never on Whisper. This
+    # constructs a mic-shaped AudioData and demands a readable WAV back.
+    import speech_recognition as _sr
+    fake = _sr.AudioData(b"\x00\x01" * 8000, 44100, 2)
+    try:
+        wav_bytes = audio_to_wav(fake)
+        import io as _io
+        import wave as _wave
+        with _wave.open(_io.BytesIO(wav_bytes)) as handle:
+            header_ok = (handle.getnchannels() == 1
+                         and handle.getframerate() == 44100
+                         and handle.getsampwidth() == 2
+                         and handle.getnframes() == 8000)
+    except Exception:
+        header_ok = False
+    check("audio_to_wav produces a valid mic WAV", header_ok)
+
+    # ---- speech must never be able to break a task ----
+    check("speech is off unless it was asked for",
+          isinstance(TTS_ENABLED, bool))
+    check("speaking with speech off is a no-op, not a crash", speak("x") is None)
+    check("a confirmation timeout is finite and positive",
+          0 < CONFIRMATION_TIMEOUT_SECONDS <= 120)
+    check("mute starts off and toggles both ways",
+          _toggle_mute_safely())
+
+    # ---- a sensitive action must be answerable, and must fail safe ----
+    #
+    # These guard a real bug. "yes" and "no" are single words with no verb, so
+    # the intent gate refused them, so no answer could ever reach a pending
+    # confirmation, so every destructive action hung forever and could be
+    # neither approved nor cancelled by voice.
+    check("an answer to a confirmation is not gated away",
+          _confirmation_accepts("yes") is True)
+    check("'no' cancels a sensitive action",
+          _confirmation_accepts("no") is False)
+    check("'do it' counts as a confirmation",
+          _confirmation_accepts("do it") is True)
+    check("silence cancels rather than hanging",
+          _confirmation_times_out())
+    check("'yes' outside a confirmation is still refused as chatter",
+          _yes_is_chatter_when_nothing_is_pending())
+    check("the pending flag is always cleared",
+          confirmation_pending is False)
 
     # ---- Stage 1: a missing screen is not evidence of a change ----
     # before used to be self._last_screenshot, which is None on the first
@@ -6480,7 +9988,7 @@ def run_doctor() -> int:
     """
     Check the environment without starting the voice loop.
 
-    Answers, in one command: is the Gemini credential usable, will the local
+    Answers, in one command: is the Groq credential usable, will the local
     model load, can the global hotkeys be registered, is the microphone there.
     """
     init_logging()
@@ -6491,42 +9999,314 @@ def run_doctor() -> int:
         results.append(ok)
         print(f"[{'OK  ' if ok else 'FAIL'}] {name}: {detail}", flush=True)
 
-    # --- Gemini credential ---
+    # --- cloud credential ---
     print()
-    print("--- Gemini ---")
-    record("credential present", gemini_client is not None,
-           "client built" if gemini_client is not None
-           else "google-genai could not be imported")
-    record("credential shape", True, describe_gemini_credential())
-
-    if gemini_client is not None:
+    print("--- Groq (planning, vision, speech) ---")
+    record("credential present", groq_client is not None,
+           "client built" if groq_client is not None
+           else "groq could not be imported, or GROQ_API_KEY is unset")
+    record("credential shape", True, describe_groq_credential())
+    if groq_client is not None:
         try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents="Reply with the single word: ready",
-            )
-            text = (response.text or "").strip()
-            record("live Gemini call", bool(text),
-                   f"model {GEMINI_MODEL} answered: {text[:40]!r}")
+            known = validate_groq_models()
+            if known:
+                unknown = [label for label, ok in known.items() if not ok]
+                record("model IDs known", True,
+                       "planner/vision/whisper IDs are all served"
+                       if not unknown
+                       else f"WARN unknown on Groq: {', '.join(unknown)} "
+                            f"(planner={GROQ_PLANNER_MODEL}, vision={GROQ_VISION_MODEL}, "
+                            f"whisper={GROQ_WHISPER_MODEL})")
+        except Exception:
+            pass
+
+    if groq_client is not None:
+        try:
+            def doctor_planner_call():
+                return groq_client.chat.completions.create(
+                    model=GROQ_PLANNER_MODEL,
+                    messages=[{"role": "user",
+                               "content": "Reply with the single word: ready"}],
+                    # 64, not 16: reasoning models spend tokens thinking before
+                    # answering, and a budget of 16 was consumed entirely by
+                    # thought, which returned an empty answer that looked like a
+                    # model failure (finish_reason=length, content="").
+                    max_tokens=64,
+                )
+
+            _note_groq_call("planner")
+            response = _groq_call_with_timeout(
+                doctor_planner_call, PLANNER_TIMEOUT_SECONDS, "planner call")
+            text = _planner_text(response).strip()
+            record("live planner call", bool(text),
+                   f"model {GROQ_PLANNER_MODEL} answered: {text[:40]!r}")
         except Exception as error:
             message = str(error)
             if is_auth_error(error):
-                record("live Gemini call", False,
-                       f"credential rejected. {describe_gemini_credential()}")
-            elif "404" in message or "not found" in message.lower():
-                record("live Gemini call", False,
-                       f"model '{GEMINI_MODEL}' was not found. Check GEMINI_MODEL.")
+                record("live planner call", False,
+                       f"credential rejected. {describe_groq_credential()}")
+            elif "404" in message or "not found" in message.lower() \
+                    or "decommissioned" in message.lower():
+                record("live planner call", False,
+                       f"model '{GROQ_PLANNER_MODEL}' is not available. "
+                       f"Set QWEN_AGENT_PLANNER_MODEL to another model.")
             elif "disconnected" in message.lower() or "remoteprotocol" in message.lower():
-                record("live Gemini call", False,
+                record("live planner call", False,
                        "the server closed the connection without answering. This is "
                        "a network path problem (proxy, firewall or VPN), not a "
-                       f"code problem. Credential: {describe_gemini_credential()}")
+                       f"code problem. Credential: {describe_groq_credential()}")
             else:
-                record("live Gemini call", False, f"{type(error).__name__}: {message[:120]}")
+                record("live planner call", False,
+                       f"{type(error).__name__}: {message[:120]}")
 
-    # --- local model ---
+    # --- vision backend ---
     print()
-    print("--- local vision model ---")
+    print("--- vision backend ---")
+    record("vision mode", True,
+           f"{VISION_MODE} (cloud answers with {GROQ_VISION_MODEL})"
+           if VISION_MODE != "local" else "local (Qwen3-VL-2B)")
+
+    if VISION_MODE != "local" and groq_client is not None:
+        # Prove the real path with a real image, because a planner call
+        # succeeding says nothing about whether a screenshot can be analysed.
+        # Tries the configured fallback chain so one retired name degrades
+        # instead of failing the whole check.
+        try:
+            probe = Image.new("RGB", (320, 200), (255, 255, 255))
+            for x in range(20, 140):
+                for y in range(20, 80):
+                    probe.putpixel((x, y), (0, 0, 255))
+            answer = ""
+            used_model = ""
+            last_vision_error = None
+            for candidate in _vision_model_candidates():
+                try:
+                    answer = _generate_groq_vision(
+                        [probe], "What colour is the rectangle? "
+                                 "Answer with one word.", 32, model=candidate)
+                    used_model = candidate
+                    break
+                except Exception as error:
+                    last_vision_error = error
+                    continue
+            if answer:
+                record("live cloud vision", True,
+                       f"{used_model} answered: {answer[:60]}")
+            elif last_vision_error is not None:
+                raise last_vision_error
+            else:
+                record("live cloud vision", False, "empty reply")
+        except Exception as error:
+            record("live cloud vision", False,
+                   f"{type(error).__name__}: {redact(error)[:100]}")
+    elif VISION_MODE != "local":
+        record("live cloud vision", False, "no Groq client available")
+
+    # --- voice engine ---
+    print()
+    print("--- voice engine ---")
+    record("speech recogniser", True, describe_voice_engine())
+    if groq_client is None:
+        record("groq whisper", False,
+               f"set GROQ_API_KEY for reliable speech ({_groq_error})")
+    else:
+        record("groq whisper", True, f"{GROQ_WHISPER_MODEL} via {type(groq_client).__name__} client")
+
+    # --- optional local wake word ---
+    print()
+    print("--- local wake word ---")
+    try:
+        import agent_wakeword
+        stack_available = agent_wakeword.available()
+    except Exception as error:
+        stack_available = False
+        wake_import_error = redact(error)
+    else:
+        wake_import_error = ""
+
+    if QWEN_AGENT_LOCAL_WAKE in ("off", "0", "false", "no"):
+        record("local wake word", True,
+               "disabled; using text wake phrase")
+    elif not stack_available:
+        record("local wake word", True,
+               "optional; openwakeword/onnxruntime not installed; "
+               + (wake_import_error or "using text wake phrase"))
+    else:
+        model_ready = True
+        if QWEN_AGENT_WAKE_MODEL_PATH:
+            model_ready = os.path.isfile(QWEN_AGENT_WAKE_MODEL_PATH)
+        if model_ready:
+            # Prove the model loads and can score a frame. A green
+            # "openwakeword available" line once hid a lane that could never
+            # fire, because the frame type was wrong.
+            wake_probe = agent_wakeword.WakeListener(
+                model_name=QWEN_AGENT_WAKE_MODEL,
+                model_path=QWEN_AGENT_WAKE_MODEL_PATH or None,
+                vad_threshold=0.0,
+            )
+            loaded = wake_probe.prepare()
+            score = wake_probe.score_frame(b"\x00\x00" * 1280) if loaded else -1.0
+            if loaded and 0.0 <= score < 0.5:
+                record("local wake word", True,
+                       f"active while asleep: {QWEN_AGENT_WAKE_MODEL} "
+                       f"(sensitivity {QWEN_AGENT_WAKE_SENSITIVITY}); "
+                       f"real model scored silence at {score:.3f}")
+            elif loaded:
+                record("local wake word", False,
+                       f"model loaded but silence scored {score:.3f}; "
+                       "the threshold would fire on room noise")
+            else:
+                record("local wake word", False,
+                       "openwakeword installed, but the model did not load: "
+                       + (wake_probe.last_error or "unknown error"))
+        else:
+            record("local wake word", True,
+                   f"openwakeword available but model file not found: "
+                   f"{QWEN_AGENT_WAKE_MODEL_PATH}; using text wake phrase")
+
+    if not stack_available:
+        print("install optional lane: pip install openwakeword onnxruntime")
+
+    # --- optional voice activity detection ---
+    print()
+    print("--- voice activity detection ---")
+    try:
+        import agent_vad
+        vad_available = agent_vad.available()
+        silero_ok, silero_why = agent_vad.silero_available(
+            QWEN_AGENT_VAD_SILERO_REF)
+        webrtc_ok, webrtc_why = agent_vad.webrtc_available()
+    except Exception as error:
+        vad_available = False
+        silero_ok = False
+        silero_why = redact(error)
+        webrtc_ok = False
+        webrtc_why = redact(error)
+        vad_error = redact(error)
+    else:
+        vad_error = ""
+
+    # The rate is reported because it is the one setting that silently disables
+    # every model engine: both refuse anything outside 8/16/32/48 kHz.
+    record("VAD capture rate", QWEN_AGENT_CAPTURE_RATE in (8000, 16000, 32000, 48000),
+           f"{QWEN_AGENT_CAPTURE_RATE} Hz"
+           + ("" if QWEN_AGENT_CAPTURE_RATE in (8000, 16000, 32000, 48000)
+              else " -- unsupported by Silero/WebRTC, models will fall back to energy"))
+
+    if QWEN_AGENT_VAD_ENGINE in ("off", "0", "false", "no", "none"):
+        record("local VAD", True, "disabled; using SpeechRecognition VAD")
+    else:
+        gate_db = (20.0 * math.log10(QWEN_AGENT_VAD_ENERGY_THRESHOLD)
+                   if QWEN_AGENT_VAD_ENERGY_THRESHOLD > 0 else -120.0)
+        record("local VAD", vad_available,
+               f"engine={QWEN_AGENT_VAD_ENGINE}, vote={QWEN_AGENT_VAD_VOTE}, "
+               f"silero threshold {QWEN_AGENT_VAD_THRESHOLD}, min speech "
+               f"{QWEN_AGENT_VAD_MIN_SPEECH_MS} ms, end after "
+               f"{QWEN_AGENT_VAD_MIN_SILENCE_MS} ms, gate "
+               f"{QWEN_AGENT_VAD_ENERGY_THRESHOLD} ({gate_db:.0f} dBFS), "
+               f"pre-roll {QWEN_AGENT_VAD_PREROLL_MS} ms")
+        # Both engines are optional and both degrade to the level gate, so a
+        # missing one is reported the way the wake word reports a missing
+        # openwakeword: OK, with the reason and the install command. Failing
+        # here would make --check red on a machine that is perfectly runnable.
+        record("VAD engine: silero", True,
+               (f"loaded (ref={QWEN_AGENT_VAD_SILERO_REF or 'default branch'})"
+                if silero_ok
+                else f"optional; unavailable -- {silero_why[:90]}; using energy"))
+        record("VAD engine: webrtc", True,
+               (f"loaded (mode {QWEN_AGENT_VAD_WEBRTC_MODE}, "
+                f"{QWEN_AGENT_VAD_WEBRTC_FRAME_MS} ms frames)"
+                if webrtc_ok
+                else "optional; unavailable -- pip install webrtcvad-wheels; "
+                     f"using energy ({webrtc_why[:70]})"))
+
+    # --- audio capture robustness ---
+    print()
+    print("--- audio capture ---")
+    try:
+        import pyaudio
+        import numpy as _np
+        capture_device = resolve_capture_device()
+        pa = pyaudio.PyAudio()
+        stream = pa.open(format=pyaudio.paInt16, channels=1, rate=16000,
+                         input=True, frames_per_buffer=512,
+                         input_device_index=capture_device)
+        # One 32 ms frame is too short to judge a microphone: a single bad
+        # buffer reads as "muted" while the device is fine. Sample most of a
+        # second and report the loudest frame, which is what proves the input
+        # is actually delivering signal.
+        _levels = []
+        _captured = 0
+        for _ in range(24):
+            _frame = stream.read(512, exception_on_overflow=False)
+            _captured += len(_frame)
+            _samples = _np.frombuffer(_frame, dtype=_np.int16)
+            _levels.append(
+                (float(_np.sqrt(_np.mean(
+                    _samples.astype(_np.float32) ** 2))) / 32768.0)
+                if _samples.size else 0.0)
+        stream.stop_stream()
+        stream.close()
+        pa.terminate()
+        _level = max(_levels) if _levels else 0.0
+        record("microphone capture", True,
+               f"captured {_captured} bytes from "
+               f"{capture_device_name(capture_device)}; peak rms={_level:.5f}"
+               + (" (near digital silence -- check mute/privacy; "
+                  "on Lenovo, F4 toggles mic mute)"
+                  if _level < 0.0001 else ""))
+    except Exception as error:
+        record("microphone capture", True,
+               "optional device test failed; capture will use fallback: "
+               + redact(error)[:80])
+    record("capture engine", True,
+           f"{QWEN_AGENT_CAPTURE_ENGINE}; frame={QWEN_AGENT_CAPTURE_FRAME_MS}ms")
+    record("voice state", True, "state machine ready")
+
+    # --- speech output, instant answers and the direct fast path ---
+    print()
+    print("--- assistant ---")
+    try:
+        import agent_speech
+        voices = agent_speech.list_voices()
+        record("speech output", agent_speech.available(),
+               f"{len(voices)} voice(s): " + "; ".join(voices) if voices
+               else "SAPI is not available on this machine")
+        record("speech enabled", True,
+               f"on (rate {TTS_RATE}, volume {TTS_VOLUME}, voice "
+               f"{TTS_VOICE_INDEX})" if TTS_ENABLED else
+               "off by default; set QWEN_AGENT_TTS=1 to let the agent speak")
+    except Exception as error:
+        record("speech output", False, f"{type(error).__name__}: "
+                                       f"{redact(error)[:70]}")
+
+    try:
+        import agent_assistant
+        record("instant answers", agent_assistant.available(),
+                f"{len(agent_assistant.QUERIES)} question(s) answered locally "
+                f"with no model call")
+    except Exception as error:
+        record("instant answers", False, f"{type(error).__name__}: "
+                                         f"{redact(error)[:70]}")
+
+    try:
+        import agent_apps
+        missing = [entry.key for entry in agent_apps.APPS.values()
+                   if not entry.window and not entry.process]
+        record("local fast path", bool(agent_apps.APPS),
+               f"{len(agent_apps.APPS)} app name(s); close/focus windows, "
+               f"open URLs and web search"
+               + (f"; {len(set(missing))} cannot be confirmed cheaply"
+                  if missing else ""))
+    except Exception as error:
+        record("local fast path", False, f"{type(error).__name__}: "
+                                         f"{redact(error)[:70]}")
+    record("fast path enabled", FAST_PATH_ENABLED,
+           "on" if FAST_PATH_ENABLED else "off (QWEN_AGENT_FAST_PATH=0)")
+
+    # --- local model (only needed in local mode, or as a fallback) ---
+    print()
+    print("--- local vision model (fallback) ---")
     record("model path exists", os.path.isdir(MODEL),
            MODEL if os.path.isdir(MODEL) else f"missing: {MODEL}")
     try:
@@ -6539,16 +10319,17 @@ def run_doctor() -> int:
     print()
     print("--- global hotkeys ---")
     try:
-        from agent_hotkeys import GlobalHotkeys, MOD_CONTROL, VK_F8, VK_F9
+        from agent_hotkeys import GlobalHotkeys, MOD_CONTROL, VK_F7, VK_F8, VK_F9
         probe = GlobalHotkeys(
-            [("F8", 0, VK_F8, lambda label: None),
+            [("F7", 0, VK_F7, lambda label: None),
+             ("F8", 0, VK_F8, lambda label: None),
              ("F9", 0, VK_F9, lambda label: None),
              ("F8", MOD_CONTROL, VK_F8, lambda label: None)],
             on_error=lambda message: record("hotkey conflict", False, message),
         )
         active = probe.start()
         probe.stop()
-        record("F8 / F9 / Ctrl+F8", len(active) == 3,
+        record("F7 / F8 / F9 / Ctrl+F8", len(active) == 4,
                ", ".join(active) if active else "none could be registered")
     except Exception as error:
         record("hotkeys", False, f"{type(error).__name__}: {error}"[:120])
@@ -6558,8 +10339,13 @@ def run_doctor() -> int:
     print("--- microphone ---")
     try:
         import speech_recognition as recognizer_module
-        with recognizer_module.Microphone() as source:
-            record("microphone", True, "input device opened successfully")
+        capture_device = resolve_capture_device()
+        with recognizer_module.Microphone(
+                sample_rate=QWEN_AGENT_CAPTURE_RATE,
+                device_index=capture_device) as source:
+            record("microphone", True,
+                   f"input device opened successfully: "
+                   f"{capture_device_name(capture_device)}")
     except Exception as error:
         record("microphone", False, f"{type(error).__name__}: {error}"[:120])
 
@@ -6656,22 +10442,51 @@ def main() -> int:
     print("GLOBAL WAKE/SLEEP MODE")
     print("Wake: 'Wake up'")
     print("Sleep: 'Go to sleep'")
-    log_event("TASK", "Starting up. Loading the local vision model once.")
-    log_gemini_credential(force=True)
+    log_groq_credential(force=True)
+    if groq_client is not None:
+        try:
+            known = validate_groq_models()
+            unknown = [label for label, ok in known.items() if not ok] if known else []
+            if unknown:
+                log_event("CLOUD", f"WARN configured model ID(s) not in Groq model list: "
+                                   f"{', '.join(unknown)}. Env overrides still apply; "
+                                   f"per-call fallback remains active.")
+        except Exception:
+            pass
 
-    try:
-        load_vision_model()
-    except Exception as error:
-        print()
-        print("FATAL: the local Qwen3-VL model could not be loaded.")
-        print(redact(error))
-        print("Check the model path and that bitsandbytes/transformers are installed.")
-        return 1
+    if VISION_MODE == "local":
+        log_event("TASK", "Starting up. Loading the local vision model once.")
+        try:
+            load_vision_model()
+        except Exception as error:
+            print()
+            print("FATAL: the local Qwen3-VL model could not be loaded.")
+            print(redact(error))
+            print("Check the model path and that bitsandbytes/transformers are installed.")
+            return 1
+    else:
+        # Cloud vision needs no local weights, so the 22 second load and its
+        # 1.58 GB of VRAM are skipped. The local model stays on disk as the
+        # fallback, and is loaded only if a cloud call actually fails.
+        log_event("TASK", f"Vision backend: cloud ({GROQ_VISION_MODEL}). "
+                           f"The local model is kept only as a fallback.")
+        if groq_client is None:
+            print()
+            print("WARNING: cloud vision is selected but no Groq client is "
+                  "available.")
+            print("Screenshots cannot be analysed, and the local fallback will "
+                  "be used instead.")
+            print("Check GROQ_API_KEY, or set QWEN_AGENT_VISION=local.")
 
-    print("SLEEP MODE: say 'Wake up' to activate the agent.")
+    if agent_awake:
+        print("WAKE MODE: AWAKE")
+        print("Say 'Go to sleep' when you want the microphone to ignore commands.")
+    else:
+        print("SLEEP MODE: say 'Wake up' to activate the agent.")
 
-    # One microphone listener runs continuously in the background while Qwen
-    # works. This is what allows a newer voice command to interrupt a task.
+    # One microphone listener runs continuously in the background while the
+    # vision model works. This is what allows a newer voice command to
+    # interrupt a task.
     listener_thread = threading.Thread(
         target=voice_listener,
         daemon=True

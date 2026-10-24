@@ -1,6 +1,9 @@
 # Runtime logs written by init_logging() / start_task_log()
 logs/
 
+# The remembered user name and other personal preferences.
+agent_profile.json
+
 # Python bytecode
 __pycache__/
 *.pyc

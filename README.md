@@ -5,17 +5,20 @@ language; it plans the steps, looks at the screen, clicks, types, and verifies
 that each step actually worked before moving on.
 
 ```
-VOICE -> COMMAND MANAGER -> GEMINI PLANNER -> TASK ENGINE
-      -> SCREEN OBSERVER -> QWEN3-VL DECISION -> ACTION VALIDATOR
+VOICE -> COMMAND MANAGER -> PLANNER -> TASK ENGINE
+      -> SCREEN OBSERVER -> VISION DECISION -> ACTION VALIDATOR
       -> WINDOWS EXECUTOR -> SCREEN VERIFIER -> (next step / recover / finish)
 ```
 
 Two models are involved, deliberately:
 
-- **Gemini** does the high-level *planning* — turning "organise my downloads"
-  into an ordered list of concrete subgoals.
-- **Qwen3-VL (local)** does the *per-step perception and decision* — looking at
-  a screenshot and choosing the next validated action.
+- **Groq** does both the high-level *planning* — turning "organise my downloads"
+  into an ordered list of concrete subgoals — and the *per-step perception and
+  decision*, looking at a screenshot and choosing the next validated action.
+  One key and one provider serve both, which is why there is no second
+  credential to manage.
+- **Qwen3-VL (local, optional)** is the fallback for vision, kept so a network
+  outage costs accuracy rather than the whole task.
 
 The model never emits Python. It picks from a fixed, validated action
 vocabulary, and every screen-changing action is verified before the agent
@@ -25,9 +28,11 @@ proceeds.
 
 - Windows 11
 - Python 3.12 (tested on 3.12.10, 64-bit)
-- A GPU is strongly recommended. The vision model is loaded in 4-bit via
-  `bitsandbytes`.
 - Microphone, if you want voice commands
+
+A GPU is optional. It is only needed for the local vision fallback, which is
+loaded in 4-bit via `bitsandbytes`. With the default cloud vision backend no
+local model is loaded at all, which also makes startup about 22 seconds faster.
 
 ## Install
 
@@ -35,11 +40,21 @@ proceeds.
 pip install -r requirements.txt
 ```
 
-### 1. Download the local vision model
+Two optional pieces, both of which `--check` will tell you about. Neither is
+required and nothing breaks without them.
 
-The agent expects **Qwen3-VL-2B-Instruct** in your Hugging Face cache. Either
-pre-download it with `huggingface-cli download Qwen/Qwen3-VL-2B-Instruct`, or
-let `transformers` fetch it on first run.
+```powershell
+pip install webrtcvad-wheels      # Google GMM voice activity detector
+pip install "openwakeword==0.6.0" "onnxruntime==1.31.0"   # on-device "hey jarvis"
+```
+
+### 1. Download the local vision model (optional)
+
+Only needed as a fallback for when the cloud vision call fails, or if you set
+`QWEN_AGENT_VISION=local`. The agent expects **Qwen3-VL-2B-Instruct** in your
+Hugging Face cache. Either pre-download it with
+`huggingface-cli download Qwen/Qwen3-VL-2B-Instruct`, or let `transformers`
+fetch it on first run.
 
 The resolved path is printed by the environment check:
 
@@ -49,19 +64,33 @@ python agent_step28.py --check
 
 If you keep the snapshot somewhere else, set `QWEN_AGENT_MODEL` to its folder.
 
-### 2. Set the planner credential
+### 2. Set the cloud credential
+
+Everything cloud runs on **one key**:
 
 ```powershell
-$env:GEMINI_API_KEY = "your-key"
+$env:GROQ_API_KEY = "gsk_..."
 ```
 
-`GOOGLE_API_KEY` and `GOOGLE_GENAI_API_KEY` are also accepted. The key is
-never printed or written to a log — all output passes through a redactor that
-strips anything key-shaped.
+That single key serves all three jobs — planning, vision and speech — and the
+free tier needs no card:
 
-`google-genai` is optional. Without it the agent cannot plan with Gemini and
-falls back to a built-in rule-based planner, which handles simple
-single-app tasks but nothing ambitious.
+| Job | Model | Free allowance |
+|---|---|---|
+| Planning | `qwen/qwen3.8-27b` | ~1,000 requests/day |
+| Vision | `qwen/qwen3.8-27b` | ~1,000 requests/day |
+| Speech | `whisper-large-v3` | 2,000 requests/day |
+
+This replaced Gemini, which allowed only 20 requests per day per model. At
+roughly three calls per step, one task could exhaust a day's budget; Groq's
+allowance is the difference between one task a day and dozens.
+
+The key is never printed or written to a log — all output passes through a
+redactor that strips anything key-shaped.
+
+Without it the agent still starts: it falls back to the local Qwen3-VL model for
+vision, a built-in rule-based planner, and `recognize_google()` for speech, and
+prints a warning naming exactly what was lost.
 
 ## Run
 
@@ -77,15 +106,102 @@ microphone there, is the action table wired. It exits `0` only if every check
 passes.
 
 `--selftest` runs a few hundred offline assertions — the action registry, the
-plan parser, the verifier, loop detection, the timeouts, the log sinks. It
-touches no UI and is the fastest way to confirm a change did not break
-anything. Run it after every change.
+plan parser, the verifier, loop detection, the timeouts, the log sinks, the
+direct fast path and the instant answers. It touches no UI and is the fastest
+way to confirm a change did not break anything. Run it after every change.
+
+## Speed: what does not need a model
+
+Two paths deliberately bypass the planner, the vision model and the screen
+verifier, because in each case the answer is knowable from the machine itself
+and asking a model is both slower and less reliable.
+
+**`agent_apps.py` — the direct app fast path.** "Open calculator" used to cost a
+planner call, a vision call to decide `OPEN_APP`, and a vision call to confirm a
+calculator icon appeared: roughly 7-12 seconds wrapped around a launch that
+takes 50 ms. It now resolves the name against a registry of 33 applications and
+confirms the result by asking Windows for a window titled `Calculator`, which
+takes milliseconds and cannot be fooled by a similar-looking icon.
+
+It is deliberately narrow. Only a curated exact name is accepted, and anything
+it does not recognise falls through to the full agent loop unchanged, so it is
+an accelerator and never a decision maker. Add an application with one
+`register_app(...)` call.
+
+**`agent_assistant.py` — instant answers.** Ten questions answered from the
+machine: time, date, day, arithmetic, battery, open windows, the front window,
+the clipboard, screen size, volume. No model call, so no quota and no delay. A
+model asked the time is usually right and occasionally wrong, and a wrong time
+is worse than none, because there is no text to double-check what you were told.
+Add a question with one `@register_query(...)` function.
+
+**Planner emits actions, not prose.** A plan step can carry a validated action
+(`{"action": "OPEN_APP", "params": {"APP": "chrome"}}`). The validator checks
+it against the real action registry — unknown actions, missing parameters and
+`DONE`/`STEP_DONE` markers are all rejected — and the engine executes a valid
+one directly with no vision call. Anything the validator rejects becomes a
+normal vision subgoal, so a bad plan degrades to the old behaviour, never to a
+wrong action. "open chrome and search youtube play music" now plans as 4 direct
+actions plus one genuinely visual step, instead of 8 prose steps that each cost
+a full vision cycle.
+
+**Polling instead of sleeping.** Waiting for a UI used to mean sleeping 0.5s,
+looking, sleeping 0.9s and looking again, and for a launch sleeping a further
+2.5s. A screen comparison costs about 3 ms, so the agent now watches every 100 ms
+and stops at the first difference. The total budget is unchanged, so the worst
+case is as patient as before; only the good case got faster.
+
+**Launching no longer blocks on its own output.** `cmd /c start` hands the
+program it launches the standard handles, and a GUI program holds them for its
+whole life. With those handles on a captured pipe, Python waits to read a pipe
+that will not close until the application exits, the 5-second timeout fires, and
+a launch that actually worked is reported as refused. It was costing over a
+minute per attempt and silently falling back to the slower Windows Search path.
+Sending the handles to the null device fixed it: a launch now returns in about
+0.1 s.
 
 ## Controlling it
 
-**Voice.** Say `Wake up` to activate, `Go to sleep` to deactivate. While the
-agent is working, the microphone keeps listening: **speak a new command and it
-interrupts the current task.** Newest command always wins.
+**Voice.** With the optional local wake word installed, the agent sleeps behind
+the on-device model **"hey jarvis"**. Say it and the agent wakes in well under a
+second, with nothing uploaded. While it is asleep the wake model is the only
+thing listening: no capture, no transcription, and no speech request to Groq.
+Say `Go to sleep` to return to that state.
+
+Without `openwakeword`, or if the model cannot start, the agent falls back to
+transcribing speech and matching a text wake phrase: `Wake up`, `hey jarvis`,
+`jarvis`, `hey qwen`, `computer`, `qwen`. Common mishearings (`javis`, `jovis`,
+`jervis`) are accepted too, and a single leading word within one edit of
+`jarvis` still wakes it. That fallback also costs a Whisper request for every
+utterance it hears while asleep.
+
+The bundled openWakeWord model is **"hey jarvis"**, not "hey qwen". A trained
+"hey qwen" ONNX model can be supplied through `QWEN_AGENT_WAKE_MODEL_PATH`.
+
+While the agent is working, the microphone keeps listening. A genuinely new
+command is **queued** behind the task in progress, so a slow plan is never
+thrown away by a second request. Up to three commands wait; the oldest is
+dropped if the queue fills. Repeating the command that is already running is
+ignored for 8 seconds, and a repeat that is already queued is not added twice.
+Only an explicit `stop`/`cancel`, `go to sleep`, `F8`, or shutdown interrupts a
+task.
+
+The agent answers out loud by default: a beep and “Okay.” when a command
+starts, “Queued.” when one waits, and a short spoken result when it finishes.
+Questions are answered too. Ask about the time, battery, windows, or what is on
+screen and the answer comes from the machine in milliseconds. Other questions
+are answered by the chat model, but only when the utterance is addressed to the
+assistant (wake word) or within the follow-up window after a wake or an answer,
+so ordinary room conversation is not uploaded. Say `my name is ...` once and it
+is remembered in `agent_profile.json`.
+
+**If it never hears you.** `--check` reports the input device and a capture
+level for `microphone capture`. An open device is not proof of audio: if that
+level is near `0.00000`, Windows is delivering silence. Check the laptop's
+mic-mute key (F4 on many Lenovo models), Settings → Privacy & security →
+Microphone, and the Realtek/Nahimic input controls. `QWEN_AGENT_MIC_DEVICE`
+pins a different input; list the indexes with
+`python -c "import speech_recognition as sr; print(list(enumerate(sr.Microphone.list_microphone_names())))"`.
 
 **Global hotkeys.** These work whether or not the agent is awake, and are
 registered through the Win32 `RegisterHotKey` API — no pip package, no
@@ -93,15 +209,85 @@ administrator rights.
 
 | Key | Action |
 |---|---|
+| `F7` | Mute or unmute the microphone |
 | `F8` | Stop the current task and go to sleep |
 | `F9` | Wake up |
 | `Ctrl+F8` | Shut the agent down |
+
+`F7` is the privacy switch. The microphone is always open so a new command can
+interrupt a running task, and a hotkey is the only way to be *certain* of
+silence without closing the program. Mute is enforced at the single point where
+audio is captured, so no other route can bypass it.
 
 ## Environment variables
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GEMINI_API_KEY` | — | Planner credential. Also `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`. |
+| `GROQ_API_KEY` | — | The one cloud key: planning, vision and speech. Set `QWEN_AGENT_VISION=local` to keep screenshots on this machine. Without the key everything falls back to local. |
+| `QWEN_AGENT_TTS` | `on` | `on` lets the agent speak its answers through Windows SAPI. Offline, no key. Set `0` for silent operation. |
+| `QWEN_AGENT_TTS_RATE` | `175` | Speech rate, in the SAPI scale. |
+| `QWEN_AGENT_TTS_VOLUME` | `100` | Speech volume, 0-100. |
+| `QWEN_AGENT_TTS_VOICE` | `0` | Index into the installed SAPI voices. `--check` lists them. |
+| `QWEN_AGENT_COMMAND_DEDUP` | `8` | Seconds during which repeating the running command is ignored instead of queued. |
+| `QWEN_AGENT_PENDING_COMMANDS` | `3` | Maximum commands waiting behind the running task. The oldest is dropped when the queue is full. |
+| `QWEN_AGENT_CHAT` | `1` | Answer addressed questions with the chat model. `0` keeps only the instant local answers. |
+| `QWEN_AGENT_CHAT_MODEL` | planner model | Model used for conversational replies. Defaults to `QWEN_AGENT_PLANNER_MODEL`. |
+| `QWEN_AGENT_CHAT_TIMEOUT` | `20` | Soft timeout in seconds for one chat reply. |
+| `QWEN_AGENT_CHAT_HISTORY` | `8` | Conversation turns kept for follow-up questions. |
+| `QWEN_AGENT_PROFILE` | `agent_profile.json` | Where the remembered user name is stored. |
+| `QWEN_AGENT_USER_NAME` | — | Sets the user's name directly, overriding the profile file. |
+| `QWEN_AGENT_VOICE_PAUSE` | `1.2` | Seconds of quiet before the listener decides you stopped talking. Must be at least `QWEN_AGENT_VOICE_SILENCE`. |
+| `QWEN_AGENT_VOICE_SILENCE` | `1.0` | Seconds of silence kept on each side of the recording. Clamped to `QWEN_AGENT_VOICE_PAUSE`; SpeechRecognition asserts that ordering. |
+| `QWEN_AGENT_MIC_DEVICE` | `-1` | Input device index; `-1` uses the system default. Set a PyAudio index to pin a headset or USB microphone. `--check` reports the device and its capture level, including digital silence. |
+| `QWEN_AGENT_WAKE_PHRASE` | `wake up` | Primary spoken name that wakes the agent when the local wake stack is unavailable. |
+| `QWEN_AGENT_WAKE_ALIASES` | `wake up,wake-up,wakeup,hey jarvis,jarvis,javis,jovis,jervis,hey qwen,hey assistant,computer,qwen` | Spoken aliases (comma separated) that also wake the agent on the text path. |
+| `QWEN_AGENT_START_AWAKE` | `0` | Start awake (`1`) instead of waiting for the wake phrase. |
+| `QWEN_AGENT_LOCAL_WAKE` | `auto` | `auto`/`on` run the on-device wake word while asleep; `off` keeps the text wake phrase. |
+| `QWEN_AGENT_WAKE_MODEL` | `hey jarvis` | Bundled openWakeWord model name. `hey qwen` is not bundled. |
+| `QWEN_AGENT_WAKE_MODEL_PATH` | — | Path to a custom ONNX wake model, for example a trained "hey qwen". |
+| `QWEN_AGENT_WAKE_SENSITIVITY` | `0.5` | Score that fires the wake word; lower is more eager. |
+| `QWEN_AGENT_WAKE_FRAME_MS` | `80` | Audio block fed to the wake model. 80 ms is exactly 1280 samples at 16 kHz. |
+| `QWEN_AGENT_WAKE_VAD_THRESHOLD` | `0.5` | openWakeWord's own VAD threshold. |
+| `QWEN_AGENT_WAKE_FOLLOWUP` | `8` | Seconds a follow-up command remains acceptable after waking. |
+| `QWEN_AGENT_VAD_ENGINE` | `auto` | `auto`, `energy`, `webrtc`, `silero`, or `off`. `auto` uses every engine it can load. |
+| `QWEN_AGENT_VAD_VOTE` | `or` | How disagreeing engines combine: `or`, `and`, `quorum2`, `priority`. `or` is deliberate — a wasted transcription is cheap, a missed command is not. |
+| `QWEN_AGENT_VAD_THRESHOLD` | `0.5` | Silero's speech probability threshold. |
+| `QWEN_AGENT_VAD_ENERGY_THRESHOLD` | `0.02` | The level gate in front of the models, as a fraction of full scale (0.02 ≈ −34 dBFS). |
+| `QWEN_AGENT_VAD_FLOOR_FACTOR` | `2.5` | Multiplied by the ambient level measured at startup, so a machine next to a fan gets a higher floor. Clamped at 0.05. |
+| `QWEN_AGENT_VAD_MIN_SPEECH_MS` | `250` | Minimum speech length before transcription. |
+| `QWEN_AGENT_VAD_MIN_SILENCE_MS` | `700` | Trailing silence that ends capture. |
+| `QWEN_AGENT_VAD_ONSET_FRAMES` | `2` | Consecutive positive frames before speech is declared to have started. |
+| `QWEN_AGENT_VAD_PREROLL_MS` | `96` | Audio kept before speech onset, fed to the models and kept in the capture so the first word is not clipped. |
+| `QWEN_AGENT_VAD_HANGOVER_MS` | `200` | Continued feeding after speech ends, so the model's state decays instead of being cut. |
+| `QWEN_AGENT_VAD_WEBRTC_MODE` | `1` | WebRTC aggressiveness, 0 (lenient) to 3 (strict). |
+| `QWEN_AGENT_VAD_WEBRTC_FRAME_MS` | `20` | WebRTC requires exactly 10, 20 or 30 ms. |
+
+The three engines answer different questions, which is why the level gate runs
+in front of them rather than being one of them. Measured on this machine:
+
+| | digital silence | white noise ±5 to ±300 | a voice |
+|---|---|---|---|
+| level gate (`energy`) | rejects | rejects | accepts |
+| WebRTC | rejects | **accepts** | accepts |
+| Silero | rejects | rejects | accepts |
+| cost per frame | 40 µs | 12 µs | 1.6 ms |
+
+WebRTC is a *voice* detector, not a noise gate — its GMM was trained on speech
+and broadband noise resembles it enough spectrally that it reports "voiced".
+It is excellent at telling a person from a machine, and it is the cheapest
+engine here, but it is never what decides silence.
+| `QWEN_AGENT_VAD_SILERO_REF` | — | Pin Silero to a tag. Unset follows the default branch, which is fetched and executed with `trust_repo=True`. |
+| `QWEN_AGENT_CAPTURE_RATE` | `16000` | Microphone rate. Silero and WebRTC refuse anything outside 8/16/32/48 kHz; at 44100 Hz — this machine's hardware default — both switch themselves off. |
+| `QWEN_AGENT_CAPTURE_ENGINE` | `auto` | Which engines drive capture. `off` or `sr` hands the decision to SpeechRecognition. |
+| `QWEN_AGENT_CAPTURE_FRAME_MS` | `32` | Frame size for the capture loop. 32 ms is Silero's native window. |
+| `QWEN_AGENT_CAPTURE_TIMEOUT` | `1.0` | Seconds to wait for speech to begin before giving up. |
+| `QWEN_AGENT_CAPTURE_MAX_SECONDS` | `20` | Hard ceiling on one utterance. |
+| `QWEN_AGENT_FAST_PATH` | `1` | Set `0` to disable the local fast paths: open/close/focus a known app or window, open a URL, and web search. |
+| `QWEN_AGENT_CONFIRM_TIMEOUT` | `15` | Seconds a spoken confirmation waits before **cancelling**. Silence means no. |
+| `QWEN_AGENT_VISION` | `cloud` | `cloud` sends screenshots to Groq; `local` uses the bundled Qwen3-VL-2B. See the privacy note below. |
+| `QWEN_AGENT_VISION_MODEL` | `qwen/qwen3.8-27b` | Vision model. `meta-llama/llama-4-scout-17b-16e-instruct` was retired 2026-07-17. |
+| `QWEN_AGENT_PLANNER_MODEL` | `qwen/qwen3.8-27b` | Planner model. Uses no reasoning tokens, so it answers in ~0.2s. |
+| `QWEN_AGENT_WHISPER_MODEL` | `whisper-large-v3` | Speech model. `whisper-large-v3-turbo` is faster and cheaper but less accurate. |
 | `QWEN_AGENT_MODEL` | this machine's HF cache | Folder holding the Qwen3-VL snapshot. |
 | `QWEN_AGENT_MAX_STEPS` | `20` | Maximum steps for one task. |
 | `QWEN_AGENT_MAX_RETRIES` | `3` | Retries for a single action. |
@@ -119,6 +305,44 @@ $env:QWEN_AGENT_TASK_TIMEOUT = "180"
 python agent_step28.py
 ```
 
+## Privacy: what leaves this machine
+
+`QWEN_AGENT_VISION` defaults to `cloud`, and this is worth reading once before
+you rely on it.
+
+- **`cloud` (default).** A screenshot of the real desktop is uploaded to Groq
+  on every decision, every verification and every recovery. Whatever is on
+  screen goes with it — open email, files, browser tabs, private messages. The
+  planner has always sent your command text; this extends that to pixels.
+- **`local`.** Screenshots stay on this machine and the bundled Qwen3-VL-2B
+  answers. Nothing is uploaded. Accuracy is lower, which is why it is no longer
+  the default, but the images never move.
+
+In both modes a cloud failure falls back to the local model, so a network
+outage costs accuracy rather than the task. To keep images local but still fix
+malformed actions, run `local` and consider raising
+`QWEN_AGENT_DECISION_TOKENS` if answers are being cut short.
+
+### Voice
+
+Audio is handled separately from pixels, and by default it is *not* local.
+
+| What | Where it goes |
+|---|---|
+| The recording of every utterance you speak | `https://api.groq.com/openai/v1/audio/transcriptions` (Whisper), sent on every command |
+| The recording, again, on fallback | `http://www.google.com/speech-api/v2/recognize` — **plain HTTP**, using a key hardcoded inside SpeechRecognition, on every Groq failure and every 429 |
+| The Silero model, once | `https://github.com/snakers4/silero-vad` — fetched by `torch.hub` and executed with `trust_repo=True` |
+
+The second row is the one worth deciding about. It is not your key, not your
+quota, and not encrypted on the wire. It fires exactly when Groq is throttled,
+which is exactly when you are talking fastest. Setting
+`QWEN_AGENT_VAD_ENGINE=off` does not change this — it only turns off voice
+activity detection. Removing the Google fallback is a separate change; say the
+word and it is a small commit.
+
+Voice activity detection itself is entirely local — no audio leaves the machine
+to decide whether you are speaking.
+
 ## Safety
 
 The agent drives your real desktop, so it is deliberately conservative:
@@ -128,6 +352,20 @@ The agent drives your real desktop, so it is deliberately conservative:
 - Destructive actions ask first: `LOCK_PC`, `RUN_COMMAND`, `SHUTDOWN_PC`,
   `RESTART_PC`, and every file create / rename / copy / move / delete. Set
   `QWEN_AGENT_CONFIRM_ALL=1` to be asked about everything.
+- **A spoken confirmation is spoken aloud, and silence cancels.** The prompt
+  used to be printed only, which is useless to a user who is not looking at the
+  screen, and the wait used to be unbounded. It is now spoken, and bounded by
+  `QWEN_AGENT_CONFIRM_TIMEOUT` after which the action is **refused**. Failing
+  towards "no" is the only safe direction when nobody answered.
+- **A confirmation can actually be answered.** "yes" and "no" are single words
+  with no verb, so the intent gate refused them as instructions, and no answer
+  could ever reach a pending prompt. Every destructive action therefore hung
+  forever and could be neither approved nor cancelled by voice. An answer is
+  now recognised as an answer, while outside a pending confirmation "yes" is
+  still correctly ignored as chatter.
+- **The agent cannot hear itself.** The microphone is always open, so speech
+  output and audio capture share a lock. Without it the agent would transcribe
+  its own voice and could approve its own deletion.
 - Nothing runs forever. Every task has a step budget, a retry budget, a
   recovery budget and a wall-clock timeout.
 - If the screen stops changing, or the same action repeats with no effect, or
@@ -155,6 +393,9 @@ Secrets are redacted before anything is written.
 | `agent_files.py` | File operations — list, glob and content search, newest/oldest, create, copy, move, delete. |
 | `agent_browser.py` | Browser control — detect browsers, open URL/search/private window, navigation and page shortcuts. |
 | `agent_hotkeys.py` | `GlobalHotkeys`, a thread-based `RegisterHotKey` wrapper. |
+| `agent_apps.py` | The direct app fast path: a registry of launchable applications, and window/process confirmation. Contributes no action of its own — it reuses `OPEN_APP`. |
+| `agent_assistant.py` | Instant answers answered from the machine, with no model call. |
+| `agent_speech.py` | Speech output via Windows SAPI: a background queue, barge-in, and the lock that stops the agent hearing itself. |
 | `backups/` | Pre-Phase-1 snapshot, kept as a reference. |
 
 Each of the four capability modules publishes its own actions when imported, so

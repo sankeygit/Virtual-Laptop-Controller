@@ -7,9 +7,15 @@ Spotify, File Explorer or any other window is focused, because they are
 registered system wide with the calling thread's message queue.
 
 Bindings registered by default:
+    F7        mute or unmute the microphone
     F8        stop the running task and put the agent to sleep
     F9        wake the agent up
     Ctrl+F8   terminate the agent completely
+
+F7 exists because this agent's microphone is always open, so that a new
+command can interrupt a running task. Always open is a convenience and a
+privacy cost at the same time, and a hotkey is the only way to be certain of
+silence without closing the program.
 
 Usage:
     from agent_hotkeys import GlobalHotkeys
@@ -38,6 +44,7 @@ MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 
+VK_F7 = 0x76
 VK_F8 = 0x77
 VK_F9 = 0x78
 
@@ -61,7 +68,8 @@ def hotkey_label(name, modifiers, virtual_key):
 
 
 def _key_name(virtual_key):
-    return {VK_F8: "F8", VK_F9: "F9"}.get(virtual_key, f"key 0x{virtual_key:02X}")
+    return {VK_F7: "F7", VK_F8: "F8", VK_F9: "F9"}.get(
+        virtual_key, f"key 0x{virtual_key:02X}")
 
 
 class MSG(ctypes.Structure):

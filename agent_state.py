@@ -79,6 +79,15 @@ class Subgoal:
     attempts: int = 0
     note: str = ""
 
+    # A pre-decided action, filled in when the planner emitted an action the
+    # agent could validate. action_name == "" means "no action was provided",
+    # in which case the vision model decides as it always has. This is what
+    # lets a known request skip the model entirely: the planner has already
+    # said exactly what to do, so there is nothing left to look at a screenshot
+    # for.
+    action_name: str = ""
+    action_params: Dict[str, Any] = field(default_factory=dict)
+
     expected_result: str = ""
     max_attempts: int = MAX_STEPS_PER_SUBGOAL
     last_action: str = "NONE"

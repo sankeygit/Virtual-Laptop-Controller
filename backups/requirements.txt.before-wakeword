@@ -1,0 +1,56 @@
+# Runtime dependencies for the Qwen computer agent.
+#
+# Pinned to the versions this project was developed and verified against
+# (Windows 11, Python 3.12.10, 64-bit).
+
+# Screen capture, synthetic input, FAILSAFE corner abort.
+pyautogui==0.9.54
+
+# Microphone capture for the voice command listener.
+SpeechRecognition==3.17.0
+
+# Local Qwen3-VL inference. The verified build is the CUDA 12.6 wheel
+# (2.14.0+cu126); a plain ==2.14.0 resolves the default PyPI wheel instead.
+torch==2.14.0
+
+# Screenshot handling and cheap pixel-difference change detection.
+Pillow==12.3.0
+
+# Qwen3VLForConditionalGeneration. Needs a recent major version for Qwen3-VL.
+transformers==5.17.0
+
+# 4-bit quantised loading of the vision model. Optional but strongly
+# recommended: without it the model loads in full precision and needs far
+# more VRAM. run_doctor() reports whether this is available.
+bitsandbytes==0.50.2
+
+# The one cloud credential. Serves all three cloud jobs:
+#   - planning  (chat.completions, JSON mode)
+#   - vision    (Llama 4 Scout, image input)
+#   - speech    (whisper-large-v3)
+# Needs GROQ_API_KEY. Without it the agent falls back to the local Qwen3-VL
+# model for vision and to SpeechRecognition's recognize_google() for speech,
+# and says so at startup.
+groq==1.7.0
+
+# Speech output via Windows SAPI. Optional: without it the agent prints instead
+# of speaking, and the rest of the agent is unaffected. Only the fast paths that
+# need no model at all (instant answers, direct app launches) work without a
+# cloud key, and they do not need this either.
+pywin32==312
+
+# Microphone frames for the voice activity detector. numpy is only an
+# accelerator -- agent_vad falls back to pure Python without it -- but it turns
+# the level gate from 133 us into 44 us per frame, and the gate runs on every
+# frame of every utterance.
+numpy==2.5.3
+
+# Optional second voice activity engine. Google GMM detector, prebuilt wheels,
+# no torch and no compiler. Absent, the level gate and Silero carry on without
+# it and --check says so.
+# webrtcvad-wheels==2.0.14.post1
+
+# Microphone access for the VAD-driven capture path. SpeechRecognition already
+# pulls it in; listed here so the optional capture engine is not a mystery when
+# it is missing.
+# pyaudio==0.2.14
