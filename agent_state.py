@@ -67,6 +67,7 @@ class TaskStatus:
     WAITING = "WAITING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+    UNVERIFIED = "UNVERIFIED"
     INTERRUPTED = "INTERRUPTED"
 
 
@@ -155,6 +156,10 @@ class TaskState:
     completion_doubts: int = 0
     uncorroborated_successes: int = 0
     timeouts: int = 0
+    # Signatures whose outcome could not be established. A non-repeatable
+    # action in this set must never be automatically replayed.
+    unknown_outcomes: int = 0
+    unknown_signatures: set = field(default_factory=set)
 
     @property
     def current_subgoal(self) -> Optional[Subgoal]:
@@ -191,7 +196,12 @@ class TaskState:
     def verification_summary(self) -> str:
         if not self.last_verification:
             return "nothing verified yet"
-        verdict = "success" if self.last_verification.get("success") else "failure"
+        status = str(self.last_verification.get("status") or "").upper()
+        if status in ("SUCCESS", "FAILURE", "UNKNOWN"):
+            verdict = status.lower()
+        else:
+            verdict = ("success" if self.last_verification.get("success")
+                       else "failure")
         reason = self.last_verification.get("reason", "")
         return f"{verdict} - {reason}"
 

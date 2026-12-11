@@ -286,6 +286,77 @@ def ensure_folder(path):
         return False
 
 
+def create_file(path):
+    """
+    Create an empty file, and any missing parent folders.
+
+    The file is opened in exclusive mode, so an existing file is never
+    truncated.
+    """
+    path = expand_path(path)
+    if not path:
+        return False
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "x", encoding="utf-8"):
+            pass
+        return os.path.isfile(path)
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+
+
+def rename_path(old_path, new_path):
+    """Rename a file or folder, refusing to overwrite an existing target."""
+    old_path = expand_path(old_path)
+    new_path = expand_path(new_path)
+    if not old_path or not new_path:
+        return False
+    if not os.path.exists(old_path) or os.path.exists(new_path):
+        return False
+    try:
+        os.rename(old_path, new_path)
+        return os.path.exists(new_path) and not os.path.exists(old_path)
+    except OSError:
+        return False
+
+
+def copy_path(source, destination):
+    """Copy a file or folder to an exact destination, never overwriting it."""
+    source = expand_path(source)
+    destination = expand_path(destination)
+    if not source or not destination:
+        return False
+    if not os.path.exists(source) or os.path.exists(destination):
+        return False
+    try:
+        if os.path.isdir(source):
+            shutil.copytree(source, destination)
+        else:
+            shutil.copy2(source, destination)
+        return os.path.exists(destination)
+    except (OSError, shutil.Error):
+        return False
+
+
+def move_path(source, destination):
+    """Move a file or folder to an exact destination, never overwriting it."""
+    source = expand_path(source)
+    destination = expand_path(destination)
+    if not source or not destination:
+        return False
+    if not os.path.exists(source) or os.path.exists(destination):
+        return False
+    try:
+        shutil.move(source, destination)
+        return os.path.exists(destination) and not os.path.exists(source)
+    except (OSError, shutil.Error):
+        return False
+
+
 def delete_path(path, permanent=True):
     """
     Delete a file or a whole folder.

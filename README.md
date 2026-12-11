@@ -46,7 +46,12 @@ required and nothing breaks without them.
 ```powershell
 pip install webrtcvad-wheels      # Google GMM voice activity detector
 pip install "openwakeword==0.6.0" "onnxruntime==1.31.0"   # on-device "hey jarvis"
+pip install "uiautomation==2.0.29" "comtypes==1.4.17"     # control-level UIA actions
 ```
+
+The UIA pair is optional. Without it the six `UIA_*` actions are not registered,
+no COM worker starts, and the rest of the agent is unchanged. `--check` reports
+whether the lane is available.
 
 ### 1. Download the local vision model (optional)
 
@@ -160,13 +165,23 @@ minute per attempt and silently falling back to the slower Windows Search path.
 Sending the handles to the null device fixed it: a launch now returns in about
 0.1 s.
 
+**A launch is only reported after it is seen.** `OPEN_APP` used to type a name
+into Windows Search, press Enter and return success without checking anything.
+It now confirms a registry entry by its window or process, and an unregistered
+name only becomes success when a matching window or process actually appears.
+The raw-target launch is still preserved for unknown names, but an accepted
+command is not called a launch. Spoken forms such as "notebook" resolve to
+Notepad instead of being searched for literally.
+
 ## Controlling it
 
 **Voice.** With the optional local wake word installed, the agent sleeps behind
 the on-device model **"hey jarvis"**. Say it and the agent wakes in well under a
-second, with nothing uploaded. While it is asleep the wake model is the only
-thing listening: no capture, no transcription, and no speech request to Groq.
-Say `Go to sleep` to return to that state.
+second, with nothing uploaded. The acknowledgement is a short local chime, not a
+spoken "Yes?", so the microphone is free for the command that follows. While it
+is asleep the wake model is the only thing listening: no capture, no
+transcription, and no speech request to Groq. Say `Go to sleep` to return to that
+state.
 
 Without `openwakeword`, or if the model cannot start, the agent falls back to
 transcribing speech and matching a text wake phrase: `Wake up`, `hey jarvis`,
@@ -177,6 +192,14 @@ utterance it hears while asleep.
 
 The bundled openWakeWord model is **"hey jarvis"**, not "hey qwen". A trained
 "hey qwen" ONNX model can be supplied through `QWEN_AGENT_WAKE_MODEL_PATH`.
+
+The wake model itself expects 16 kHz audio. The agent asks PyAudio for the real
+stream rate and converts other standard hardware rates (44.1 kHz, 48 kHz, and
+the other rates listed in `agent_wakeword.SUPPORTED_INPUT_RATES`) to 16 kHz
+before scoring. It never relabels a 44.1 kHz buffer as 16 kHz. The converter is
+stdlib `audioop` with a NumPy fallback; if neither is usable, or the device
+reports an unknown rate, the local wake lane disables itself and the existing
+text wake phrase takes over. No model download is involved either way.
 
 While the agent is working, the microphone keeps listening. A genuinely new
 command is **queued** behind the task in progress, so a slow plan is never
@@ -199,9 +222,20 @@ is remembered in `agent_profile.json`.
 level for `microphone capture`. An open device is not proof of audio: if that
 level is near `0.00000`, Windows is delivering silence. Check the laptop's
 mic-mute key (F4 on many Lenovo models), Settings → Privacy & security →
-Microphone, and the Realtek/Nahimic input controls. `QWEN_AGENT_MIC_DEVICE`
-pins a different input; list the indexes with
+Microphone, and the Realtek/Nahimic input controls. The startup line names the
+actual default endpoint, and every no-speech decision logs the VAD engine, input
+level, frames read, read failures and the last stream error, so a quiet room can
+be told apart from a gate set too high or a device that delivered nothing.
+`QWEN_AGENT_MIC_DEVICE` pins a different input; list the indexes with
 `python -c "import speech_recognition as sr; print(list(enumerate(sr.Microphone.list_microphone_names())))"`.
+
+**When the microphone dies.** A `stream.read` exception is counted as a device
+failure, not as silence. The listener reopens the device with capped backoff.
+If every retry fails, it publishes `UNHEALTHY`, prints a clear
+`VOICE INPUT IS UNAVAILABLE` message and says so aloud; the agent keeps running
+for hotkeys and shutdown, but it stops claiming to listen and will not execute
+commands that were queued before the failure. A recovered stream returns the
+state to `LISTENING` automatically.
 
 **Global hotkeys.** These work whether or not the agent is awake, and are
 registered through the Win32 `RegisterHotKey` API — no pip package, no
@@ -239,6 +273,9 @@ audio is captured, so no other route can bypass it.
 | `QWEN_AGENT_VOICE_PAUSE` | `1.2` | Seconds of quiet before the listener decides you stopped talking. Must be at least `QWEN_AGENT_VOICE_SILENCE`. |
 | `QWEN_AGENT_VOICE_SILENCE` | `1.0` | Seconds of silence kept on each side of the recording. Clamped to `QWEN_AGENT_VOICE_PAUSE`; SpeechRecognition asserts that ordering. |
 | `QWEN_AGENT_MIC_DEVICE` | `-1` | Input device index; `-1` uses the system default. Set a PyAudio index to pin a headset or USB microphone. `--check` reports the device and its capture level, including digital silence. |
+| `QWEN_AGENT_MIC_RETRIES` | `5` | Consecutive microphone reopen attempts before the listener reports `UNHEALTHY`. |
+| `QWEN_AGENT_MIC_ERROR_LIMIT` | `5` | Consecutive microphone read/device failures inside one session before the stream is treated as dead and reopened. Transcription-service failures use a separate counter and never reopen the microphone. |
+| `QWEN_AGENT_TRANSCRIPTION_BACKOFF_MAX` | `30` | Maximum seconds between retries when the transcription service is unavailable. Service failures are reported as `DEGRADED` but do not exhaust the microphone recovery budget. |
 | `QWEN_AGENT_WAKE_PHRASE` | `wake up` | Primary spoken name that wakes the agent when the local wake stack is unavailable. |
 | `QWEN_AGENT_WAKE_ALIASES` | `wake up,wake-up,wakeup,hey jarvis,jarvis,javis,jovis,jervis,hey qwen,hey assistant,computer,qwen` | Spoken aliases (comma separated) that also wake the agent on the text path. |
 | `QWEN_AGENT_START_AWAKE` | `0` | Start awake (`1`) instead of waiting for the wake phrase. |
@@ -283,7 +320,8 @@ engine here, but it is never what decides silence.
 | `QWEN_AGENT_CAPTURE_TIMEOUT` | `1.0` | Seconds to wait for speech to begin before giving up. |
 | `QWEN_AGENT_CAPTURE_MAX_SECONDS` | `20` | Hard ceiling on one utterance. |
 | `QWEN_AGENT_FAST_PATH` | `1` | Set `0` to disable the local fast paths: open/close/focus a known app or window, open a URL, and web search. |
-| `QWEN_AGENT_CONFIRM_TIMEOUT` | `15` | Seconds a spoken confirmation waits before **cancelling**. Silence means no. |
+| `QWEN_AGENT_CONFIRM_TIMEOUT` | `15` | Seconds a spoken confirmation waits before **cancelling**. Silence means no. The clock starts after the prompt finishes, so a long prompt does not consume the answer window. |
+| `QWEN_AGENT_CONFIRM_PROMPT_WAIT` | `30` | Maximum seconds to wait for the spoken prompt to finish before starting the answer clock. Bounded so a stalled TTS device cannot hang the confirmation. |
 | `QWEN_AGENT_VISION` | `cloud` | `cloud` sends screenshots to Groq; `local` uses the bundled Qwen3-VL-2B. See the privacy note below. |
 | `QWEN_AGENT_VISION_MODEL` | `qwen/qwen3.8-27b` | Vision model. `meta-llama/llama-4-scout-17b-16e-instruct` was retired 2026-07-17. |
 | `QWEN_AGENT_PLANNER_MODEL` | `qwen/qwen3.8-27b` | Planner model. Uses no reasoning tokens, so it answers in ~0.2s. |
@@ -291,10 +329,12 @@ engine here, but it is never what decides silence.
 | `QWEN_AGENT_MODEL` | this machine's HF cache | Folder holding the Qwen3-VL snapshot. |
 | `QWEN_AGENT_MAX_STEPS` | `20` | Maximum steps for one task. |
 | `QWEN_AGENT_MAX_RETRIES` | `3` | Retries for a single action. |
+| `QWEN_AGENT_MAX_UNKNOWNS` | `3` | Re-observations of an UNKNOWN outcome before the task stops as `UNVERIFIED`. |
 | `QWEN_AGENT_MAX_RECOVERY` | `3` | Recovery attempts after a failed step. |
 | `QWEN_AGENT_TASK_TIMEOUT` | `600` | Wall-clock seconds for one whole task. |
 | `QWEN_AGENT_LOG_LEVEL` | `info` | Set `debug` for per-step detail. |
-| `QWEN_AGENT_CONFIRM_ALL` | off | Ask before *every* action, not just sensitive ones. |
+| `QWEN_AGENT_CONFIRM_ALL` | off | Ask before *every* action, not just sensitive ones. This includes the local fast paths (open/close/focus an app, open a URL, web search). |
+| `QWEN_AGENT_SKIP_CONFIRMATION` | off | **Unsafe testing override.** Disable all confirmation prompts, including sensitive actions and terminal/Run-dialog input. Takes precedence over `QWEN_AGENT_CONFIRM_ALL` if both are set. |
 
 Example — a cautious run with verbose logging and a short leash:
 
@@ -343,20 +383,110 @@ word and it is a small commit.
 Voice activity detection itself is entirely local — no audio leaves the machine
 to decide whether you are speaking.
 
+## Reliable control (Phase 3)
+
+Every action now ends in one of three states, not two:
+
+- **SUCCESS** — the result is proven, either by reading Windows/filesystem state
+  or by a corroborated screen check.
+- **FAILURE** — reliable evidence contradicts the expected result.
+- **UNKNOWN** — the result cannot be established. A missing screenshot, a vision
+  timeout or an unreadable verifier answer is UNKNOWN, never FAILURE.
+
+An UNKNOWN outcome is re-observed without re-running the action. If it stays
+unknown, the task stops as `UNVERIFIED` rather than repeating a click, a
+keystroke or a form submission that may already have happened. Automatic
+recovery is only offered for actions marked repeatable, and never for an action
+whose outcome was UNKNOWN.
+
+The cheap automatic repairs are context-aware. Escape is offered only when the
+foreground window is identified and is not a terminal, because Escape there is
+a command, not a dismissal. Refresh and Go Back are offered only in a browser.
+Wait, retry, window switching and Windows Search remain general repairs.
+
+A planner `WAIT` is a one-shot settle hint, not a permanent plan. It runs once,
+counts against the subgoal's step budget, and the engine then asks the model for
+a real action. A step that can only wait fails on that budget instead of
+consuming the whole task's steps.
+
+**Programmatic evidence.** File creation/deletion/rename/copy/move, folder
+creation, application windows, closed windows and `UIA_SET_TEXT` are checked
+against the operating system first. A screenshot is only used when the answer
+cannot be read directly.
+
+**Optional UI Automation.** With `uiautomation` installed, six extra actions are
+available: `UIA_LIST_CONTROLS`, `UIA_FIND_CONTROL`, `UIA_GET_CONTROL`,
+`UIA_WAIT_FOR_CONTROL`, `UIA_CLICK_CONTROL` and `UIA_SET_TEXT`. They address a
+control by `NAME` or `AUTOMATION_ID`, so the agent does not have to guess a
+coordinate. Mutating actions require a meaningful locator and refuse ambiguous,
+disabled, offscreen or password targets. `UIA_SET_TEXT` never reads or logs a
+password value.
+
+UIA is not a replacement for vision: some applications expose few controls, and
+browser pages are not driven through DOM/CDP. Browser window lookup keeps the
+existing title-safety rule, so a normal tab's page title is not treated as a
+window locator; target the browser window (or an app-mode window) instead, and
+in-page controls are available only when the browser exposes them through UIA.
+If the package is absent, the actions are hidden and the agent starts normally.
+All UIA calls run on one dedicated daemon worker. A call that overruns its
+budget marks the backend wedged; the agent does not start a second worker beside
+a call that may still be touching the desktop.
+
+**Password-field gate for `TYPE` and `PASTE`.** Before either action, the
+currently focused control is classified through UIA. A password field is refused
+outright. When the status cannot be determined, the action is treated as unsafe:
+it needs an explicit confirmation, and is refused when confirmations are
+disabled. The focused control is checked again immediately before the keys are
+sent, so a focus change while a prompt is open cannot bypass the decision. This
+covers applications that expose focus and `IsPassword` through UI Automation. A
+terminal password prompt is a text control, not a UIA password field, so this
+gate cannot identify it; such input stays covered by the existing terminal/Run-
+dialog confirmation rule. An application that exposes neither focus nor
+`IsPassword` is UNKNOWN and follows the confirmation/refusal path rather than
+being assumed safe. `Ctrl+V` sent through `HOTKEY` is not the `PASTE` action and
+is outside this gate.
+
+The agent never elevates itself. It runs with the permissions you started it
+with, and Windows will still show its own UAC prompt for anything that needs
+administrator rights.
+
 ## Safety
 
 The agent drives your real desktop, so it is deliberately conservative:
 
 - `pyautogui.FAILSAFE` is on. Slam the mouse into any screen corner to abort
   immediately.
-- Destructive actions ask first: `LOCK_PC`, `RUN_COMMAND`, `SHUTDOWN_PC`,
-  `RESTART_PC`, and every file create / rename / copy / move / delete. Set
-  `QWEN_AGENT_CONFIRM_ALL=1` to be asked about everything.
+- Destructive actions ask first: `LOCK_PC`, `SHUTDOWN_PC`, `RESTART_PC`, and
+  every file create / rename / copy / move / delete. Set
+  `QWEN_AGENT_CONFIRM_ALL=1` to be asked about everything, including the local
+  fast paths. `QWEN_AGENT_SKIP_CONFIRMATION=1` disables the prompts for testing;
+  it is unsafe, and it wins if both variables are set.
+- There is no unrestricted model-visible shell action. `RUN_COMMAND` is not in
+  the registry and is not advertised to the model. If the agent types into a
+  terminal or the Run dialog, that input is confirmed first, because text there
+  becomes a command. A foreground window that cannot be identified is treated
+  as unsafe, not as harmless.
+- Mutating UIA actions are confirmed when the resolved target is a terminal, the
+  Run dialog, a password field, a destructive-looking control, or a window that
+  cannot be identified. The prompt names the real window and control, and the
+  target is pinned by fingerprint so a control that changes after approval is
+  refused. Password fields are never filled and their values are never read or
+  logged.
+- `TYPE` and `PASTE` refuse a focused password field. If the focused control's
+  password status cannot be determined, the action requires an explicit
+  confirmation and is refused under `QWEN_AGENT_SKIP_CONFIRMATION`. The status is
+  checked again immediately before input, so moving focus during a prompt cannot
+  bypass the decision. Terminal password prompts are not UIA password fields and
+  remain covered only by the existing terminal/Run-dialog confirmation rule.
+  `HOTKEY` with `ctrl+v` is not covered by the `PASTE` gate.
 - **A spoken confirmation is spoken aloud, and silence cancels.** The prompt
   used to be printed only, which is useless to a user who is not looking at the
   screen, and the wait used to be unbounded. It is now spoken, and bounded by
-  `QWEN_AGENT_CONFIRM_TIMEOUT` after which the action is **refused**. Failing
-  towards "no" is the only safe direction when nobody answered.
+  `QWEN_AGENT_CONFIRM_TIMEOUT` after which the action is **refused**. The
+  timeout starts after the prompt has finished playing (or after a bounded wait
+  if TTS stalls), because capture shares the speaker's lock and the user cannot
+  answer over the prompt. Failing towards "no" is the only safe direction when
+  nobody answered.
 - **A confirmation can actually be answered.** "yes" and "no" are single words
   with no verb, so the intent gate refused them as instructions, and no answer
   could ever reach a pending prompt. Every destructive action therefore hung
@@ -373,6 +503,11 @@ The agent drives your real desktop, so it is deliberately conservative:
   reports rather than continuing.
 - An unproven `DONE` is not accepted. The agent must show the goal is
   actually achieved before it claims success.
+- An `UNKNOWN` outcome is not treated as a failure and is not automatically
+  retried. The agent re-observes within a bound, then stops as `UNVERIFIED`
+  rather than risk applying a side effect twice.
+- The agent never auto-elevates. It runs at the permissions it was started with;
+  Windows still controls any UAC prompt.
 
 ## Logs
 
@@ -381,7 +516,11 @@ The agent drives your real desktop, so it is deliberately conservative:
 | `logs/agent_<timestamp>.log` | Session-wide events. |
 | `logs/tasks/<timestamp>_<goal>.log` | One full transcript per task. |
 
-Secrets are redacted before anything is written.
+Secrets are redacted before anything is written. Dictated text payloads such as
+`type ...` and `paste ...` are replaced with a length marker in command logs,
+action descriptions, confirmation previews and model-answer debug output; the
+action still receives the original text. Password values are never read or
+logged, and a `TYPE` failure reports the action without quoting the text.
 
 ## Layout
 
@@ -389,7 +528,9 @@ Secrets are redacted before anything is written.
 |---|---|
 | `agent_step28.py` | Entry point: config, planning, action registry, decision loop, verification, recovery, voice, hotkeys, `--check` / `--selftest`. |
 | `agent_state.py` | The task data model — `TaskStatus`, `Subgoal`, `ScreenState`, `TaskState`. Pure state, no dependencies. |
-| `agent_windows.py` | Win32 layer — window list/activate/move/snap, clipboard, volume, power, recycle bin. |
+| `agent_evidence.py` | Three-valued evidence read from Windows/filesystem/UIA before asking a vision model. |
+| `agent_uia.py` | Optional UI Automation adapter, one bounded daemon worker, fake backend for tests, and the six `UIA_*` actions. |
+| `agent_windows.py` | Win32 layer — window list/activate/move/snap, clipboard, volume, power, recycle bin, terminal/Run-dialog risk classification. |
 | `agent_files.py` | File operations — list, glob and content search, newest/oldest, create, copy, move, delete. |
 | `agent_browser.py` | Browser control — detect browsers, open URL/search/private window, navigation and page shortcuts. |
 | `agent_hotkeys.py` | `GlobalHotkeys`, a thread-based `RegisterHotKey` wrapper. |

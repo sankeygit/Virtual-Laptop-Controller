@@ -51,6 +51,14 @@ class VadResult:
     engine: str = "auto"
     level: float = 0.0
     votes: Dict[str, bool] = field(default_factory=dict)
+    # Microphone health. ``read_failures`` is the number of consecutive
+    # stream.read/open errors at the end of this capture; a successful,
+    # non-empty read resets it. ``stream_error`` names the last failure, so a
+    # caller can tell a dead device from genuine silence. ``frames_read`` is
+    # evidence that the stream actually delivered audio.
+    frames_read: int = 0
+    read_failures: int = 0
+    stream_error: str = ""
 
 
 @dataclass
@@ -734,6 +742,7 @@ def capture_utterance(
     webrtc_mode: int = 1,
     webrtc_frame_ms: int = 20,
     silero_ref: str = "",
+    read_failure_limit: int = 5,
 ) -> VadResult:
     """
     Capture one spoken utterance using VAD-driven boundaries.
@@ -741,6 +750,11 @@ def capture_utterance(
     ``frame_provider`` and ``stream`` are both test seams. When either is
     supplied no microphone is opened; frames are consumed until the provider
     returns ``None``.
+
+    A stream read that raises is not silence. It is counted in
+    ``read_failures`` and named in ``stream_error``; after
+    ``read_failure_limit`` consecutive failures the capture returns at once so
+    the caller can reopen the device instead of waiting out the phrase limit.
     """
     import time
 
@@ -748,6 +762,7 @@ def capture_utterance(
     frames_per_buffer = max(1, int(sample_rate * frame_ms / 1000.0))
     min_speech_frames = max(1, (min_speech_ms + frame_ms - 1) // frame_ms)
     max_frames = max(1, int(phrase_time_limit * 1000.0 / frame_ms))
+    failure_limit = max(1, int(read_failure_limit))
 
     pa = None
     owned_stream = None
@@ -764,9 +779,11 @@ def capture_utterance(
                 frames_per_buffer=frames_per_buffer,
             )
         except Exception as error:
-            _note_once("pyaudio", f"capture could not open a microphone: {error}")
+            detail = f"{type(error).__name__}: {error}"
+            _note_once("pyaudio", f"capture could not open a microphone: {detail}")
             return VadResult(False, 0.0, None, sample_rate, sample_width,
-                             engine="off")
+                             engine="error", read_failures=1,
+                             stream_error=detail)
 
     if str(engine or "auto").strip().lower() in OFF_ENGINES:
         return VadResult(True, 1.0, None, sample_rate, sample_width,
@@ -784,6 +801,9 @@ def capture_utterance(
     got_speech = False
     speech_frames = 0
     frame_count = 0
+    frames_read = 0
+    read_failures = 0
+    last_read_error = ""
     start_time = time.monotonic()
     timeout_time = start_time + max(0.0, timeout)
     end_time = start_time + max(0.1, phrase_time_limit)
@@ -792,15 +812,24 @@ def capture_utterance(
 
     try:
         while frame_count < max_frames and time.monotonic() < end_time:
+            # The timeout bounds the wait for speech to START. It used to be
+            # checked only when a read came back empty, so a live but quiet
+            # device returned non-empty frames forever and the caller sat
+            # through the whole phrase_time_limit (20s) before hearing nothing.
+            if not got_speech and time.monotonic() >= timeout_time:
+                break
+
             if muted_ref():
                 time.sleep(0.05)
                 continue
 
+            read_error = None
             if frame_provider is not None:
                 try:
                     data = frame_provider()
-                except Exception:
+                except Exception as error:
                     data = None
+                    read_error = error
             elif stream is not None:
                 try:
                     # SpeechRecognition's MicrophoneStream.read() takes only a
@@ -809,14 +838,31 @@ def capture_utterance(
                     # frame, which was swallowed as "no audio" and made every
                     # command look like silence.
                     data = stream.read(frames_per_buffer)
-                except Exception:
+                except Exception as error:
                     data = None
+                    read_error = error
             else:
                 try:
                     data = owned_stream.read(frames_per_buffer,
                                              exception_on_overflow=False)
-                except Exception:
+                except Exception as error:
                     data = None
+                    read_error = error
+
+            if read_error is not None:
+                # A raising read is a device failure, not silence. Count it and
+                # stop quickly once the stream is clearly gone. If speech was
+                # already captured, return that audio instead of discarding it
+                # over a failure in the trailing silence.
+                read_failures += 1
+                last_read_error = (f"{type(read_error).__name__}: "
+                                   f"{read_error}")
+                if got_speech:
+                    break
+                if read_failures >= failure_limit:
+                    break
+                time.sleep(0.02)
+                continue
 
             if not data:
                 if got_speech:
@@ -828,6 +874,10 @@ def capture_utterance(
                 time.sleep(0.01)
                 continue
 
+            # Only a successful, non-empty read proves the stream is alive.
+            read_failures = 0
+            last_read_error = ""
+            frames_read += 1
             frame_count += 1
             result = vad.push(data)
             votes = result.votes or votes
@@ -868,9 +918,14 @@ def capture_utterance(
         # the log said "via energy" even though no engine had claimed speech.
         # "none" states the truth and keeps the votes beside it as evidence.
         any_vote = any(votes.values())
+        stream_failed = bool(last_read_error) and read_failures > 0
         return VadResult(False, 0.0, None, sample_rate, sample_width,
-                         engine=("vad" if any_vote else "none"),
-                         level=level, votes=votes)
+                         engine=("error" if stream_failed
+                                 else ("vad" if any_vote else "none")),
+                         level=level, votes=votes,
+                         frames_read=frames_read,
+                         read_failures=read_failures,
+                         stream_error=last_read_error)
 
     payload = bytes(collected)
     decided = [name for name, value in votes.items() if value and name != "energy"]
@@ -885,4 +940,6 @@ def capture_utterance(
         engine_name = "vad"
     return VadResult(True, vad.speech_ratio, payload, sample_rate,
                      sample_width, engine=engine_name, level=level,
-                     votes=votes)
+                     votes=votes, frames_read=frames_read,
+                     read_failures=read_failures,
+                     stream_error=last_read_error)

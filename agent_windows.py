@@ -15,6 +15,7 @@ Used by agent_step28.py for the Phase 2 action set:
 
 import ctypes
 import ctypes.wintypes as wintypes
+import re
 import time
 
 user32 = ctypes.WinDLL("user32", use_last_error=True) if hasattr(ctypes, "WinDLL") else None
@@ -46,6 +47,19 @@ EWX_REBOOT = 0x00000002
 EWX_FORCE = 0x00000004
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+# Windows that can turn typed text into a command. The agent must not send
+# keystrokes to one of these without an explicit confirmation.
+TERMINAL_PROCESSES = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe",
+    "conhost.exe", "openconsole.exe", "bash.exe", "wsl.exe", "ubuntu.exe",
+    "debian.exe", "kali.exe",
+}
+TERMINAL_CLASSES = {
+    "consolewindowclass", "cascadia_hosting_window_class",
+    "windowsterminal", "mintty",
+}
+RUN_DIALOG_CLASS = "#32770"
 
 # Callback signature for EnumWindows. Defined before _configure_api() because
 # the API declarations below need it as an argument type.
@@ -108,6 +122,8 @@ def _configure_api():
          wintypes.BOOL),
         (user32, "GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int),
         (user32, "GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int],
+         ctypes.c_int),
+        (user32, "GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int],
          ctypes.c_int),
         (user32, "EnumWindows", [WINDOWENUMPROC, wintypes.LPARAM], wintypes.BOOL),
         (user32, "SetWindowPos",
@@ -180,6 +196,16 @@ def _window_text(hwnd):
         return ""
 
 
+def _window_class(hwnd):
+    """The Win32 class name of a window, without sending it a message."""
+    try:
+        buffer = ctypes.create_unicode_buffer(256)
+        copied = user32.GetClassNameW(hwnd, buffer, len(buffer))
+        return buffer.value or "" if copied else ""
+    except Exception:
+        return ""
+
+
 def _process_id(hwnd):
     try:
         process_id = wintypes.DWORD()
@@ -232,6 +258,7 @@ def list_windows(visible_only=True, include_titles=True):
                 "title": title,
                 "pid": process_id,
                 "process": _process_name(process_id),
+                "class_name": _window_class(hwnd),
                 "rect": (rect.left, rect.top, rect.right, rect.bottom),
                 "width": rect.right - rect.left,
                 "height": rect.bottom - rect.top,
@@ -259,17 +286,139 @@ def get_foreground_window():
         "hwnd": int(hwnd or 0),
         "title": _window_text(hwnd) if hwnd else "",
         "process": _process_name(process_id),
+        "class_name": _window_class(hwnd) if hwnd else "",
     }
 
 
-def find_window(title_fragment, visible_only=True):
-    """The first window whose title contains title_fragment (case insensitive)."""
-    if not title_fragment:
+def classify_window_risk(title, process, class_name="") -> dict:
+    """
+    Decide whether typing into this window is safe without asking first.
+
+    A terminal or the Run dialog turns text into a command, so it always needs
+    confirmation. So does a window the agent cannot identify: if the foreground
+    application is unknown, assuming the input is harmless is the wrong way to
+    fail.
+    """
+    title_text = str(title or "").strip()
+    process_text = str(process or "").strip().lower()
+    class_text = str(class_name or "").strip().lower()
+
+    terminal = (
+        process_text in TERMINAL_PROCESSES
+        or class_text in TERMINAL_CLASSES
+    )
+    run_dialog = (
+        class_text == RUN_DIALOG_CLASS.lower()
+        and title_text.lower() in ("run", "run...")
+    )
+    identified = bool(title_text or process_text or class_text)
+
+    reasons = []
+    if terminal:
+        reasons.append("terminal window")
+    if run_dialog:
+        reasons.append("Run dialog")
+    if not identified:
+        reasons.append("foreground window could not be identified")
+
+    return {
+        "title": title_text,
+        "process": process_text,
+        "class_name": class_text,
+        "identified": identified,
+        "terminal": terminal,
+        "run_dialog": run_dialog,
+        "requires_confirmation": bool(reasons),
+        "reason": "; ".join(reasons),
+    }
+
+
+def input_target_risk() -> dict:
+    """classify_window_risk() for whatever is in the foreground right now."""
+    foreground = get_foreground_window()
+    risk = classify_window_risk(
+        foreground.get("title"), foreground.get("process"),
+        foreground.get("class_name"))
+    risk.update(foreground)
+    return risk
+
+
+# Browser window titles are the source of the worst false positive here: a
+# tab called "Notepad tricks - Google Chrome" is a browser, not Notepad. The
+# matcher below refuses to let a non-browser name match a browser window.
+BROWSER_TITLE_HINTS = (
+    "google chrome", "microsoft edge", "mozilla firefox", "firefox",
+    "brave", "opera", "vivaldi", "chromium", "safari",
+)
+
+TITLE_SEPARATORS = re.compile(r"\s+[-–—|]\s+|:\s+")
+
+
+def _title_segments(title):
+    """The parts of a window title split on the usual ' - ' / ': ' separators."""
+    parts = TITLE_SEPARATORS.split(str(title or "").strip())
+    return [part.strip().lower() for part in parts if part.strip()]
+
+
+def _looks_like_browser(title) -> bool:
+    lowered = str(title or "").lower()
+    return any(hint in lowered for hint in BROWSER_TITLE_HINTS)
+
+
+def _name_is_browser(needle) -> bool:
+    lowered = str(needle or "").lower()
+    return any(hint in lowered for hint in BROWSER_TITLE_HINTS)
+
+
+def title_matches(title, needle) -> bool:
+    """
+    True when a window title names the requested window, not merely contains it.
+
+    Exact titles always match, because the direct path passes a title it just
+    read from Windows. Otherwise the needle must be a whole title segment or a
+    whole word inside one. A browser tab is excluded for every non-browser
+    needle: "Notepad" must not resolve to "Notepad tricks - Google Chrome".
+    """
+    title_text = str(title or "").strip().lower()
+    needle_text = str(needle or "").strip().lower()
+    if not title_text or not needle_text:
+        return False
+    if title_text == needle_text:
+        return True
+
+    browser_title = _looks_like_browser(title_text)
+    needle_is_browser = _name_is_browser(needle_text)
+    if browser_title and not needle_is_browser:
+        return False
+    if needle_is_browser and not browser_title:
+        return False
+
+    if needle_text in _title_segments(title_text):
+        return True
+
+    return bool(re.search(rf"(?<!\w){re.escape(needle_text)}(?!\w)", title_text))
+
+
+def find_window(title_fragment, visible_only=True, process=None):
+    """
+    The first window that names title_fragment (case insensitive).
+
+    'process' restricts the search to one image name, which is how the app
+    registry confirms a launch when the window title is not predictable. An
+    empty title with a process is valid: it means "any window of this app".
+    """
+    needle = str(title_fragment or "").strip().lower()
+    wanted_process = str(process or "").strip().lower()
+    if not needle and not wanted_process:
         return None
-    needle = str(title_fragment).strip().lower()
 
     for window in list_windows(visible_only=visible_only):
-        if needle in window["title"].lower():
+        actual_process = str(window.get("process") or "").strip().lower()
+        if wanted_process and actual_process != wanted_process:
+            continue
+        if not needle:
+            return window
+        if title_matches(window["title"], needle):
             return window
     return None
 
@@ -284,19 +433,28 @@ def activate_window(handle_or_title):
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
-        # AttachThreadInput makes SetForegroundWindow reliable from a background
-        # thread, which is exactly the agent's situation.
+        # Windows only lets the foreground process change the foreground
+        # window. Attaching to both the current foreground thread and the
+        # target thread is what makes SetForegroundWindow reliable from a
+        # background agent. Attaching only to the target is not enough when
+        # another application owns the foreground lock.
         current = kernel32.GetCurrentThreadId() if kernel32 else 0
+        foreground = user32.GetForegroundWindow()
         target = user32.GetWindowThreadProcessId(hwnd, None)
-        attached = False
-        if current and target and current != target:
-            attached = bool(user32.AttachThreadInput(current, target, True))
+        foreground_thread = (user32.GetWindowThreadProcessId(foreground, None)
+                             if foreground else 0)
+        attached = []
+        for thread in (target, foreground_thread):
+            if (current and thread and current != thread
+                    and thread not in attached
+                    and user32.AttachThreadInput(current, thread, True)):
+                attached.append(thread)
         try:
             user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
         finally:
-            if attached:
-                user32.AttachThreadInput(current, target, False)
+            for thread in attached:
+                user32.AttachThreadInput(current, thread, False)
         return True
     except Exception:
         return False

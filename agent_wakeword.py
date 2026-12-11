@@ -16,8 +16,18 @@ import time
 from typing import Callable, Optional
 
 _DEFAULT_FRAME_MS = 80
-_DEFAULT_RATE = 16000
+# openWakeWord models are trained on 16 kHz audio. This is the only rate the
+# model input is allowed to be labelled with; other source rates are converted,
+# never relabelled.
+_MODEL_RATE = 16000
+MODEL_SAMPLE_RATE = _MODEL_RATE
+_DEFAULT_RATE = _MODEL_RATE
 _DEFAULT_COOLDOWN = 1.5
+# Common hardware rates accepted for conversion. A rate outside this list is
+# refused rather than guessed at: silently mislabelling audio is worse than
+# using the text-wake fallback.
+SUPPORTED_INPUT_RATES = (8000, 11025, 16000, 22050, 32000, 44100, 48000,
+                         88200, 96000, 192000)
 
 _logger = logging.getLogger(__name__)
 _reported_errors = set()
@@ -97,6 +107,229 @@ def _as_int16(frame):
     return None
 
 
+# ---- sample-rate conversion -------------------------------------------------
+
+
+class WakeResampleError(RuntimeError):
+    """The audio cannot be converted reliably; the wake lane must not score it."""
+
+
+def _coerce_rate(value) -> int:
+    try:
+        rate = int(value)
+    except (TypeError, ValueError):
+        raise WakeResampleError(f"invalid sample rate: {value!r}")
+    if rate <= 0:
+        raise WakeResampleError(f"sample rate must be positive: {rate}")
+    return rate
+
+
+def _validate_pcm_format(sample_width, channels):
+    try:
+        width = int(sample_width)
+        count = int(channels)
+    except (TypeError, ValueError):
+        raise WakeResampleError("invalid PCM format")
+    if width not in (1, 2, 3, 4):
+        raise WakeResampleError(f"unsupported sample width: {width}")
+    if count < 1:
+        raise WakeResampleError(f"invalid channel count: {count}")
+    return width, count
+
+
+def _import_audioop():
+    # audioop is stdlib on Python 3.12 and earlier; it is deprecated, so the
+    # NumPy path below exists for a future interpreter without it.
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import audioop
+    return audioop
+
+
+def _resample_with_audioop(data: bytes, sample_width: int, channels: int,
+                           source_rate: int, target_rate: int,
+                           state=None):
+    """One stateful stdlib conversion. Returns (bytes, new_state)."""
+    audioop = _import_audioop()
+    return audioop.ratecv(data, sample_width, channels, source_rate,
+                          target_rate, state)
+
+
+def _resample_with_numpy(data: bytes, sample_width: int, channels: int,
+                         source_rate: int, target_rate: int) -> bytes:
+    """Linear-interpolation fallback when audioop is unavailable."""
+    import numpy as np
+
+    width, count = _validate_pcm_format(sample_width, channels)
+    dtype = {1: np.uint8, 2: np.int16, 3: None, 4: np.int32}.get(width)
+    if dtype is None:
+        raise WakeResampleError(
+            "3-byte samples need audioop, which is unavailable")
+    samples = np.frombuffer(data, dtype=dtype)
+    if width == 1:
+        samples = samples.astype(np.float64) - 128.0
+    else:
+        samples = samples.astype(np.float64)
+    frames = samples.reshape(-1, count)
+    if len(frames) == 0:
+        return b""
+    output_count = int(round(len(frames) * target_rate / source_rate))
+    if output_count <= 0:
+        return b""
+    positions = np.linspace(0, len(frames) - 1, output_count, endpoint=True)
+    lower = np.floor(positions).astype(np.int64)
+    upper = np.minimum(lower + 1, len(frames) - 1)
+    fraction = (positions - lower).reshape(-1, 1)
+    converted = frames[lower] * (1.0 - fraction) + frames[upper] * fraction
+    if width == 1:
+        converted = np.clip(np.round(converted + 128.0), 0, 255).astype(np.uint8)
+    elif width == 2:
+        converted = np.clip(np.round(converted), -32768, 32767).astype(np.int16)
+    else:
+        converted = np.clip(np.round(converted),
+                            -2147483648, 2147483647).astype(np.int32)
+    return converted.tobytes()
+
+
+def resample_audio(data, source_rate, target_rate: int = _MODEL_RATE,
+                   sample_width: int = 2, channels: int = 1) -> bytes:
+    """
+    Convert PCM audio to ``target_rate``, preserving width and channels.
+
+    The returned duration matches the input as closely as an integer sample
+    count allows. Empty audio is empty, not an error. Invalid audio or an
+    unavailable converter raises WakeResampleError so the caller can disable
+    the wake lane instead of feeding the model mislabelled samples.
+    """
+    if data is None:
+        raise WakeResampleError("no audio to resample")
+    try:
+        raw = bytes(data)
+    except Exception as error:
+        raise WakeResampleError(f"audio is not bytes: {error}")
+    if not raw:
+        return b""
+
+    source = _coerce_rate(source_rate)
+    target = _coerce_rate(target_rate)
+    width, count = _validate_pcm_format(sample_width, channels)
+    block = width * count
+    raw = raw[:len(raw) - (len(raw) % block)]
+    if not raw:
+        return b""
+    if source == target:
+        return raw
+
+    expected = (int(round((len(raw) / block) * target / source))
+                * block)
+    converted = None
+    errors = []
+    for converter in (_resample_with_audioop, _resample_with_numpy):
+        try:
+            result = converter(raw, width, count, source, target)
+            if isinstance(result, tuple):
+                result = result[0]
+            converted = result
+            break
+        except Exception as error:
+            errors.append(f"{type(error).__name__}: {error}")
+    if converted is None:
+        raise WakeResampleError(
+            "no reliable resampler is available: " + "; ".join(errors))
+
+    # ratecv works on whole frames and can differ by a sample or two at a
+    # boundary. Normalise to the exact duration the input represents.
+    if len(converted) > expected:
+        converted = converted[:expected]
+    elif len(converted) < expected:
+        converted = converted + b"\x00" * (expected - len(converted))
+    return bytes(converted)
+
+
+class WakeFrameResampler:
+    """
+    Convert source-rate chunks into fixed 80 ms, 16 kHz model frames.
+
+    A small remainder buffer keeps frame duration exact across chunk
+    boundaries. The stateful audioop path avoids clicks at every chunk edge;
+    NumPy is the fallback when audioop is not present.
+    """
+
+    def __init__(self, source_rate, frame_ms: int = _DEFAULT_FRAME_MS,
+                 sample_width: int = 2, channels: int = 1,
+                 target_rate: int = _MODEL_RATE):
+        self.source_rate = _coerce_rate(source_rate)
+        self.target_rate = _coerce_rate(target_rate)
+        if self.source_rate not in SUPPORTED_INPUT_RATES:
+            raise WakeResampleError(
+                f"unsupported microphone sample rate: {self.source_rate} Hz")
+        if self.target_rate != _MODEL_RATE:
+            raise WakeResampleError(
+                f"the wake model expects {_MODEL_RATE} Hz, not "
+                f"{self.target_rate} Hz")
+        self.sample_width, self.channels = _validate_pcm_format(
+            sample_width, channels)
+        self.frame_ms = max(1, int(frame_ms))
+        self.frame_bytes = (
+            int(round(self.target_rate * self.frame_ms / 1000.0))
+            * self.sample_width * self.channels)
+        self._buffer = bytearray()
+        self._state = None
+        self._engine = "auto"
+        self.last_error = ""
+
+    def reset(self) -> None:
+        """Drop buffered audio and converter state before a new stream."""
+        self._buffer.clear()
+        self._state = None
+        self._engine = "auto"
+        self.last_error = ""
+
+    def _convert(self, raw: bytes) -> bytes:
+        if self._engine != "numpy":
+            try:
+                converted, self._state = _resample_with_audioop(
+                    raw, self.sample_width, self.channels,
+                    self.source_rate, self.target_rate, self._state)
+                self._engine = "audioop"
+                return converted
+            except Exception as error:
+                self.last_error = f"{type(error).__name__}: {error}"
+                self._engine = "numpy"
+                self._state = None
+        try:
+            return _resample_with_numpy(
+                raw, self.sample_width, self.channels,
+                self.source_rate, self.target_rate)
+        except Exception as error:
+            raise WakeResampleError(
+                "wake audio could not be resampled: "
+                f"{self.last_error or 'audioop failed'}; "
+                f"{type(error).__name__}: {error}")
+
+    def push(self, data) -> list:
+        """Append source audio and return any complete model frames."""
+        if data is None:
+            return []
+        try:
+            raw = bytes(data)
+        except Exception as error:
+            raise WakeResampleError(f"audio is not bytes: {error}")
+        if not raw:
+            return []
+        block = self.sample_width * self.channels
+        raw = raw[:len(raw) - (len(raw) % block)]
+        if not raw:
+            return []
+        self._buffer.extend(self._convert(raw))
+        frames = []
+        while len(self._buffer) >= self.frame_bytes:
+            frames.append(bytes(self._buffer[:self.frame_bytes]))
+            del self._buffer[:self.frame_bytes]
+        return frames
+
+
 def _resolve_model(model_name: str, model_path: Optional[str],
                    vad_threshold: Optional[float] = None):
     """
@@ -171,6 +404,7 @@ class WakeListener:
         frame_ms: int = _DEFAULT_FRAME_MS,
         frame_provider: Optional[Callable[[], Optional[bytes]]] = None,
         vad_threshold: Optional[float] = None,
+        sample_rate: int = _DEFAULT_RATE,
     ):
         self.model_name = model_name
         self.model_path = model_path
@@ -181,7 +415,16 @@ class WakeListener:
         self.muted_ref = muted_ref or (lambda: False)
         self.device_index = device_index
         self._frame_provider = frame_provider
-        self.frame_ms = frame_ms
+        self.frame_ms = max(1, int(frame_ms))
+        # The source rate is the microphone's real rate. The model rate is
+        # fixed at 16 kHz; source audio is converted, never relabelled.
+        self.input_sample_rate = sample_rate
+        try:
+            self.sample_rate = int(sample_rate)
+        except (TypeError, ValueError):
+            self.sample_rate = 0
+        self.model_sample_rate = _MODEL_RATE
+        self._resampler = None
 
         self._model = None
         self._thread = None
@@ -195,6 +438,17 @@ class WakeListener:
         self.last_error = ""
         # Test seam: tests can inject scores without audio hardware.
         self._inject_scores = None
+
+    def _frames_for_model(self, data) -> list:
+        """Return complete model frames for one source-rate chunk."""
+        if data is None:
+            return []
+        if self.sample_rate == _MODEL_RATE:
+            return [data] if data else []
+        if self._resampler is None:
+            raise WakeResampleError(
+                "the wake lane has no resampler for this microphone rate")
+        return self._resampler.push(data)
 
     def _score_frame(self, frame) -> float:
         if self._inject_scores is not None:
@@ -233,14 +487,15 @@ class WakeListener:
         pa = None
         stream = None
         try:
-            frames_per_buffer = int(_DEFAULT_RATE * self.frame_ms / 1000.0)
+            frames_per_buffer = max(
+                1, int(self.sample_rate * self.frame_ms / 1000.0))
 
             if self._frame_provider is None:
                 pa = pyaudio.PyAudio()
                 stream = pa.open(
                     format=pyaudio.paInt16,
                     channels=1,
-                    rate=_DEFAULT_RATE,
+                    rate=self.sample_rate,
                     input=True,
                     frames_per_buffer=frames_per_buffer,
                     input_device_index=self.device_index,
@@ -268,22 +523,32 @@ class WakeListener:
                         time.sleep(0.05)
                         continue
 
-                score = self._score_frame(data)
-                self._frames_scored += 1
-                now = time.time()
-                with self._lock:
-                    should_trigger = (
-                        score >= self.sensitivity
-                        and now - self._last_trigger >= self.cooldown_seconds
-                    )
-                    if should_trigger:
-                        self._last_trigger = now
+                try:
+                    frames = self._frames_for_model(data)
+                except Exception as error:
+                    self.last_error = (
+                        "wake word audio could not be converted to "
+                        f"{_MODEL_RATE} Hz: {type(error).__name__}: {error}")
+                    _report_once(self.last_error)
+                    break
 
-                if should_trigger:
-                    try:
-                        self.on_wake()
-                    except Exception:
-                        pass
+                for frame in frames:
+                    score = self._score_frame(frame)
+                    self._frames_scored += 1
+                    now = time.time()
+                    with self._lock:
+                        should_trigger = (
+                            score >= self.sensitivity
+                            and now - self._last_trigger >= self.cooldown_seconds
+                        )
+                        if should_trigger:
+                            self._last_trigger = now
+
+                    if should_trigger:
+                        try:
+                            self.on_wake()
+                        except Exception:
+                            pass
 
         except Exception:
             # Hardware or device failure: hotword lane stays unavailable.
@@ -304,6 +569,34 @@ class WakeListener:
 
     def prepare(self) -> bool:
         """Load the wake model without opening a microphone or a thread."""
+        if self.sample_rate not in SUPPORTED_INPUT_RATES:
+            self.last_error = (
+                f"microphone sample rate {self.input_sample_rate!r} Hz is not "
+                f"supported for local wake word; it expects {_MODEL_RATE} Hz "
+                "audio or a known rate that can be converted safely")
+            _report_once(self.last_error)
+            return False
+
+        if self.sample_rate != _MODEL_RATE:
+            try:
+                # Prove the converter works before starting a thread that would
+                # otherwise score silence after a failed conversion.
+                probe_samples = max(
+                    1, int(self.sample_rate * self.frame_ms / 1000.0))
+                resample_audio(b"\x00\x00" * probe_samples, self.sample_rate)
+                self._resampler = WakeFrameResampler(
+                    self.sample_rate, self.frame_ms)
+            except Exception as error:
+                self.last_error = (
+                    f"wake word audio at {self.sample_rate} Hz cannot be "
+                    f"converted reliably to {_MODEL_RATE} Hz: "
+                    f"{type(error).__name__}: {error}")
+                _report_once(self.last_error)
+                self._resampler = None
+                return False
+        else:
+            self._resampler = None
+
         if self._model is not None or self._inject_scores is not None:
             return True
         self._model = _resolve_model(
@@ -317,17 +610,29 @@ class WakeListener:
 
     def score_frame(self, frame) -> float:
         """Score one frame through the real model. Used by --check."""
-        if self._inject_scores is not None:
-            return self._score_frame(frame)
         if not self.prepare():
             return 0.0
-        return self._score_frame(frame)
+        if self._inject_scores is not None:
+            return self._score_frame(frame)
+        try:
+            frames = self._frames_for_model(frame)
+        except Exception as error:
+            self.last_error = (
+                "wake word audio could not be converted to "
+                f"{_MODEL_RATE} Hz: {type(error).__name__}: {error}")
+            _report_once(self.last_error)
+            return 0.0
+        if not frames:
+            return 0.0
+        return max(self._score_frame(item) for item in frames)
 
     def start(self) -> bool:
         if self._started:
             return True
         if not self.prepare():
             return False
+        if self._resampler is not None:
+            self._resampler.reset()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True, name="openwakeword")
         self._thread.start()

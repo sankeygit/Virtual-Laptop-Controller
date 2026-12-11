@@ -131,6 +131,94 @@ register_app("camera", "Camera", "microsoft.windows.camera:", process="WindowsCa
 register_app("mail", "Mail", "mailto:", process="olk.exe")
 register_app("voice recorder", "Sound Recorder", "ms-audio:", process="SoundRecorder.exe")
 
+# The applications people ask for by name every day. Every target here is
+# either a Windows App Paths executable or a registered URI scheme, so it
+# resolves without hard-coding a per-machine install directory.
+register_app("spotify", "Spotify", "spotify:", window="Spotify",
+             process="Spotify.exe")
+register_app("chrome", "Google Chrome", "chrome.exe",
+             window="Google Chrome", process="chrome.exe")
+register_app("google chrome", "Google Chrome", "chrome.exe",
+             window="Google Chrome", process="chrome.exe")
+register_app("edge", "Microsoft Edge", "msedge.exe",
+             window="Microsoft Edge", process="msedge.exe")
+register_app("microsoft edge", "Microsoft Edge", "msedge.exe",
+             window="Microsoft Edge", process="msedge.exe")
+register_app("firefox", "Firefox", "firefox.exe",
+             window="Mozilla Firefox", process="firefox.exe")
+register_app("brave", "Brave", "brave.exe",
+             window="Brave", process="brave.exe")
+register_app("opera", "Opera", "opera.exe",
+             window="Opera", process="opera.exe")
+register_app("vivaldi", "Vivaldi", "vivaldi.exe",
+             window="Vivaldi", process="vivaldi.exe")
+register_app("word", "Microsoft Word", "winword.exe",
+             window="Word", process="WINWORD.EXE")
+register_app("microsoft word", "Microsoft Word", "winword.exe",
+             window="Word", process="WINWORD.EXE")
+register_app("excel", "Microsoft Excel", "excel.exe",
+             window="Excel", process="EXCEL.EXE")
+register_app("microsoft excel", "Microsoft Excel", "excel.exe",
+             window="Excel", process="EXCEL.EXE")
+register_app("powerpoint", "Microsoft PowerPoint", "powerpnt.exe",
+             window="PowerPoint", process="POWERPNT.EXE")
+register_app("microsoft powerpoint", "Microsoft PowerPoint", "powerpnt.exe",
+             window="PowerPoint", process="POWERPNT.EXE")
+register_app("teams", "Microsoft Teams", "ms-teams:",
+             window="Microsoft Teams", process="ms-teams.exe")
+register_app("microsoft teams", "Microsoft Teams", "ms-teams:",
+             window="Microsoft Teams", process="ms-teams.exe")
+register_app("vscode", "Visual Studio Code", "code.exe",
+             window="Visual Studio Code", process="Code.exe")
+register_app("vs code", "Visual Studio Code", "code.exe",
+             window="Visual Studio Code", process="Code.exe")
+register_app("visual studio code", "Visual Studio Code", "code.exe",
+             window="Visual Studio Code", process="Code.exe")
+register_app("outlook", "Outlook", "outlook.exe",
+             window="Outlook", process="OUTLOOK.EXE")
+register_app("onenote", "OneNote", "onenote.exe",
+             window="OneNote", process="ONENOTE.EXE")
+register_app("discord", "Discord", "discord:", window="Discord",
+             process="Discord.exe")
+register_app("slack", "Slack", "slack:", window="Slack",
+             process="slack.exe")
+register_app("zoom", "Zoom", "zoommtg:", window="Zoom",
+             process="Zoom.exe")
+register_app("telegram", "Telegram", "tg:", window="Telegram",
+             process="Telegram.exe")
+register_app("whatsapp", "WhatsApp", "whatsapp:", window="WhatsApp",
+             process="WhatsApp.exe")
+register_app("steam", "Steam", "steam:", window="Steam",
+             process="steam.exe")
+register_app("vlc", "VLC media player", "vlc.exe",
+             window="VLC media player", process="vlc.exe")
+register_app("7-zip", "7-Zip", "7zFM.exe", window="7-Zip",
+             process="7zFM.exe")
+register_app("winrar", "WinRAR", "winrar.exe", window="WinRAR",
+             process="WinRAR.exe")
+register_app("sticky notes", "Sticky Notes", "ms-sticky-notes:",
+             process="Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App")
+register_app("xbox", "Xbox", "xbox:", window="Xbox",
+             process="XboxPcApp.exe")
+register_app("media player", "Media Player", "mswindowsmusic:",
+             process="Microsoft.Media.Player.exe")
+register_app("movies and tv", "Movies & TV", "mswindowsvideo:",
+             process="Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo")
+register_app("weather", "Weather", "msnweather:",
+             process="Microsoft.BingWeather_8wekyb3d8bbwe!App")
+register_app("news", "News", "msnnews:",
+             process="Microsoft.BingNews_8wekyb3d8bbwe!App")
+register_app("maps", "Maps", "bingmaps:",
+             process="Microsoft.WindowsMaps_8wekyb3d8bbwe!App")
+register_app("phone link", "Phone Link", "ms-phone:",
+             process="PhoneExperienceHost.exe")
+register_app("magnifier", "Magnifier", "magnify.exe",
+             window="Magnifier", process="Magnify.exe")
+register_app("on-screen keyboard", "On-Screen Keyboard", "osk.exe",
+             window="On-Screen Keyboard", process="osk.exe")
+register_app("narrator", "Narrator", "narrator.exe",
+             window="Narrator", process="Narrator.exe")
+
 
 # Spoken aliases -> registry key. Whisper transcribes what it hears, and people
 # say "calc" for calculator, "folder" for explorer, "not pad" for notepad.
@@ -141,6 +229,9 @@ SPOKEN_ALIASES: Dict[str, str] = {
     "calculator app": "calculator",
     "the calculator": "calculator",
     "not pad": "notepad",
+    "note pad": "notepad",
+    "notebook": "notepad",
+    "note book": "notepad",
     "notepad app": "notepad",
     "text editor": "notepad",
     "folder": "explorer",
@@ -165,6 +256,39 @@ SPOKEN_ALIASES: Dict[str, str] = {
     "microsoft store": "store",
     "camera app": "camera",
     "sound recorder": "voice recorder",
+    "spotify app": "spotify",
+    "music streaming": "spotify",
+    "chrome browser": "chrome",
+    "google browser": "chrome",
+    "edge browser": "edge",
+    "microsoft browser": "edge",
+    "firefox browser": "firefox",
+    "mozilla firefox": "firefox",
+    "ms word": "word",
+    "word app": "word",
+    "ms excel": "excel",
+    "excel app": "excel",
+    "power point": "powerpoint",
+    "ms powerpoint": "powerpoint",
+    "powerpoint app": "powerpoint",
+    "ms teams": "teams",
+    "teams app": "teams",
+    "vs code": "vscode",
+    "code editor": "vscode",
+    "visual studio": "vscode",
+    "discord app": "discord",
+    "slack app": "slack",
+    "zoom app": "zoom",
+    "zoom meeting": "zoom",
+    "telegram app": "telegram",
+    "whatsapp app": "whatsapp",
+    "steam app": "steam",
+    "vlc player": "vlc",
+    "media player app": "media player",
+    "movies and tv app": "movies and tv",
+    "sticky notes app": "sticky notes",
+    "phone link app": "phone link",
+    "on screen keyboard": "on-screen keyboard",
 }
 
 
@@ -248,13 +372,14 @@ def list_apps() -> List[str]:
     return sorted(seen)
 
 
-def _window_visible(window_fragment: str) -> bool:
-    """True when a window whose title contains the fragment is on screen."""
-    if not window_fragment:
+def _window_visible(window_fragment: str, process: str = "") -> bool:
+    """True when a window belonging to the app is on screen."""
+    if not window_fragment and not process:
         return False
     try:
         import agent_windows
-        return agent_windows.find_window(window_fragment) is not None
+        return agent_windows.find_window(window_fragment,
+                                         process=process or None) is not None
     except Exception:
         return False
 
@@ -301,7 +426,7 @@ def app_is_running(entry: AppEntry, deep: bool = True) -> bool:
     window check usually gives for free, so a polling caller passes deep=False
     for the cheap passes and deep=True only when it will pay the cost.
     """
-    if _window_visible(entry.window):
+    if _window_visible(entry.window, entry.process):
         return True
     if not deep:
         return False
@@ -360,18 +485,19 @@ def launch_and_confirm(entry: AppEntry, timeout: float = LAUNCH_CONFIRM_TIMEOUT
     """
     started = time.time()
 
-    if not launch(entry):
-        return {"ok": False, "reason": "the launch command was refused",
-                "elapsed": time.time() - started, "verified_by": ""}
-
-    # Checked before waiting: an application that was already open satisfies
+    # Checked before launching: an application that is already open satisfies
     # the check immediately, and re-launching one is a user-visible side
-    # effect that the fast path should not cause. Deep, because this runs once
-    # and the answer is worth the cost.
+    # effect that the fast path should not cause. This used to run after
+    # launch(), which made the comment below describe the opposite of what the
+    # code did: the app had already been started again by the time it looked.
     if app_is_running(entry, deep=True):
         return {"ok": True, "reason": "already running",
                 "elapsed": time.time() - started,
                 "verified_by": _verification_label(entry)}
+
+    if not launch(entry):
+        return {"ok": False, "reason": "the launch command was refused",
+                "elapsed": time.time() - started, "verified_by": ""}
 
     # Polling. The window check runs on every pass because it is free. The
     # process check is expensive, so it runs on the first pass, then every

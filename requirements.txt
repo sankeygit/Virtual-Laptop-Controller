@@ -39,6 +39,14 @@ groq==1.7.0
 # cloud key, and they do not need this either.
 pywin32==312
 
+# Optional Windows UI Automation adapter. With these installed, the model can
+# address controls by name or automation id instead of guessing coordinates.
+# Without them the six UIA actions are simply not registered, and the Phase 1/2
+# agent starts and passes its self-test unchanged. Verified on Windows 11 /
+# Python 3.12.10. run_doctor() reports whether this lane is available.
+uiautomation==2.0.29
+comtypes==1.4.17
+
 # Microphone frames for the voice activity detector. numpy is only an
 # accelerator -- agent_vad falls back to pure Python without it -- but it turns
 # the level gate from 133 us into 44 us per frame, and the gate runs on every

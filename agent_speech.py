@@ -38,6 +38,23 @@ except Exception:
     _HAVE_SAPI = False
 
 
+def sapi_rate(words_per_minute: int) -> int:
+    """
+    Map words per minute to the SAPI -10..10 rate scale.
+
+    SAPI's neutral rate is 0, which is roughly 175 wpm on the usual Windows
+    voice, and one step is about 25 wpm. The old expression was
+    ``rate - 175 // 10``; floor division binds before subtraction, so the
+    default 175 became 158 and then clamped to 10. Every utterance ran at the
+    maximum rate instead of normal speed.
+    """
+    try:
+        wpm = int(words_per_minute)
+    except (TypeError, ValueError):
+        wpm = 175
+    return max(-10, min(10, int(round((wpm - 175) / 25.0))))
+
+
 class _Speaker:
     """A SAPI voice. Created lazily, on the thread that talks, never shared."""
 
@@ -58,7 +75,7 @@ class _Speaker:
         # Volume is the SAPI 0-100 scale. Setting it before choosing a voice
         # avoids a brief blast of default volume on some builds.
         voice.Volume = max(0, min(100, self.volume))
-        voice.Rate = max(-10, min(10, self.rate - 175 // 10))
+        voice.Rate = sapi_rate(self.rate)
 
         try:
             tokens = voice.GetVoices()
@@ -109,9 +126,32 @@ class Speaker:
         self._current_lock = threading.Lock()
         self._current: Optional[str] = None
 
+        # Outstanding = queued plus playing. say() counts an utterance before
+        # it becomes visible to the worker, and every path that finishes or
+        # drops one counts it out again. A bounded drain can therefore not
+        # return early just because the worker has not dequeued it yet.
+        self._idle = threading.Condition()
+        self._outstanding = 0
+
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="speech")
         self._thread.start()
+
+    def _settle(self) -> None:
+        """Mark one queued or playing utterance as no longer outstanding."""
+        with self._idle:
+            if self._outstanding > 0:
+                self._outstanding -= 1
+            self._idle.notify_all()
+
+    def _drop_pending(self) -> bool:
+        """Drop one not-yet-spoken item, or return False when none is queued."""
+        try:
+            self._queue.get_nowait()
+        except queue.Empty:
+            return False
+        self._settle()
+        return True
 
     # -- public API ----------------------------------------------------------
 
@@ -130,28 +170,54 @@ class Speaker:
         # Purge anything not yet spoken, so a stale line cannot follow a fresh
         # one. Done without blocking if the queue is occupied.
         self._speaker.stop()
+        # Count the new item before the worker can see it. If the queue is
+        # full, the replaced item is settled as well, so a bounded drain never
+        # waits for speech that will never happen.
+        with self._idle:
+            self._outstanding += 1
         try:
             self._queue.put_nowait(text)
         except queue.Full:
+            self._drop_pending()
             try:
-                self._queue.get_nowait()
                 self._queue.put_nowait(text)
-            except queue.Empty:
-                pass
+            except queue.Full:
+                self._settle()
 
     def shut_up(self) -> None:
         """Stop immediately and forget anything pending."""
         self._speaker.stop()
         self._current = None
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
+        while self._drop_pending():
+            pass
 
     @property
     def is_speaking(self) -> bool:
         return self._current is not None
+
+    def wait_until_idle(self, timeout: float) -> bool:
+        """
+        Wait until nothing is queued or playing, at most ``timeout`` seconds.
+
+        Returns True when the speaker is idle and False when the bound expired.
+        This exists for callers that must not start a clock while their prompt
+        is still holding the listening lock. It deliberately waits on the
+        outstanding count rather than ``is_speaking``: the latter is false in
+        the gap between ``say()`` returning and the worker dequeuing the item,
+        which is exactly when an early return would be wrong.
+        """
+        try:
+            remaining = max(0.0, float(timeout))
+        except (TypeError, ValueError):
+            remaining = 0.0
+        deadline = time.monotonic() + remaining
+        with self._idle:
+            while self._outstanding:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._idle.wait(left)
+            return True
 
     # -- worker --------------------------------------------------------------
 
@@ -180,6 +246,7 @@ class Speaker:
             finally:
                 with self._current_lock:
                     self._current = None
+                self._settle()
 
     def stop(self) -> None:
         self._stopped = True

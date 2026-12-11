@@ -51,7 +51,6 @@ import json
 import math
 import os
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -105,6 +104,18 @@ MAX_SAME_SCREEN_REPEATS = 3        # same screen seen again -> loop
 MAX_ALTERNATION_LENGTH = 2         # A-B-A-B cycling -> loop
 MAX_COMPLETION_DOUBTS = 2          # refusals to trust an unproven DONE
 MAX_UNCORROBORATED_SUCCESSES = 2   # claimed successes the screen refused to back
+MAX_CONSECUTIVE_UNKNOWNS = max(
+    1, int(os.environ.get("QWEN_AGENT_MAX_UNKNOWNS", "3")))
+UNKNOWN_RECHECK_DELAY_SECONDS = 0.5
+
+# Parameter bounds. UIA has its own tighter limits in agent_uia.py; these stop
+# a model from sending an unbounded blob through any action.
+MAX_ACTION_TEXT_LENGTH = 4000
+MAX_ACTION_PARAM_LENGTH = 4096
+
+# Actions that send input to whatever window happens to be in the foreground.
+# A terminal or the Run dialog must be confirmed before any of these run.
+INPUT_ACTIONS = {"TYPE", "PRESS", "HOTKEY", "PASTE"}
 
 # Phase 3 timeouts. Nothing may block the agent forever.
 TASK_TIMEOUT_SECONDS = int(os.environ.get("QWEN_AGENT_TASK_TIMEOUT", "600"))
@@ -114,6 +125,9 @@ RECOVERY_TIMEOUT_SECONDS = 60.0    # soft budget for one recovery decision call
 ACTION_TIMEOUT_SECONDS = 30.0      # soft budget for one executor call
 LAUNCH_SETTLE_SECONDS = 2.5       # extra patience for app launch / navigation
 SCREEN_CAPTURE_ATTEMPTS = 3        # retries when a screenshot fails
+BLACK_FRAME_MAX_LEVEL = 8          # a frame with no brighter pixel is unusable
+MAX_CONSECUTIVE_SCREEN_FAILURES = max(
+    1, int(os.environ.get("QWEN_AGENT_MAX_SCREEN_FAILURES", "5")))
 
 # Direct fast path. When on, a small set of unambiguous commands ("open
 # calculator") are performed without planning and without a vision call, then
@@ -136,6 +150,10 @@ TTS_ENABLED = os.environ.get("QWEN_AGENT_TTS", "on").lower() in (
 TTS_RATE = int(os.environ.get("QWEN_AGENT_TTS_RATE", "175"))
 TTS_VOLUME = int(os.environ.get("QWEN_AGENT_TTS_VOLUME", "100"))
 TTS_VOICE_INDEX = int(os.environ.get("QWEN_AGENT_TTS_VOICE", "0"))
+# Used by --check when speech is disabled. The default is on, so "off by
+# default" was factually wrong and made the diagnostic harder to trust.
+TTS_DISABLED_HINT = ("off by configuration; set QWEN_AGENT_TTS=1 "
+                     "to let the agent speak")
 
 # Command handling. Repeating a command while the same task is still running
 # used to cancel it; the duplicate window makes that repeat harmless, and the
@@ -169,6 +187,14 @@ USER_PROFILE_PATH = (os.environ.get("QWEN_AGENT_PROFILE")
 # entirely by voice.
 CONFIRMATION_TIMEOUT_SECONDS = float(
     os.environ.get("QWEN_AGENT_CONFIRM_TIMEOUT", "15"))
+
+# How long the spoken confirmation prompt may hold the answer window before
+# the clock starts anyway. The voice listener shares the speaker's lock, so it
+# cannot capture while the prompt is playing; starting the timeout immediately
+# spends part of the user's answer window on audio they cannot talk over.
+# Bounded so a wedged TTS device cannot hold the confirmation forever.
+CONFIRMATION_PROMPT_MAX_WAIT_SECONDS = max(
+    0.0, min(60.0, float(os.environ.get("QWEN_AGENT_CONFIRM_PROMPT_WAIT", "30"))))
 
 # ---- speech ----------------------------------------------------------------
 #
@@ -234,6 +260,21 @@ def _play_wake_chime() -> None:
         winsound.Beep(1320, 90)
     except Exception:
         pass
+
+
+def _announce_wake() -> None:
+    """
+    Acknowledge a wake without taking the microphone away from the command.
+
+    The chime is the local response. Speaking "Yes?" here used to hold the
+    speaker's listening lock for about a second, and the listener cannot
+    capture while that lock is held, so a command said immediately after the
+    wake word was lost. The wake word itself is the acknowledgement; the
+    microphone must be free for what follows.
+    """
+    _play_wake_chime()
+    print("\nWAKE MODE: AWAKE")
+
 
 def shut_up() -> None:
     """Stop any speech immediately. Used when a new command interrupts."""
@@ -602,19 +643,58 @@ def resolve_capture_device():
 
 
 def capture_device_name(index):
-    """Best-effort human name for a PyAudio input index."""
-    if index is None:
-        return "system default"
+    """
+    Best-effort human name for a PyAudio input index.
+
+    ``None`` means "whatever Windows considers the default". Reporting the
+    literal words "system default" hid which endpoint was actually opened, so
+    the default is resolved through PyAudio and named. If PyAudio cannot answer,
+    the old label remains as an honest fallback.
+    """
     try:
         import pyaudio
         audio = pyaudio.PyAudio()
         try:
-            return str(audio.get_device_info_by_index(int(index)).get(
-                "name", index))
+            if index is None:
+                info = audio.get_default_input_device_info()
+            else:
+                info = audio.get_device_info_by_index(int(index))
+            name = str(info.get("name", "")).strip()
+            if name:
+                return name
         finally:
             audio.terminate()
     except Exception:
-        return str(index)
+        pass
+    return "system default" if index is None else str(index)
+
+
+def detected_capture_sample_rate(source, fallback=None):
+    """
+    The rate the open microphone stream is actually running at.
+
+    SpeechRecognition's ``SAMPLE_RATE`` is the rate that was *requested*. The
+    PyAudio stream records the rate it was opened with, and a host API may
+    adjust it. Using the requested rate to size wake frames or label captured
+    audio would silently mislabel the samples, so prefer the stream's own
+    value and fall back only when it cannot be read.
+    """
+    stream = getattr(source, "stream", None)
+    candidates = (
+        getattr(getattr(stream, "pyaudio_stream", None), "_rate", None),
+        getattr(stream, "SAMPLE_RATE", None),
+        getattr(source, "SAMPLE_RATE", None),
+        fallback,
+        QWEN_AGENT_CAPTURE_RATE,
+    )
+    for candidate in candidates:
+        try:
+            value = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        if 0 < value <= 192000:
+            return value
+    return int(QWEN_AGENT_CAPTURE_RATE)
 
 QWEN_AGENT_VAD_ENGINE = os.environ.get(
     "QWEN_AGENT_VAD_ENGINE", "auto").strip().lower()
@@ -667,6 +747,210 @@ QWEN_AGENT_CAPTURE_MAX_SECONDS = float(
 # answered instead. Whisper wants 16 kHz anyway.
 QWEN_AGENT_CAPTURE_RATE = int(
     os.environ.get("QWEN_AGENT_CAPTURE_RATE", "16000"))
+
+# Microphone recovery. A dead stream used to end the listener permanently:
+# voice_listener caught the error, logged it once and returned, while the main
+# loop waited forever for a command that could no longer arrive. The supervisor
+# reopens the device with capped backoff, and gives up only after a bounded
+# number of consecutive failures so an unplugged microphone cannot spin.
+MIC_RECOVERY_MAX_ATTEMPTS = max(
+    1, int(os.environ.get("QWEN_AGENT_MIC_RETRIES", "5")))
+# A session that stayed alive this long is healthy; its failures no longer
+# count against the retry budget.
+MIC_RECOVERY_STABLE_SECONDS = float(
+    os.environ.get("QWEN_AGENT_MIC_STABLE_SECONDS", "60"))
+MIC_RECOVERY_BACKOFF_SECONDS = float(
+    os.environ.get("QWEN_AGENT_MIC_BACKOFF", "2"))
+MIC_RECOVERY_BACKOFF_MAX_SECONDS = float(
+    os.environ.get("QWEN_AGENT_MIC_BACKOFF_MAX", "15"))
+# Consecutive read/device errors inside one session before the stream is
+# assumed dead. Without this the inner loop caught every exception, slept two
+# seconds and read the same dead stream forever. Transcription-service errors
+# deliberately do not use this budget: a cloud outage is not a dead device.
+MIC_STREAM_ERROR_LIMIT = max(
+    1, int(os.environ.get("QWEN_AGENT_MIC_ERROR_LIMIT", "5")))
+# A transcription service that is down is retried on its own capped backoff.
+# It must never exhaust the microphone recovery budget or reopen the device.
+TRANSCRIPTION_RETRY_MAX_SECONDS = max(
+    0.1, float(os.environ.get(
+        "QWEN_AGENT_TRANSCRIPTION_BACKOFF_MAX", "30")))
+
+
+class MicrophoneStreamLost(RuntimeError):
+    """The stream is not recovering; the supervisor must reopen the device."""
+
+
+# ---- listener health --------------------------------------------------------
+#
+# A failed listener used to be invisible: the thread ended, the main loop kept
+# waiting, and the prompt still looked healthy. This state is the shared truth
+# the supervisor, the main loop and the hotkeys read. It is deliberately small
+# and lock-protected; no audio or device handle is stored here.
+_listener_health_lock = threading.Lock()
+_listener_health = {
+    "status": "STARTING",
+    "detail": "the voice listener has not opened the microphone yet",
+    "consecutive_failures": 0,
+    "attempts": 0,
+    "updated_at": 0.0,
+}
+
+
+def listener_health_snapshot() -> Dict[str, Any]:
+    """A copy of the current listener health, safe to read from any thread."""
+    with _listener_health_lock:
+        return dict(_listener_health)
+
+
+def set_listener_health(status, detail="", consecutive_failures=None,
+                        attempts=None, log=True):
+    """
+    Record listener health and report status changes clearly.
+
+    ``DEGRADED`` means a failure happened and the supervisor is reopening the
+    device. ``UNHEALTHY`` means the recovery budget is exhausted and no voice
+    command can be heard until the agent is restarted.
+    """
+    status = str(status or "UNKNOWN").upper()
+    with _listener_health_lock:
+        previous = _listener_health["status"]
+        _listener_health["status"] = status
+        _listener_health["detail"] = str(detail or "")
+        _listener_health["updated_at"] = time.time()
+        if consecutive_failures is not None:
+            _listener_health["consecutive_failures"] = max(
+                0, int(consecutive_failures))
+        if attempts is not None:
+            _listener_health["attempts"] = max(0, int(attempts))
+        snapshot = dict(_listener_health)
+    if log and status != previous:
+        message = f"Listener health: {status}"
+        if snapshot["detail"]:
+            message += f" ({snapshot['detail']})"
+        log_event("VOICE", message)
+    return snapshot
+
+
+def mark_listener_healthy(detail="microphone audio is flowing"):
+    """Return health to LISTENING after a successful capture or read."""
+    if listener_health_snapshot()["status"] != "LISTENING":
+        return set_listener_health("LISTENING", detail,
+                                   consecutive_failures=0)
+    with _listener_health_lock:
+        _listener_health["consecutive_failures"] = 0
+        if detail:
+            _listener_health["detail"] = str(detail)
+        _listener_health["updated_at"] = time.time()
+    return listener_health_snapshot()
+
+
+def listener_is_unhealthy() -> bool:
+    return listener_health_snapshot()["status"] == "UNHEALTHY"
+
+
+def listener_accepts_commands() -> bool:
+    """False once the listener has given up; queued work must not run then."""
+    return not listener_is_unhealthy()
+
+
+def mic_retry_delay(attempt: int) -> float:
+    """Capped exponential backoff between microphone reopen attempts."""
+    base = max(0.1, float(MIC_RECOVERY_BACKOFF_SECONDS))
+    exponent = max(0, int(attempt) - 1)
+    try:
+        delay = base * (2 ** exponent)
+    except OverflowError:
+        delay = MIC_RECOVERY_BACKOFF_MAX_SECONDS
+    return min(float(MIC_RECOVERY_BACKOFF_MAX_SECONDS), delay)
+
+
+def transcription_retry_delay(consecutive_errors: int) -> float:
+    """Capped backoff for a transcription service that is not answering."""
+    return min(TRANSCRIPTION_RETRY_MAX_SECONDS,
+               2.0 * max(1, int(consecutive_errors)))
+
+
+def next_stream_failure_count(consecutive_errors: int,
+                              limit: int = None,
+                              failures: int = 1) -> int:
+    """
+    Count microphone failures, or raise when the stream looks dead.
+
+    Returning a count is the normal case: a dropped read is retried. Raising
+    is the important case, because catching forever turned a dead device into
+    an infinite loop. Transcription-service errors have their own counter and
+    never reach this function.
+
+    ``failures`` lets a VAD capture report several consecutive read failures as
+    one batch, so the session counter stays an accurate count of consecutive
+    failures rather than a count of failed capture attempts.
+    """
+    limit = MIC_STREAM_ERROR_LIMIT if limit is None else max(1, int(limit))
+    step = max(1, int(failures))
+    count = max(0, int(consecutive_errors)) + step
+    if count >= limit:
+        raise MicrophoneStreamLost(
+            f"the microphone stream failed {count} times in a row")
+    return count
+
+
+def supervise_voice_listener(session, should_stop=None, sleep=None, clock=None,
+                             max_attempts=None, stable_seconds=None,
+                             on_give_up=None, on_failure=None) -> bool:
+    """
+    Keep a microphone session alive across device failures.
+
+    ``session`` is called repeatedly. A clean return means the session ended
+    deliberately (shutdown), so the supervisor stops. An exception means the
+    device died; the session is reopened with capped backoff, and the retry
+    budget is reset after a session that ran long enough to be healthy.
+
+    Returns True when the listener ended deliberately, False when the retry
+    budget was exhausted. The seams exist so this can be tested without a
+    microphone. ``on_failure`` receives (detail, attempt, max_attempts) so the
+    caller can publish a degraded health state before the next reopen.
+    """
+    should_stop = should_stop or shutdown_event.is_set
+    sleep = sleep or shutdown_event.wait
+    clock = clock or time.time
+    max_attempts = (MIC_RECOVERY_MAX_ATTEMPTS if max_attempts is None
+                    else max(1, int(max_attempts)))
+    stable_seconds = (MIC_RECOVERY_STABLE_SECONDS if stable_seconds is None
+                      else max(0.0, float(stable_seconds)))
+    on_give_up = on_give_up or (lambda detail: None)
+    on_failure = on_failure or (
+        lambda detail, attempt, attempts: None)
+
+    attempt = 0
+    while not should_stop():
+        started_at = clock()
+        try:
+            session()
+            return True
+        except Exception as error:
+            detail = f"{type(error).__name__}: {error}".strip()
+            if should_stop():
+                return True
+
+            if clock() - started_at >= stable_seconds:
+                attempt = 0
+            attempt += 1
+            log_event("VOICE", f"Microphone session failed "
+                                f"({attempt}/{max_attempts}): {redact(detail)}")
+            print("Microphone error:", detail)
+            on_failure(detail, attempt, max_attempts)
+
+            if attempt >= max_attempts:
+                log_event("VOICE", "Microphone could not be reopened after "
+                                    f"{attempt} attempts. The voice listener "
+                                    "is stopping.")
+                on_give_up(detail)
+                return False
+
+            if sleep(mic_retry_delay(attempt)):
+                return True
+    return True
+
 
 # Set by voice_listener() once the room has actually been measured. Kept at
 # module level so run_doctor can report it without opening a microphone.
@@ -741,8 +1025,14 @@ TASK_LOG_DIR = os.path.join(LOG_DIR, "tasks")
 REDACTION_RULES = (
     re.compile(r"AIza[0-9A-Za-z\-_]{10,}"),
     re.compile(r"gsk_[A-Za-z0-9]{10,}"),
-    re.compile(r"(?i)\b(api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*\S+"),
+    re.compile(
+        r"(?i)\b(api[_-]?key|token|password|secret|authorization)\b\s*"
+        r"(?:is|are|[:=])\s*[^\n]+"),
 )
+
+# A voice command may dictate the exact text to type or paste. Those words are
+# redacted from command logs; the action still receives the original command.
+COMMAND_INPUT_REDACTION = re.compile(r"(?i)\b(type|paste)\b(\s+)(.+)$")
 
 
 def redact(text):
@@ -751,6 +1041,26 @@ def redact(text):
     for rule in REDACTION_RULES:
         text = rule.sub("[REDACTED]", text)
     return text
+
+
+def redact_command(text):
+    """
+    A command safe to log: secrets and dictated TYPE/PASTE payloads removed.
+
+    The command itself is never changed, only the copy that reaches a log.
+    """
+    text = redact(text)
+    return COMMAND_INPUT_REDACTION.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}<redacted>", text)
+
+
+ACTION_PAYLOAD_LINE = re.compile(r"(?im)(\bTEXT\s*:\s*)(.+?)\s*$")
+
+
+def redact_action_payload(text):
+    """Hide a model answer's TEXT parameter while keeping the action shape."""
+    return ACTION_PAYLOAD_LINE.sub(
+        lambda match: f"{match.group(1)}[REDACTED]", str(text))
 
 
 def init_logging():
@@ -814,7 +1124,8 @@ def start_task_log(command):
     try:
         os.makedirs(TASK_LOG_DIR, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        slug = re.sub(r"[^A-Za-z0-9]+", "_", str(command))[:40].strip("_") or "task"
+        slug = re.sub(r"[^A-Za-z0-9]+", "_",
+                      redact_command(command))[:40].strip("_") or "task"
         with _log_lock:
             _task_log_file = open(
                 os.path.join(TASK_LOG_DIR, f"{stamp}_{slug}.log"),
@@ -1250,6 +1561,7 @@ def validate_planned_action(value) -> Optional[Dict[str, Any]]:
 
     declared = {name for name, _ in (spec.params or ())}
     optional = set(spec.optional or ())
+    kinds = {name: kind for name, kind in (spec.params or ())}
 
     cleaned: Dict[str, Any] = {}
     for name in declared:
@@ -1261,7 +1573,18 @@ def validate_planned_action(value) -> Optional[Dict[str, Any]]:
         if not text and name not in optional:
             return None
         if text:
+            # Bounds are checked here too. The planner's values are carried as
+            # text so existing plans keep their shape, but an out-of-range
+            # value must never reach an executor.
+            try:
+                _coerce_param_value(name, kinds.get(name, "str"), text,
+                                    strict=True)
+            except ValueError:
+                return None
             cleaned[name] = text
+
+    if _one_of_problem(spec, cleaned):
+        return None
 
     return {"name": raw_name, "params": cleaned}
 
@@ -1979,83 +2302,46 @@ def open_control_panel():
 
 
 def zoom_in():
-    hotkey("ctrl", "+")
+    import agent_browser
+    return agent_browser.zoom_in()
 
 
 def zoom_out():
-    hotkey("ctrl", "-")
+    import agent_browser
+    return agent_browser.zoom_out()
 
 
 def zoom_reset():
-    hotkey("ctrl", "0")
+    import agent_browser
+    return agent_browser.zoom_reset()
 
 
 def page_top():
-    hotkey("ctrl", "home")
+    import agent_browser
+    return agent_browser.page_top()
 
 
 def page_bottom():
-    hotkey("ctrl", "end")
+    import agent_browser
+    return agent_browser.page_bottom()
 
 
 def browser_search(query):
-    hotkey("ctrl", "l")
-    type_text(query)
-    press_key("enter")
+    import agent_browser
+    return agent_browser.search_in_browser(query)
 
 
 # ============================================================
 # 7. WINDOWS ACTIONS
 # ============================================================
 
-def open_app(app_name):
-    """Open a Windows application by name, using direct launch then Windows Search."""
-    app_name = str(app_name).strip()
-    if not app_name:
-        return False
+def _windows_search_launch(app_name):
+    """
+    Ask Windows Search to open a name the registry does not know.
 
-    # The alias table lives in agent_apps so the fast path and the OPEN_APP
-    # action can never disagree about what "calculator" means. Previously this
-    # function carried its own private copy, which is exactly the kind of
-    # duplication that has the two paths drift apart.
-    entry = None
-    try:
-        import agent_apps
-        entry = agent_apps.lookup_app(app_name)
-    except Exception:
-        entry = None
-
-    target = entry.target if entry is not None else app_name
-
-    try:
-        print(f"Opening application: {target}")
-        if target.startswith("ms-settings:") or target.endswith(":"):
-            os.startfile(target)
-        else:
-            result = subprocess.run(
-                ["cmd", "/c", "start", "", target],
-                shell=False,
-                # DEVNULL, not a captured pipe. 'cmd /c start' passes its own
-                # standard handles to the program it launches, and a GUI
-                # program holds them for its whole lifetime, so a pipe never
-                # reaches EOF. Python would then wait to read a pipe that only
-                # closes when the application exits, the timeout would fire,
-                # and a launch that worked would be reported as a failure --
-                # which is exactly what happened, and is why this silently fell
-                # through to the much slower Windows Search path below.
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(f"start command returned {result.returncode}")
-        return True
-    except Exception as e:
-        print(f"Direct launch failed for '{app_name}': {e}")
-
-    # Universal fallback: Windows Search can find installed apps by their
-    # display name even when we do not know the executable name.
+    Returns True when the keystrokes were sent. That is not proof an app
+    opened: Search is a request to Windows, so callers must still verify.
+    """
     try:
         print(f"Searching Windows for: {app_name}")
         hotkey("win", "s")
@@ -2064,9 +2350,91 @@ def open_app(app_name):
         time.sleep(0.8)
         press_key("enter")
         return True
-    except Exception as e:
-        print(f"Windows Search fallback failed: {e}")
+    except Exception as error:
+        print(f"Windows Search fallback failed: {error}")
         return False
+
+
+def _wait_for_app(entry, timeout):
+    """Poll the registry's own evidence until it confirms entry, or time out."""
+    import agent_apps
+    deadline = time.time() + max(0.1, float(timeout))
+    while True:
+        if agent_apps.app_is_running(entry, deep=True):
+            return True
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False
+        time.sleep(min(agent_apps.LAUNCH_POLL_INTERVAL, remaining))
+
+
+def open_app(app_name):
+    """
+    Open a Windows application by name.
+
+    The return value is a proof claim, not a request claim. True means Windows
+    showed a window or process for the application; a launch command that was
+    merely accepted is not enough. When the registry does not know a name, its
+    raw-target launch is preserved, but the result stays False unless a process
+    can be checked.
+    """
+    app_name = str(app_name).strip()
+    if not app_name:
+        return False
+
+    # The alias table and the launch mechanism live in agent_apps so the fast
+    # path and the OPEN_APP action can never disagree about what "calculator"
+    # means or how a program is started. This function used to carry its own
+    # copy of both, which is exactly how the two paths drift apart.
+    try:
+        import agent_apps
+    except Exception as error:
+        print(f"Application registry unavailable: {error}")
+        return False
+
+    entry = agent_apps.lookup_app(app_name)
+    if entry is not None:
+        print(f"Opening application: {entry.target}")
+        outcome = agent_apps.launch_and_confirm(entry)
+        if outcome.get("ok"):
+            log_event("APP", f"Confirmed {entry.display} by "
+                             f"{outcome.get('verified_by') or 'the launch'}.")
+            return True
+
+        print(f"Direct launch of '{app_name}' was not confirmed: "
+              f"{outcome.get('reason')}")
+        # Only a refused launch gets the universal fallback. If the command
+        # was accepted but Windows did not show the app yet, launching a
+        # second copy through Search would be a side effect, not a repair.
+        if outcome.get("reason") != "the launch command was refused":
+            return False
+        if not _windows_search_launch(app_name):
+            return False
+        if _wait_for_app(entry, agent_apps.LAUNCH_CONFIRM_TIMEOUT):
+            log_event("APP", f"Confirmed {entry.display} after Windows Search.")
+            return True
+        return False
+
+    # Preserve the old raw-target path for a program the registry does not
+    # know. When the target names an executable, its image name gives the
+    # launch something checkable; otherwise the command is still sent, but the
+    # result cannot be called confirmed.
+    process = ""
+    if app_name.lower().endswith(".exe"):
+        process = os.path.basename(app_name)
+    raw = agent_apps.AppEntry(app_name, app_name, app_name, process=process)
+    print(f"Opening application: {raw.target}")
+    launched = agent_apps.launch(raw)
+    if not launched:
+        # The raw command was refused, so try the universal Windows Search
+        # route. Its keystrokes are still not proof of a launch.
+        _windows_search_launch(app_name)
+        return False
+    if process and _wait_for_app(raw, agent_apps.LAUNCH_CONFIRM_TIMEOUT):
+        log_event("APP", f"Confirmed {app_name} by the process {process}.")
+        return True
+    print(f"Launch of '{app_name}' was accepted but could not be confirmed.")
+    return False
 
 
 def close_window():
@@ -2170,19 +2538,13 @@ def search_web(query):
 # ============================================================
 
 def create_file(path):
-    if os.path.exists(path):
-        print("File already exists:", path)
+    """Create an empty file. agent_files owns the implementation so there is one."""
+    try:
+        import agent_files
+        return agent_files.create_file(path)
+    except Exception as error:
+        print("Create failed:", redact(error))
         return False
-
-    folder = os.path.dirname(os.path.abspath(path))
-
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-
-    with open(path, "w", encoding="utf-8"):
-        pass
-
-    return True
 
 
 def delete_file(path):
@@ -2196,42 +2558,33 @@ def delete_file(path):
 
 
 def rename_file(old_path, new_path):
-    if not os.path.exists(old_path):
-        print("Source does not exist:", old_path)
+    """Rename a file. agent_files owns the implementation so there is one."""
+    try:
+        import agent_files
+        return agent_files.rename_path(old_path, new_path)
+    except Exception as error:
+        print("Rename failed:", redact(error))
         return False
-
-    if os.path.exists(new_path):
-        print("Destination already exists:", new_path)
-        return False
-
-    os.rename(old_path, new_path)
-    return True
 
 
 def copy_file(source, destination):
-    if not os.path.isfile(source):
-        print("Source file does not exist:", source)
+    """Copy a file. agent_files owns the implementation so there is one."""
+    try:
+        import agent_files
+        return agent_files.copy_path(source, destination)
+    except Exception as error:
+        print("Copy failed:", redact(error))
         return False
-
-    if os.path.exists(destination):
-        print("Destination already exists:", destination)
-        return False
-
-    shutil.copy2(source, destination)
-    return True
 
 
 def move_file(source, destination):
-    if not os.path.exists(source):
-        print("Source does not exist:", source)
+    """Move a file. agent_files owns the implementation so there is one."""
+    try:
+        import agent_files
+        return agent_files.move_path(source, destination)
+    except Exception as error:
+        print("Move failed:", redact(error))
         return False
-
-    if os.path.exists(destination):
-        print("Destination already exists:", destination)
-        return False
-
-    shutil.move(source, destination)
-    return True
 
 
 # ============================================================
@@ -2239,37 +2592,43 @@ def move_file(source, destination):
 # ============================================================
 
 def open_url(url):
-    hotkey("ctrl", "l")
-    type_text(url)
-    press_key("enter")
+    import agent_browser
+    return agent_browser.open_url(url)
 
 
 def new_tab():
-    hotkey("ctrl", "t")
+    import agent_browser
+    return agent_browser.open_new_tab()
 
 
 def close_tab():
-    hotkey("ctrl", "w")
+    import agent_browser
+    return agent_browser.close_tab()
 
 
 def switch_tab():
-    hotkey("ctrl", "tab")
+    import agent_browser
+    return agent_browser.switch_tab()
 
 
 def previous_tab():
-    hotkey("ctrl", "shift", "tab")
+    import agent_browser
+    return agent_browser.previous_tab()
 
 
 def go_back():
-    hotkey("alt", "left")
+    import agent_browser
+    return agent_browser.go_back()
 
 
 def go_forward():
-    hotkey("alt", "right")
+    import agent_browser
+    return agent_browser.go_forward()
 
 
 def refresh_page():
-    press_key("f5")
+    import agent_browser
+    return agent_browser.refresh_page()
 
 
 # ============================================================
@@ -2292,6 +2651,13 @@ class ActionSpec:
     verify: bool = True
     control: bool = False                       # engine control, not a Windows action
     optional: Tuple[str, ...] = ()             # parameters that may be absent
+    # Phase 3: may an automatic repair re-issue this action after a failure?
+    # False for anything that can submit a form, type text, click a button or
+    # otherwise change state more than once.
+    repeatable: bool = True
+    # Groups of parameters where at least one member must be present. Used by
+    # UIA actions so a locator can never be empty.
+    one_of: Tuple[Tuple[str, ...], ...] = ()
 
 
 ACTION_SPECS: Dict[str, ActionSpec] = {}
@@ -2351,33 +2717,40 @@ register_action(ActionSpec(
     "CLICK", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
     "The element at ({X},{Y}) should have responded: a button pressed, a field "
     "focused, a link opened, or an item selected.",
+    repeatable=False,
 ))
 register_action(ActionSpec(
     "DOUBLE_CLICK", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
     "Double clicking ({X},{Y}) should have opened or activated that item.",
+    repeatable=False,
 ))
 register_action(ActionSpec(
     "RIGHT_CLICK", (("X", "int"), ("Y", "int")), "X: 500 Y: 300",
     "A context menu for the item at ({X},{Y}) should be open.",
+    repeatable=False,
 ))
 register_action(ActionSpec(
     "DRAG", (("X1", "int"), ("Y1", "int"), ("X2", "int"), ("Y2", "int")),
     "X1: 500 Y1: 300 X2: 700 Y2: 400",
     "The item dragged from ({X1},{Y1}) to ({X2},{Y2}) should have moved.",
+    repeatable=False,
 ))
 
 # --- keyboard ------------------------------------------------------------
 register_action(ActionSpec(
     "TYPE", (("TEXT", "text"),), "TEXT: hello",
     "The text '{TEXT}' should now be visible in the focused field.",
+    repeatable=False,
 ))
 register_action(ActionSpec(
     "PRESS", (("KEY", "key"),), "KEY: enter",
     "The window should have reacted to the {KEY} key.",
+    repeatable=False,
 ))
 register_action(ActionSpec(
     "HOTKEY", (("KEYS", "keys"),), "KEYS: ctrl+l",
     "The {KEYS} shortcut should have been applied.",
+    repeatable=False,
 ))
 register_action(ActionSpec(
     "SCROLL", (("AMOUNT", "int"), ("DIRECTION", "str")), "AMOUNT: -5",
@@ -2424,13 +2797,15 @@ _simple("LOCK_PC", "The screen should be locked with the Windows sign-in prompt.
 # --- editing -------------------------------------------------------------
 _simple("COPY", "The selection should have been copied to the clipboard.",
         expects_change=False)
-_simple("PASTE", "The clipboard content should now be pasted.")
+_simple("PASTE", "The clipboard content should now be pasted.",
+        repeatable=False)
 _simple("CUT", "The selection should have been cut to the clipboard.",
-        expects_change=False)
+        expects_change=False, repeatable=False)
 _simple("SELECT_ALL", "Everything in the focused field should be selected.")
-_simple("UNDO", "The last change should have been undone.")
-_simple("REDO", "The last undone change should have been redone.")
-_simple("SAVE", "The document should have been saved.")
+_simple("UNDO", "The last change should have been undone.", repeatable=False)
+_simple("REDO", "The last undone change should have been redone.",
+        repeatable=False)
+_simple("SAVE", "The document should have been saved.", repeatable=False)
 _simple("FIND", "A find/search bar should be open in the focused application.")
 
 # --- media ---------------------------------------------------------------
@@ -2509,10 +2884,9 @@ register_action(ActionSpec(
     "The file should now exist at {DESTINATION} and not at {SOURCE}.",
     sensitive=True,
 ))
-register_action(ActionSpec(
-    "RUN_COMMAND", (("COMMAND", "text"),), "COMMAND: <windows shell command>",
-    "The shell command should have been executed by Windows.", sensitive=True,
-))
+# RUN_COMMAND is deliberately not registered. The model has no unrestricted
+# shell path; the only way to run a command is for the user to type it into a
+# terminal, which is guarded by the foreground-input confirmation below.
 
 # --- system --------------------------------------------------------------
 _simple("SHUTDOWN_PC", "Windows should be shutting down.", sensitive=True)
@@ -2554,6 +2928,28 @@ for _module_name in PHASE2_MODULES:
         print(f"WARNING: Phase 2 module {_module_name} unavailable: "
               f"{redact(_error)}")
 
+# Phase 3 adds UI Automation as an optional capability. The module itself has
+# no top-level UIA import, and its register() returns 0 when the package is
+# missing, so an installation without it keeps exactly the Phase 1/2 action
+# table and starts normally.
+PHASE3_MODULES = ("agent_uia",)
+
+for _module_name in PHASE3_MODULES:
+    try:
+        _module = __import__(_module_name)
+        _count = _module.register(register_action, register_handler)
+        if _count:
+            log_event("ACTION", f"Loaded {_count} optional UIA actions from "
+                                f"{_module_name}.")
+        else:
+            _status = getattr(_module, "availability_report", lambda: {})()
+            log_event("ACTION", f"UIA actions hidden: "
+                                f"{_status.get('reason', 'unavailable')}")
+    except Exception as _error:
+        # Optional means optional: no UIA package must never stop startup.
+        print(f"WARNING: Phase 3 module {_module_name} unavailable: "
+              f"{redact(_error)}")
+
 
 ACTION_NAME_LOOKUP: Dict[str, str] = {}
 
@@ -2590,7 +2986,7 @@ SENSITIVE_ACTIONS = {
 # Categories the safety spec wants guarded. Actions that do not exist yet in
 # the executor are still listed so a future action cannot slip in unconfirmed.
 REQUIRED_SENSITIVE_CATEGORIES = {
-    "LOCK_PC", "RUN_COMMAND", "CREATE_FILE", "RENAME_FILE", "COPY_FILE",
+    "LOCK_PC", "CREATE_FILE", "RENAME_FILE", "COPY_FILE",
     "MOVE_FILE", "DELETE_FILE", "SHUTDOWN_PC", "RESTART_PC",
 }
 
@@ -2623,6 +3019,16 @@ def search_engine_hint() -> str:
               "clicking through it.")
 
 
+def uia_hint() -> str:
+    """A short usage note, present only when UIA actions are registered."""
+    if not any(name.startswith("UIA_") for name in ACTION_SPECS):
+        return ""
+    return ("\nUIA actions address real controls. Start with UIA_LIST_CONTROLS "
+            "or UIA_FIND_CONTROL, then use a NAME or AUTOMATION_ID. "
+            "UIA_CLICK_CONTROL and UIA_SET_TEXT need a WINDOW and a meaningful "
+            "NAME or AUTOMATION_ID. UIA_SET_TEXT refuses password fields.")
+
+
 def render_action_list():
     """The exact action vocabulary handed to Qwen (kept in sync automatically)."""
     lines = []
@@ -2636,7 +3042,7 @@ def render_action_list():
 
     lines.append("DONE  (the complete user goal is finished)")
     lines.append("STEP_DONE  (the current plan step is finished, more steps remain)")
-    return "\n".join(lines) + search_engine_hint()
+    return "\n".join(lines) + search_engine_hint() + uia_hint()
 
 
 def render_expected(spec: ActionSpec, params: Dict[str, Any]) -> str:
@@ -2727,7 +3133,6 @@ register_handler("WAIT", _void(wait))
 register_handler("OPEN_APP", _handle_open_app)
 register_handler("SEARCH_WEB", search_web)
 register_handler("OPEN_SPECIAL_FOLDER", open_special_folder)
-register_handler("RUN_COMMAND", run_command)
 register_handler("OPEN_FOLDER", open_folder)
 register_handler("OPEN_FILE", open_file)
 register_handler("CREATE_FILE", create_file)
@@ -2738,9 +3143,11 @@ register_handler("MOVE_FILE", move_file)
 register_handler("SHUTDOWN_PC", shutdown_pc)
 register_handler("RESTART_PC", restart_pc)
 
-# These were fire-and-forget in the chain, so they stay that way.
-register_handler("OPEN_URL", _void(open_url))
-register_handler("BROWSER_SEARCH", _void(browser_search))
+# Browser actions are registered directly, not through _void. Their guards
+# return False when no browser has focus; _void would discard that and report
+# a keystroke that was never sent as a success.
+register_handler("OPEN_URL", open_url)
+register_handler("BROWSER_SEARCH", browser_search)
 
 for _name, _function in (
     ("SHOW_DESKTOP", show_desktop),
@@ -2776,6 +3183,12 @@ for _name, _function in (
     ("NOTIFICATION_CENTER", open_notification_center),
     ("QUICK_SETTINGS", open_quick_settings),
     ("OPEN_CONTROL_PANEL", open_control_panel),
+):
+    register_handler(_name, _void(_function))
+del _name, _function
+
+# Browser navigation keeps its success flag for the same reason.
+for _name, _function in (
     ("ZOOM_IN", zoom_in),
     ("ZOOM_OUT", zoom_out),
     ("ZOOM_RESET", zoom_reset),
@@ -2789,7 +3202,7 @@ for _name, _function in (
     ("GO_FORWARD", go_forward),
     ("REFRESH", refresh_page),
 ):
-    register_handler(_name, _void(_function))
+    register_handler(_name, _function)
 del _name, _function
 
 
@@ -2803,7 +3216,12 @@ def execute_action(action, **kwargs):
     try:
         return handler(**kwargs)
     except Exception as error:
-        print(f"Action {action} failed: {redact(error)}")
+        detail = redact(error)
+        if action in SENSITIVE_TEXT_PARAMS:
+            # The exception text can quote the payload. The action name and
+            # failure are the useful diagnostic; the text itself is not.
+            detail = "the text-entry action failed"
+        print(f"Action {action} failed: {detail}")
         return False
 
 
@@ -2813,6 +3231,15 @@ def execute_action(action, **kwargs):
 # ============================================================
 
 ACTION_HEADER = re.compile(r"ACTION\s*:\s*([A-Za-z][A-Za-z0-9_]*)")
+
+# Actions whose parameters are user content, not metadata. Their values must
+# never reach a log line, an error message or a confirmation preview.
+SENSITIVE_TEXT_ACTIONS = frozenset({"TYPE", "PASTE"})
+SENSITIVE_TEXT_PARAMS = {"TYPE": ("TEXT",)}
+
+
+def _redacted_value(value) -> str:
+    return f"<redacted, {len(str(value))} chars>"
 
 
 @dataclass
@@ -2828,10 +3255,26 @@ class Action:
         parts = ", ".join(f"{key}={self.params[key]}" for key in sorted(self.params))
         return f"{self.name}({parts})"
 
+    @property
+    def safe_signature(self) -> str:
+        """A signature safe to log: TYPE text is replaced by its length."""
+        if not self.params:
+            return self.name
+        sensitive = SENSITIVE_TEXT_PARAMS.get(self.name, ())
+        parts = ", ".join(
+            f"{key}={_redacted_value(self.params[key]) if key in sensitive else self.params[key]}"
+            for key in sorted(self.params)
+        )
+        return f"{self.name}({parts})"
+
     def describe(self) -> str:
         if not self.params:
             return self.name
-        detail = ", ".join(f"{key}={self.params[key]}" for key, value in self.params.items())
+        sensitive = SENSITIVE_TEXT_PARAMS.get(self.name, ())
+        detail = ", ".join(
+            f"{key}={_redacted_value(value) if key in sensitive else value}"
+            for key, value in self.params.items()
+        )
         return f"{self.name}: {detail}"
 
     def executor_kwargs(self) -> Dict[str, Any]:
@@ -2918,11 +3361,94 @@ def _coerce_url(value):
     return url
 
 
+def _bounded_text(value, name, limit):
+    text = _clean_text(value)
+    if len(text) > limit:
+        raise ValueError(f"{name} is longer than {limit} characters")
+    return text
+
+
+def _int_bounds(name):
+    if name in ("X", "X1", "X2"):
+        return 0, max(1, pyautogui.size()[0] - 1)
+    if name in ("Y", "Y1", "Y2"):
+        return 0, max(1, pyautogui.size()[1] - 1)
+    if name == "AMOUNT":
+        return -25, 25
+    if name == "INDEX":
+        return 0, 200
+    if name in ("DEPTH", "MAX_DEPTH"):
+        return 1, 10
+    if name == "MAX_RESULTS":
+        return 1, 50
+    return None, None
+
+
+def _coerce_param_value(name, kind, raw, strict=False):
+    """One value, validated and bounded. strict rejects instead of clamping."""
+    if kind == "int":
+        low, high = _int_bounds(name)
+        if strict:
+            match = re.search(r"-?\d+(?:\.\d+)?", str(raw).replace(",", ""))
+            if not match:
+                raise ValueError(f"{name} is not a number: {raw!r}")
+            number = int(float(match.group(0)))
+            if ((low is not None and number < low)
+                    or (high is not None and number > high)):
+                raise ValueError(
+                    f"{name} must be between {low} and {high}")
+            return number
+        return _coerce_int(raw, name, low, high)
+
+    if kind == "float":
+        match = re.search(r"[0-9]+(?:\.[0-9]+)?", str(raw))
+        if not match:
+            raise ValueError(f"{name} is not a number: {raw!r}")
+        number = float(match.group(0))
+        low, high = (0.5, 10.0) if name == "TIMEOUT" else (0.2, 10.0)
+        if strict and (number < low or number > high):
+            raise ValueError(f"{name} must be between {low} and {high}")
+        return max(low, min(number, high))
+
+    if kind == "bool":
+        value = str(raw).strip().lower()
+        if value in ("1", "yes", "true", "y", "on"):
+            return True
+        if value in ("0", "no", "false", "n", "off"):
+            return False
+        raise ValueError(f"{name} must be yes or no: {raw!r}")
+
+    if kind == "keys":
+        return _coerce_keys(raw)
+
+    if kind == "url":
+        return _coerce_url(raw)
+
+    if kind == "key":
+        return normalize_key(raw)
+
+    limits = {
+        "locator": 200,
+        "automation_id": 200,
+        "control_type": 60,
+        "window_title": 200,
+        "uia_text": 2000,
+        "text": MAX_ACTION_TEXT_LENGTH,
+    }
+    return _bounded_text(raw, name, limits.get(kind, MAX_ACTION_PARAM_LENGTH))
+
+
+def _one_of_problem(spec: ActionSpec, params: Dict[str, Any]) -> Optional[str]:
+    for group in spec.one_of:
+        if not any(str(params.get(name, "")).strip() for name in group):
+            return "one of " + ", ".join(group) + " is required"
+    return None
+
+
 def coerce_params(spec: ActionSpec, text: str) -> Tuple[Dict[str, Any], Optional[str]]:
     params: Dict[str, Any] = {}
     errors: List[str] = []
 
-    screen_width, screen_height = pyautogui.size()
     other_params = tuple(key for key, _ in spec.params)
 
     for name, kind in spec.params:
@@ -2948,46 +3474,13 @@ def coerce_params(spec: ActionSpec, text: str) -> Tuple[Dict[str, Any], Optional
             continue
 
         try:
-            if kind == "int":
-                if name in ("X", "X1", "X2"):
-                    low, high = 0, max(1, screen_width - 1)
-                elif name in ("Y", "Y1", "Y2"):
-                    low, high = 0, max(1, screen_height - 1)
-                elif name == "AMOUNT":
-                    low, high = -25, 25
-                else:
-                    low = high = None
-                params[name] = _coerce_int(raw, name, low, high)
-
-            elif kind == "float":
-                number = re.search(r"[0-9]+(?:\.[0-9]+)?", raw)
-                if not number:
-                    raise ValueError(f"{name} is not a number: {raw!r}")
-                params[name] = max(0.2, min(float(number.group(0)), 10.0))
-
-            elif kind == "bool":
-                value = raw.strip().lower()
-                if value in ("1", "yes", "true", "y", "on"):
-                    params[name] = True
-                elif value in ("0", "no", "false", "n", "off"):
-                    params[name] = False
-                else:
-                    raise ValueError(f"{name} must be yes or no: {raw!r}")
-
-            elif kind == "keys":
-                params[name] = _coerce_keys(raw)
-
-            elif kind == "url":
-                params[name] = _coerce_url(raw)
-
-            elif kind == "key":
-                params[name] = normalize_key(raw)
-
-            else:
-                params[name] = _clean_text(raw)
-
+            params[name] = _coerce_param_value(name, kind, raw)
         except ValueError as error:
             errors.append(str(error))
+
+    one_of_error = _one_of_problem(spec, params)
+    if one_of_error:
+        errors.append(one_of_error)
 
     if errors:
         return params, "; ".join(errors)
@@ -3144,11 +3637,11 @@ def bounded_preview(text: Optional[str],
 
     Newlines are collapsed so one answer cannot turn one log line into fifty,
     and the result is cut to `limit` characters with the true length reported,
-    so a reader can tell a trimmed answer from a whole one. This is the model's
-    own text about its own answer, never screen content, and log_event still
-    runs redact() over whatever comes out.
+    so a reader can tell a trimmed answer from a whole one. A ``TEXT:`` action
+    parameter is replaced before previewing, and log_event still runs redact()
+    over whatever comes out.
     """
-    body = " ".join((text or "").split())
+    body = " ".join(redact_action_payload(text or "").split())
     if not body:
         return ""
     if len(body) <= limit:
@@ -3226,13 +3719,35 @@ def parse_qwen_action(text: str) -> Optional[Action]:
 # 14. SCREEN OBSERVER
 # ============================================================
 
+def screen_is_blank(image: Optional[Image.Image],
+                    max_level: int = BLACK_FRAME_MAX_LEVEL) -> bool:
+    """
+    True when a captured frame contains no visible pixel at all.
+
+    A grab can succeed and still contain nothing: the display has gone to
+    sleep, the session is locked, or the graphics driver hands back a black
+    surface. Treating that as a real screen made the verifier fail an action
+    that had worked, and recovery then launched the application again. Only a
+    completely black frame is rejected; a dark theme still has text and icons
+    above the threshold.
+    """
+    if image is None:
+        return True
+    try:
+        extrema = ImageStat.Stat(image.convert("L")).extrema
+        return bool(extrema) and int(extrema[0][1]) <= max_level
+    except Exception:
+        return False
+
+
 def capture_screen(size=DECISION_IMAGE_SIZE,
                    attempts: int = SCREEN_CAPTURE_ATTEMPTS) -> Optional[Image.Image]:
     """Grab the screen and shrink it.
 
     A failed grab returns None instead of crashing, but it is retried a few
     times first because a single dropped capture would otherwise look like a
-    failed action to the verifier.
+    failed action to the verifier. An all-black frame is treated as a failed
+    grab for the same reason: it is not evidence about the desktop.
     """
     for attempt in range(max(1, attempts)):
         try:
@@ -3241,6 +3756,8 @@ def capture_screen(size=DECISION_IMAGE_SIZE,
                 raise RuntimeError("grab returned no image")
             screenshot = screenshot.convert("RGB")
             screenshot.thumbnail(size)
+            if screen_is_blank(screenshot):
+                raise RuntimeError("grab returned an all-black frame")
             return screenshot
         except Exception as error:
             if attempt + 1 >= max(1, attempts):
@@ -3388,6 +3905,12 @@ def screen_change_score(before: Image.Image, after: Image.Image) -> float:
 
 
 def screens_differ(before, after, threshold=SCREEN_CHANGE_THRESHOLD) -> bool:
+    # A missing frame is the absence of evidence, not a change. The old
+    # comparison caught the resulting exception and returned 1.0, which made
+    # None look like the largest possible change and corroborated successes
+    # that had no screenshot behind them.
+    if before is None or after is None:
+        return False
     return screen_change_score(before, after) > threshold
 
 
@@ -3581,8 +4104,9 @@ def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Option
                            f"{DECISION_TIMEOUT_SECONDS:.0f}s budget.")
 
     log_banner(f"QWEN DECISION (step {state.total_actions + 1})")
-    print(response)
-    log_debug("QWEN", f"raw decision answer: {response[:300]!r}")
+    print(redact_action_payload(response))
+    log_debug("QWEN",
+              f"raw decision answer: {redact_action_payload(response[:300])!r}")
     return response
 
 
@@ -3648,11 +4172,38 @@ def build_verify_prompt(state: "TaskState", expected: str, action_label: str,
     )
 
 
+VERIFY_SUCCESS = "SUCCESS"
+VERIFY_FAILURE = "FAILURE"
+VERIFY_UNKNOWN = "UNKNOWN"
+
+
 def _failed_verification(reason: str, changed: bool, needs: str = "ACTION") -> Dict[str, Any]:
     """One place builds a failure result, so every failure looks the same."""
     return {
         "success": False,
         "verified": False,
+        "status": VERIFY_FAILURE,
+        "step_complete": False,
+        "task_complete": False,
+        "needs": needs,
+        "reason": reason,
+        "next_route": "",
+        "corroborated": False,
+    }
+
+
+def _unknown_verification(reason: str, changed: bool = False,
+                          needs: str = "OBSERVE") -> Dict[str, Any]:
+    """
+    The result cannot be established. This is deliberately not a failure.
+
+    The engine may re-observe, but it must not automatically replay a
+    non-repeatable action because a screenshot or a model call went missing.
+    """
+    return {
+        "success": False,
+        "verified": False,
+        "status": VERIFY_UNKNOWN,
         "step_complete": False,
         "task_complete": False,
         "needs": needs,
@@ -3686,6 +4237,7 @@ def _successful_verification(reason: str, step_complete: bool,
     return {
         "success": True,
         "verified": True,
+        "status": VERIFY_SUCCESS,
         "step_complete": step_complete,
         "task_complete": task_complete,
         "needs": needs,
@@ -3713,15 +4265,19 @@ def _parse_verify_response(response: str, changed: bool,
     DONE look well evidenced. The verification could not fail, by construction.
     """
     if not response:
-        failed = _failed_verification(
-            "Model gave no verification answer; used the screen-change signal.",
-            changed)
-        failed["success"] = bool(changed)
-        failed["corroborated"] = True     # the signal itself is the evidence
-        return failed
+        if changed:
+            result = _successful_verification(
+                "Model gave no verification answer; the screen changed, "
+                "which is the only evidence available.",
+                False, False, needs="ACTION", corroborated=True)
+            result["verified"] = False
+            return result
+        return _unknown_verification(
+            "Model gave no verification answer and the screen did not "
+            "change; the outcome is unknown.", changed)
 
     result_match = re.search(
-        r"RESULT\s*:\s*(SUCCESS|FAILURE|FAILED|SUCCESSFUL|OK|NO)",
+        r"RESULT\s*:\s*(SUCCESS|FAILURE|FAILED|SUCCESSFUL|OK|NO|UNKNOWN)",
         response,
         re.IGNORECASE
     )
@@ -3741,6 +4297,12 @@ def _parse_verify_response(response: str, changed: bool,
 
     if result_match:
         verdict = result_match.group(1).upper()
+        if verdict == "UNKNOWN":
+            return _unknown_verification(
+                reason or "The verifier could not establish the result.",
+                changed,
+                needs=(needs_match.group(1).upper()
+                       if needs_match else "OBSERVE"))
         success = verdict in ("SUCCESS", "SUCCESSFUL", "OK")
         # When NEEDS is missing, a success simply needs the next action, and a
         # failure needs recovery. Guessing 'recovery' for a success would push
@@ -3750,6 +4312,7 @@ def _parse_verify_response(response: str, changed: bool,
         return {
             "success": success,
             "verified": True,
+            "status": VERIFY_SUCCESS if success else VERIFY_FAILURE,
             "step_complete": step_complete and success,
             "task_complete": task_complete and success,
             "needs": needs,
@@ -3758,11 +4321,16 @@ def _parse_verify_response(response: str, changed: bool,
             "corroborated": (not expects_change) or bool(changed),
         }
 
-    failed = _failed_verification(
-        "Unreadable verification answer; used the screen-change signal.", changed)
-    failed["success"] = bool(changed)
-    failed["corroborated"] = True
-    return failed
+    if changed:
+        result = _successful_verification(
+            "Unreadable verification answer; the screen changed, which is "
+            "the only evidence available.",
+            False, False, needs="ACTION", corroborated=True)
+        result["verified"] = False
+        return result
+    return _unknown_verification(
+        "Unreadable verification answer and no screen change; the outcome is "
+        "unknown.", changed)
 
 
 def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
@@ -3770,11 +4338,12 @@ def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
                        expects_change: bool = False) -> Dict[str, Any]:
     """The mandatory verification stage after an action."""
     if after is None:
-        return {
-            "success": False, "verified": False, "step_complete": False,
-            "reason": "Could not capture the screen after the action.",
-            "next_route": "",
-        }
+        # A missing screenshot is an observation failure, not proof that the
+        # action failed. The engine may try to look again, but it must not
+        # replay a non-repeatable action on this alone.
+        return _unknown_verification(
+            "Could not capture the screen after the action; the outcome is "
+            "unknown.", changed, needs="OBSERVE")
 
     prompt = build_verify_prompt(state, expected, action_label)
     images = [image for image in (before, after) if image is not None]
@@ -3792,26 +4361,30 @@ def ask_qwen_to_verify(state: "TaskState", before, after, expected: str,
             )
     except Exception as error:
         log_event("ERROR", f"Verification call failed: {redact(error)}")
-        failed = _failed_verification(
-            f"Verification call failed: {redact(error)}", changed)
-        return failed
+        return _unknown_verification(
+            f"Verification call failed: {redact(error)}; the outcome is "
+            "unknown.", changed)
     finally:
         release_gpu_memory()
 
     result = _parse_verify_response(response, changed, expects_change)
 
-    verdict = "SUCCESS" if result["success"] else "FAILURE"
+    verdict = str(result.get("status") or (
+        "SUCCESS" if result["success"] else "FAILURE")).upper()
     log_banner(f"VERIFY [{verdict}] {action_label}")
     print(f"Reason: {result['reason']}")
     print(f"Plan step complete : {'yes' if result['step_complete'] else 'no'}")
     print(f"Task complete      : {'yes' if result.get('task_complete') else 'no'}")
     print(f"Next needs         : {result.get('needs', 'ACTION').lower()}")
     print(f"Screen signal      : {screen_change_note(before, after)}")
+    if verdict == VERIFY_UNKNOWN:
+        print("Outcome            : unknown - this is not treated as a "
+              "failed action.")
     if result["success"] and not result.get("corroborated", True):
         print("Screen support     : NONE - the model claims success but the "
               "screen did not change. This will not be taken as proof.")
     log_debug("VERIFY",
-              f"raw verification answer: {response[:300]!r} "
+              f"raw verification answer: {redact_action_payload(response[:300])!r} "
               f"(screen delta {screen_change_score(before, after):.4f})")
 
     return result
@@ -3863,7 +4436,7 @@ def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
         release_gpu_memory()
 
     log_banner("RECOVERY CHOICE")
-    print(response)
+    print(redact_action_payload(response))
 
     return parse_qwen_action(response)
 
@@ -3876,38 +4449,77 @@ def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
 # are general strategies, not rules about any particular command: each one is
 # chosen from the failure context at run time.
 
+BROWSER_PROCESS_NAMES = frozenset({
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "vivaldi.exe", "chromium.exe", "safari.exe",
+})
+
+
 def recovery_candidates(state: "TaskState", failed: Action,
-                        already_tried: List[str]) -> List[Tuple[str, Action]]:
+                        already_tried: List[str],
+                        context: Optional[Dict[str, Any]] = None
+                        ) -> List[Tuple[str, Action]]:
     """
     Build the automatic repair list for a failed action.
 
     Cheap, safe and reversible repairs come first. Anything destructive or
     sensitive is never produced here; those still go through confirmation.
+
+    ``context`` is the foreground-window report from
+    ``agent_windows.input_target_risk()``. It keeps a repair from being
+    offered where it cannot work or is unsafe: Escape in a terminal is a
+    command, not a dismissal, and Refresh/Go Back only exist in a browser.
+    Without a context, only the context-free repairs are offered.
     """
     candidates: List[Tuple[str, Action]] = []
     tried = {item.lower() for item in already_tried}
+    context = context if isinstance(context, dict) else {}
 
     def add(name: str, action: Action):
         if name.lower() not in tried:
             candidates.append((name, action))
 
-    # 1. A dialog or menu is very often blocking whatever should have happened.
-    add("press escape to dismiss a dialog", Action("PRESS", {"KEY": "escape"}))
+    title = str(context.get("title") or "")
+    process = str(context.get("process") or "").strip().lower()
+    identified = bool(context.get("identified", False))
+    terminal = bool(context.get("terminal", False))
 
-    # 2. Many failures are simply a slow interface.
+    browser = process in BROWSER_PROCESS_NAMES
+    if not browser:
+        try:
+            import agent_browser
+            browser = agent_browser.is_browser_focused(title)
+        except Exception:
+            browser = False
+
+    # 1. A dialog or menu is very often blocking whatever should have happened.
+    #    In a terminal, Escape interrupts or edits a command line, and when the
+    #    foreground cannot be identified it may be a terminal, so neither case
+    #    is offered this repair.
+    if identified and not terminal:
+        add("press escape to dismiss a dialog",
+            Action("PRESS", {"KEY": "escape"}))
+
+    # 2. Many failures are simply a slow interface. This is safe everywhere.
     add("wait for the interface to settle", Action("WAIT", {"SECONDS": 1.5}))
 
-    # 3. A stale page or a stuck view often recovers with a refresh.
-    add("refresh the current page", Action("REFRESH"))
+    # 3. A stale page or a stuck view often recovers with a refresh. Outside a
+    #    browser this keystroke either does nothing or means something else.
+    if browser:
+        add("refresh the current page", Action("REFRESH"))
 
-    # 4. Going back undoes a navigation mistake.
-    add("go back to the previous screen", Action("GO_BACK"))
+    # 4. Going back undoes a navigation mistake, and only a browser has one.
+    if browser:
+        add("go back to the previous screen", Action("GO_BACK"))
 
     # 5. Re-issue the failed action exactly once, but only when it is safe to
-    #    repeat and it is not something the user had to confirm.
+    #    repeat and it is not something the user had to confirm. An action
+    #    whose outcome was UNKNOWN is never retried, because the first attempt
+    #    may already have applied its side effect.
     spec = ACTION_SPECS.get(failed.name)
+    unknown = getattr(state, "unknown_signatures", set())
     if (spec is not None and not spec.sensitive and not spec.control
-            and spec.expects_change and failed.name not in ("CLICK", "TYPE")):
+            and spec.repeatable and failed.signature not in unknown):
         add(f"retry {failed.name}", failed)
 
     # 6. Bring a different window forward, which often escapes a dead end.
@@ -3940,10 +4552,20 @@ CANCEL_WORDS = {
     "abort"
 }
 
-# The user can relax the confirmation layer here without touching code.
-CONFIRM_ALL_SENSITIVE_ACTIONS = os.environ.get(
+# Two independent confirmation switches, kept separate because they mean
+# opposite things:
+#   CONFIRM_EVERY_ACTION  -- ask before every action, including read-only and
+#                            direct fast-path actions.
+#   SKIP_CONFIRMATION     -- explicitly disable the confirmation prompt. This
+#                            is an unsafe testing override, never the default.
+# If both are set, SKIP_CONFIRMATION wins, because an explicit opt-out must not
+# be silently overridden by an opt-in.
+CONFIRM_EVERY_ACTION = os.environ.get(
+    "QWEN_AGENT_CONFIRM_ALL", ""
+).strip().lower() in ("1", "true", "yes", "on")
+SKIP_CONFIRMATION = os.environ.get(
     "QWEN_AGENT_SKIP_CONFIRMATION", ""
-).strip().lower() in ("1", "true", "yes")
+).strip().lower() in ("1", "true", "yes", "on")
 
 # Stage 2: refuse overheard speech that is not an instruction. On by default,
 # because the alternative is an agent that types private conversation into
@@ -3960,6 +4582,93 @@ COMMAND_INTENT_GATE_DISABLED = os.environ.get(
 # and would equally refuse as replies.
 confirmation_pending = False
 
+# A spoken answer travels in its own slot, never through latest_command.
+# latest_command is also written by the queue, so a command that arrived while
+# a confirmation was open could be read as the answer: the log shows a queued
+# "reduce the volume" cancelling a Spotify task, then being queued twice.
+confirmation_answer = None
+confirmation_answer_event = threading.Event()
+# Set when a newer command, a hotkey or a mute makes the pending action moot.
+confirmation_cancel_event = threading.Event()
+# Set only while the confirmation prompt is queued or playing. The voice
+# listener pauses its capture/reacquire loop while this is set, so the speaker
+# worker can take listening_lock. Without the pause the listener repeatedly
+# wins the lock, the prompt never plays, and the answer window is spent on a
+# prompt the user never heard.
+confirmation_prompt_playing = threading.Event()
+
+
+def _wait_for_prompt_playback(timeout) -> bool:
+    """
+    Wait, at most ``timeout`` seconds, for the prompt to release the listener.
+
+    The voice listener shares the speaker's lock, so it cannot capture while a
+    confirmation prompt is playing. Starting the answer clock before the
+    prompt finishes spends part of the user's window on audio they cannot talk
+    over. The wait is bounded, and a speaker that cannot prove it is idle is
+    treated as "not finished" rather than guessed at.
+
+    Returns True when playback is finished, False when the bound expired or
+    the speaker could not report its state.
+    """
+    if not TTS_ENABLED:
+        return True
+    active = speaker()
+    if active is None:
+        return True
+
+    waiter = getattr(active, "wait_until_idle", None)
+    if not callable(waiter):
+        # Polling is_speaking would be wrong here: it is false in the gap
+        # between say() returning and the worker dequeuing the prompt.
+        log_event("SPEECH", "The speaker cannot report when playback has "
+                            "finished; the confirmation window starts now.")
+        return False
+
+    try:
+        return bool(waiter(max(0.0, float(timeout))))
+    except Exception as error:
+        log_event("SPEECH", "Could not wait for the confirmation prompt: "
+                            f"{redact(error)}")
+        return False
+
+
+def inspect_focused_control_safety() -> Dict[str, Any]:
+    """
+    Ask UI Automation what keyboard input would reach.
+
+    SAFE and PASSWORD are definite answers. UNKNOWN means the focused control
+    could not be inspected, which is never treated as safe: TYPE and PASTE
+    require an explicit confirmation, and are refused when confirmations are
+    disabled. No control value is read or returned.
+    """
+    try:
+        import agent_uia
+        report = agent_uia.inspect_focused_control()
+    except Exception as error:
+        return {
+            "status": "UNKNOWN",
+            "reason": (f"the focused control could not be inspected: "
+                       f"{redact(error)}"),
+            "control": "",
+        }
+
+    if not isinstance(report, dict):
+        return {
+            "status": "UNKNOWN",
+            "reason": "the focused control inspection returned no result",
+            "control": "",
+        }
+
+    status = str(report.get("status") or "UNKNOWN").upper()
+    if status not in ("SAFE", "PASSWORD", "UNKNOWN"):
+        status = "UNKNOWN"
+    return {
+        "status": status,
+        "reason": redact(report.get("reason") or ""),
+        "control": redact(report.get("control") or ""),
+    }
+
 
 def wait_for_confirmation(action_description, interruption_event=None) -> bool:
     """
@@ -3975,7 +4684,7 @@ def wait_for_confirmation(action_description, interruption_event=None) -> bool:
     to clear a prompt they were never told about, and an unbounded wait on a
     destructive action is the wrong direction to fail.
     """
-    global latest_command, task_active, confirmation_pending
+    global confirmation_pending, confirmation_answer
 
     spoken = (" ".join(str(action_description).split())
               .replace("Qwen wants to execute:", "I want to")
@@ -3983,11 +4692,40 @@ def wait_for_confirmation(action_description, interruption_event=None) -> bool:
 
     log_banner("CONFIRMATION REQUIRED")
     print(spoken)
-    speak(spoken)
+
+    # A previous answer, cancellation or interrupt must never decide this
+    # action. The slots are reset under the same lock the listener uses, so
+    # there is no window in which an old "yes" can be consumed. Marking the
+    # prompt pending before it is queued means a fast answer is still routed
+    # to the answer slot rather than treated as a new command.
+    with command_lock:
+        confirmation_answer = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        confirmation_pending = True
+
+    # Pause the listener before queueing the prompt. The listener checks this
+    # event before taking listening_lock, so the speaker worker can win the
+    # lock instead of being starved by the capture/reacquire loop.
+    confirmation_prompt_playing.set()
+    try:
+        speak(spoken)
+
+        # The prompt holds the listening lock while it plays, so the user cannot
+        # be heard until it finishes. Start the answer clock after playback, or
+        # after the bounded wait if TTS is wedged. Either way the timeout itself
+        # is unchanged once the window opens.
+        if not _wait_for_prompt_playback(CONFIRMATION_PROMPT_MAX_WAIT_SECONDS):
+            log_event("SPEECH", "The confirmation prompt did not finish within "
+                                f"{CONFIRMATION_PROMPT_MAX_WAIT_SECONDS:.1f}s; "
+                                "starting the answer window anyway.")
+    finally:
+        # The answer window needs the listener capturing again. Clearing this
+        # in a finally block means an unexpected speaker error cannot leave the
+        # microphone paused forever.
+        confirmation_prompt_playing.clear()
 
     deadline = time.time() + max(1.0, CONFIRMATION_TIMEOUT_SECONDS)
-
-    confirmation_pending = True
     try:
         while True:
             remaining = deadline - time.time()
@@ -4001,16 +4739,28 @@ def wait_for_confirmation(action_description, interruption_event=None) -> bool:
             if interruption_event is not None and interruption_event.is_set():
                 return False
 
-            command = get_latest_command(
-                timeout=min(1.0, max(0.1, remaining)),
-                prefer_queue=False, track_active=False)
+            if confirmation_cancel_event.is_set():
+                log_event("SAFETY", "A newer command cancelled the pending "
+                                    "action.")
+                speak("Cancelled.")
+                return False
 
-            if not command:
-                if interruption_event is not None and interruption_event.is_set():
-                    return False
+            # Wait on the answer slot only. The task queue is deliberately not
+            # consulted: its next entry is a command, not an answer to this
+            # question.
+            if not confirmation_answer_event.wait(
+                    min(0.25, max(0.05, remaining))):
                 continue
 
-            answer = normalize_voice_text(command)
+            with command_lock:
+                command = confirmation_answer
+                confirmation_answer = None
+                confirmation_answer_event.clear()
+
+            if not command:
+                continue
+
+            answer = normalize_control_phrase(command)
 
             if answer in CONFIRMATION_WORDS:
                 log_event("SAFETY", "Confirmation received.")
@@ -4022,16 +4772,18 @@ def wait_for_confirmation(action_description, interruption_event=None) -> bool:
                 speak("Cancelled.")
                 return False
 
-            # Not a yes/no: the user said something else entirely. Cancel the
-            # sensitive action and let that newer command become the active task.
-            log_event("SAFETY", "New command received during confirmation. "
-                                "Cancelling the action and switching to the new command.")
-            requeue_command(command)
-            return False
+            # The listener only stores explicit yes/no answers, so this is a
+            # defensive path rather than an expected one.
+            log_event("SAFETY", f"Ignoring an unclear confirmation answer: "
+                                f"{redact_command(command)}")
     finally:
         # Always cleared, including on an exception, so a failed confirmation
         # cannot leave the agent treating every later "yes" as an approval.
-        confirmation_pending = False
+        confirmation_prompt_playing.clear()
+        with command_lock:
+            confirmation_pending = False
+            confirmation_answer = None
+            confirmation_answer_event.clear()
 
 
 # ============================================================
@@ -4092,10 +4844,30 @@ shutdown_event = threading.Event()
 # The wake phrase is configurable now, because "wake up" is the default name
 # rather than an English constant. A user can rename the assistant through
 # QWEN_AGENT_WAKE_PHRASE, or add household-friendly aliases through
-# QWEN_AGENT_WAKE_ALIASES. All aliases are normalised the same way transcribed
-# text is, so punctuation and casing never matter.
+# QWEN_AGENT_WAKE_ALIASES. All aliases are normalised with the control-phrase
+# rules, so punctuation and casing never matter.
+#
+# This is deliberately a separate normaliser from normalize_voice_text().
+# The shared normaliser is also used for command dedupe and URL/path
+# comparisons, where removing punctuation would change the meaning. Here we
+# only remove punctuation at word edges, and normalise curly apostrophes, so
+# "Stop it." and "don't" both keep their intended words.
+_CONTROL_EDGE_PUNCTUATION = ".,!?;:\"'“”‘’()[]{}<>…"
+
+
+def _control_word(word: str) -> str:
+    return (str(word or "").replace("’", "'").replace("‘", "'")
+            .strip(_CONTROL_EDGE_PUNCTUATION))
+
+
+def _control_words(text: str):
+    normalized = " ".join(str(text or "").lower().split())
+    return [cleaned for cleaned in (_control_word(part)
+                                    for part in normalized.split()) if cleaned]
+
+
 def _normalize_wake_text(text: str) -> str:
-    return " ".join(str(text or "").lower().strip().split())
+    return " ".join(_control_words(text))
 
 
 def _split_wake_aliases(raw: str):
@@ -4144,6 +4916,13 @@ STOP_ONLY_PHRASES = (
     "stop that",
     "cancel that",
 )
+
+# The main loop queues a new command behind the running task; it does not
+# replace it. These strings are shared by startup and the listener so the
+# console cannot contradict the actual behaviour.
+QUEUE_MODE_BANNER = "COMMAND QUEUE MODE"
+QUEUE_HINT = ("A new command is queued behind the running task; "
+              "say 'stop' to cancel it.")
 
 # ============================================================
 # 18a. COMMAND INTENT GATE
@@ -4465,7 +5244,7 @@ def answer_instantly(command: str) -> Optional[str]:
 
     elapsed = time.time() - started
     log_event("ASSIST", f"answered in {elapsed*1000:.0f} ms without a model: "
-                        f"{command}")
+                        f"{redact_command(command)}")
     return answer
 
 
@@ -4666,20 +5445,34 @@ def normalize_voice_text(text):
     return " ".join(str(text).lower().strip().split())
 
 
+def normalize_control_phrase(text):
+    """Normalise a short control phrase without touching command payloads.
+
+    Speech recognition reliably attaches punctuation to the final word:
+    "Wake up.", "Stop it.", "Yes.", "No." The shared normaliser intentionally
+    leaves that punctuation alone because it is also used for command dedupe
+    and URL/path comparisons. Control phrases are exact-match sets, so they
+    need a narrower normaliser that removes edge punctuation and curly-quote
+    variants while preserving internal apostrophes and hyphens.
+    """
+    return " ".join(_control_words(text))
+
+
 def is_sleep_command(text):
-    normalized = normalize_voice_text(text)
+    normalized = normalize_control_phrase(text)
     return normalized in SLEEP_PHRASES
 
 
 def is_stop_only_command(text):
-    return normalize_voice_text(text) in STOP_ONLY_PHRASES
+    return normalize_control_phrase(text) in STOP_ONLY_PHRASES
 
 
 def _strip_wake_connectors(command: str) -> str:
     # After a wake phrase, "and"/"please" are connectors, not commands. Strip
     # them only at the front, where they read as part of waking the assistant.
+    # Compare the control form so "and," and "please," are stripped too.
     words = list(str(command or "").split())
-    while words and words[0] in {"and", "please", "then", ",", "to"}:
+    while words and _control_word(words[0]) in {"and", "please", "then", "to"}:
         words.pop(0)
     return " ".join(words).strip()
 
@@ -4744,39 +5537,53 @@ def extract_wake_command(text):
     """Return (woke_up, command_after_wake_phrase)."""
     normalized = normalize_voice_text(text)
 
+    # Keep each original word beside its control form. Matching uses the
+    # control form, while the command is rebuilt from the original words so a
+    # chained request keeps its punctuation ("type hello!" is not "type
+    # hello"). Words that are only punctuation disappear from both views.
+    pairs = []
+    for raw_word in normalized.split():
+        control = _control_word(raw_word)
+        if control:
+            pairs.append((raw_word, control))
+
     # Natural speech often leads with a polite filler before the wake phrase.
     # Strip those only, so "please wake up open notepad" still wakes cleanly.
     leading_fillers = {"hey", "hi", "hello", "ok", "okay", "please", "so"}
-    words = normalized.split()
-    while words and words[0] in leading_fillers:
-        words.pop(0)
-    normalized = " ".join(words)
+    while pairs and pairs[0][1] in leading_fillers:
+        pairs.pop(0)
 
-    # Exact wake phrase or any configured alias.
-    if normalized in WAKE_PHRASES:
+    control_words = [control for _, control in pairs]
+    if not control_words:
+        return False, normalized
+
+    # Exact wake phrase or any configured alias. This is what makes
+    # "Wake up." and "Hey, Jarvis." work without weakening command matching.
+    if " ".join(control_words) in WAKE_PHRASES:
         return True, ""
 
     for alias in WAKE_PHRASES:
-        for separator in (" ", ","):
-            prefix = alias + separator
-            if normalized.startswith(prefix):
-                command = _strip_wake_connectors(normalized[len(alias):].strip())
-                # "Jarvis," is a bare wake, not a command made of punctuation.
-                command = command.strip(" ,;:")
-                if command in WAKE_PHRASES:
-                    command = ""
-                return True, command
+        alias_words = alias.split()
+        if control_words[:len(alias_words)] == alias_words:
+            command = " ".join(raw for raw, _ in pairs[len(alias_words):])
+            command = _strip_wake_connectors(command.strip())
+            # "Jarvis," is a bare wake, not a command made of punctuation.
+            command = command.strip(" ,;:")
+            if normalize_control_phrase(command) in WAKE_PHRASES:
+                command = ""
+            return True, command
 
     # One-edit tolerance for the common ASR spellings of the wake name:
     # "jarvis" -> "javis", "jovis", "jervis". Only the leading word is
     # checked, so a command that merely contains a similar word is unaffected.
-    if words and _fuzzy_wake_word(words[0]):
-        command = _strip_wake_connectors(" ".join(words[1:]).strip())
-        if command in WAKE_PHRASES:
+    if control_words and _fuzzy_wake_word(control_words[0]):
+        command = " ".join(raw for raw, _ in pairs[1:])
+        command = _strip_wake_connectors(command.strip())
+        if normalize_control_phrase(command) in WAKE_PHRASES:
             command = ""
         return True, command
 
-    return False, normalize_voice_text(text)
+    return False, normalized
 
 
 def _play_ack() -> None:
@@ -4789,17 +5596,27 @@ def _play_ack() -> None:
 
 
 def requeue_command(command):
-    """Put a command back at the front of the queue and stop the current task."""
-    global latest_command
+    """
+    Put a command back at the front of the queue once, and stop the task.
 
+    This used to appendleft unconditionally and also write latest_command.
+    The caller had usually taken the command from latest_command already, so
+    it was duplicated in the queue, and writing latest_command made a queued
+    task look like the answer to a pending confirmation.
+    """
     with command_lock:
-        pending_commands.appendleft(command)
-        latest_command = command
+        normalized = normalize_voice_text(command)
+        already_queued = any(
+            normalize_voice_text(item) == normalized
+            for item in pending_commands
+        )
+        if not already_queued:
+            pending_commands.appendleft(command)
         if task_active:
             stop_event.set()
 
     command_event.set()
-    log_event("VOICE", f"Command re-queued: {command}")
+    log_event("VOICE", f"Command re-queued: {redact_command(command)}")
 
 
 def route_utterance(text) -> Optional[str]:
@@ -4823,6 +5640,29 @@ def route_utterance(text) -> Optional[str]:
     return answer_personal(text) or answer_instantly(text)
 
 
+def _local_wake_fired() -> None:
+    """
+    Handle a wake event from the on-device wake-word lane.
+
+    Called from the wake listener thread. Only the state transition and local
+    feedback happen here; the command that follows is captured by the normal
+    listener once this lane releases the stream. It deliberately does not
+    speak, because speech holds the same lock capture needs.
+    """
+    global agent_awake
+
+    should_wake = False
+    with command_lock:
+        if not agent_awake:
+            agent_awake = True
+            command_event.clear()
+            should_wake = True
+
+    if should_wake:
+        _announce_wake()
+        log_event("WAKE", "Local wake word detected.")
+
+
 def submit_latest_command(command):
     """
     Handle wake/sleep mode and route the utterance.
@@ -4830,109 +5670,163 @@ def submit_latest_command(command):
     A command is either started now, queued behind the running task, or
     answered as conversation. It never silently cancels a task that is already
     working: only an explicit stop/cancel, sleep, or hotkey does that.
+
+    Only state changes happen under command_lock. Answering a question can
+    spend seconds in a model call, and holding the lock across that froze the
+    hotkey callbacks and the voice listener for the duration. A queued command
+    is also never written to latest_command: that slot is what a spoken
+    confirmation used to read, so a queued task could be mistaken for "yes".
     """
-    global latest_command, agent_awake
+    global latest_command, agent_awake, confirmation_answer
 
     command = command.strip()
     if not command:
         return
 
     woke_up, command_after_wake = extract_wake_command(command)
+    woke_now = False
+    mode = "route"
 
     with command_lock:
         # Wake phrase can be used at any time. If it includes a command,
-        # that command becomes active immediately.
+        # that command is routed below.
         if woke_up:
             if not agent_awake:
                 agent_awake = True
-                print("\nWAKE MODE: AWAKE")
-                # Fast local feedback first; speech follows behind it.
-                _play_wake_chime()
-                speak("Yes?")
+                woke_now = True
             mark_conversation()
 
             command = command_after_wake
-
             if not command:
-                return
+                mode = "wake"
 
-        elif not agent_awake:
-            # Sleeping means ordinary speech cannot control the computer.
-            log_event("VOICE", f"Ignored while asleep: {command}")
-            return
+        if mode == "route":
+            if not agent_awake:
+                # Sleeping means ordinary speech cannot control the computer.
+                mode = "asleep"
+            elif is_sleep_command(command):
+                # One global sleep command returns the agent to sleep mode.
+                agent_awake = False
+                latest_command = None
+                pending_commands.clear()
+                confirmation_answer = None
+                confirmation_answer_event.clear()
+                confirmation_cancel_event.set()
+                if task_active:
+                    stop_event.set()
+                command_event.clear()
+                mode = "sleep"
+            elif is_stop_only_command(command):
+                # A bare "stop" cancels the current task without creating a
+                # new one.
+                pending_commands.clear()
+                latest_command = None
+                confirmation_answer = None
+                confirmation_answer_event.clear()
+                confirmation_cancel_event.set()
+                if task_active:
+                    stop_event.set()
+                command_event.clear()
+                mode = "stop"
+            elif confirmation_pending:
+                # An answer to a pending confirmation is not a command and
+                # must not be treated as one. It goes into its own slot, never
+                # into the task queue.
+                answer_word = normalize_control_phrase(command)
+                if (answer_word in CONFIRMATION_WORDS
+                        or answer_word in CANCEL_WORDS):
+                    log_event("SAFETY",
+                              f"Answer to a pending confirmation: "
+                              f"{redact_command(command)}")
+                    confirmation_answer = command
+                    confirmation_answer_event.set()
+                    mode = "answer"
+                else:
+                    # A real command cancels the sensitive action, then is
+                    # routed normally below. It is not read as an answer and
+                    # it is not requeued a second time.
+                    confirmation_cancel_event.set()
+                    log_event("SAFETY", "A new command arrived during "
+                                        "confirmation; cancelling the action.")
+                    if task_active:
+                        stop_event.set()
 
-        # One global sleep command returns the agent to sleep mode.
-        if is_sleep_command(command):
-            agent_awake = False
-            latest_command = None
-            pending_commands.clear()
-            print("\nSLEEP MODE: microphone is waiting for 'Wake up'.")
-            log_event("VOICE", "Sleep mode active.")
+    if woke_now:
+        # Chime only: the next thing the user says is the command, and a
+        # spoken "Yes?" would hold the listening lock while they say it.
+        _announce_wake()
 
-            if task_active:
-                stop_event.set()
+    if mode == "wake":
+        return
+    if mode == "asleep":
+        log_event("VOICE", f"Ignored while asleep: {redact_command(command)}")
+        return
+    if mode == "sleep":
+        print("\nSLEEP MODE: microphone is waiting for 'Wake up'.")
+        log_event("VOICE", "Sleep mode active.")
+        return
+    if mode == "stop":
+        log_event("VOICE", "Stop requested by voice.")
+        return
+    if mode == "answer":
+        return
 
-            command_event.clear()
-            return
+    # Everything below can be slow: a battery query, a chat reply, a cloud
+    # model call. It deliberately runs without command_lock so F7/F8/F9 and
+    # the voice listener are not frozen while the answer is produced.
+    instant = route_utterance(command)
+    if instant:
+        print(f"\n{instant}")
+        speak(instant)
+        mark_conversation()
+        # A question must never become the active task, and must never
+        # interrupt one, so no command event is set here.
+        return
 
-        # A bare "stop" cancels the current task without creating a new one.
-        if is_stop_only_command(command):
-            log_event("VOICE", "Stop requested by voice.")
-            pending_commands.clear()
-            latest_command = None
-            if task_active:
-                stop_event.set()
-            command_event.clear()
-            return
-
-        # An answer to a pending confirmation is not a command and must not be
-        # treated as one.
-        if confirmation_pending:
-            answer_word = normalize_voice_text(command)
-            if answer_word in CONFIRMATION_WORDS or answer_word in CANCEL_WORDS:
-                log_event("SAFETY", f"Answer to a pending confirmation: {command}")
-                latest_command = command
-                command_event.set()
-                return
-
-        # A question the machine can answer is answered here and goes no
-        # further: no plan, no screenshots, no model call. This sits above the
-        # intent gate on purpose, because that gate used to throw questions
-        # away as "conversation".
-        instant = route_utterance(command)
-        if instant:
-            print(f"\n{instant}")
-            speak(instant)
-            mark_conversation()
-            # A question must never become the active task, and must never
-            # interrupt one, so no command event is set here.
-            return
-
-        # Stage 2: the microphone is always listening, so this is the last
-        # point where a stray sound can be stopped from becoming a task. It
-        # runs after the wake, sleep, stop and question paths, which must never
-        # be gated, and it only refuses -- it never rewrites the command.
-        refusal = command_intent_gate(command)
-        if refusal:
-            addressed = bool(woke_up or conversation_open())
-            if CHAT_ENABLED and addressed:
-                answer = conversation_response(command, True)
-                if answer:
-                    print(f"\n{answer}")
-                    speak(answer)
-                    mark_conversation()
-                    return
-                log_event("CHAT", "No chat answer was available for: "
-                                  f"{command}")
-                speak("I couldn't answer that one.")
+    # Stage 2: the microphone is always listening, so this is the last
+    # point where a stray sound can be stopped from becoming a task. It
+    # runs after the wake, sleep, stop and question paths, which must never
+    # be gated, and it only refuses -- it never rewrites the command.
+    refusal = command_intent_gate(command)
+    if refusal:
+        addressed = bool(woke_up or conversation_open())
+        if CHAT_ENABLED and addressed:
+            answer = conversation_response(command, True)
+            if answer:
+                print(f"\n{answer}")
+                speak(answer)
                 mark_conversation()
                 return
-
-            log_event("VOICE", f"Ignored, does not look like a command "
-                                f"({refusal}): {command}")
+            log_event("CHAT", "No chat answer was available for: "
+                              f"{redact_command(command)}")
+            speak("I couldn't answer that one.")
+            mark_conversation()
             return
 
-        normalized = normalize_voice_text(command)
+        log_event("VOICE", f"Ignored, does not look like a command "
+                            f"({refusal}): {redact_command(command)}")
+        return
+
+    normalized = normalize_voice_text(command)
+    queued = False
+    started = False
+
+    with command_lock:
+        # A hotkey or a sleep command may have changed the state while the
+        # question was being answered.
+        if not agent_awake:
+            log_event("VOICE",
+                      f"Ignored while asleep: {redact_command(command)}")
+            return
+
+        # A confirmation may have started while this command was being
+        # classified. It cannot be the answer to that confirmation.
+        if confirmation_pending:
+            confirmation_cancel_event.set()
+            log_event("SAFETY", "A new command arrived during confirmation; "
+                                "cancelling the action.")
+            if task_active:
+                stop_event.set()
 
         if task_active:
             # Repeating the command that is already running must not cancel it.
@@ -4940,31 +5834,34 @@ def submit_latest_command(command):
                     and time.time() - _active_command_at
                     <= COMMAND_DEDUP_SECONDS):
                 log_event("VOICE", "Duplicate command ignored while the same "
-                                   f"task is running: {command}")
+                                   f"task is running: {redact_command(command)}")
                 return
 
             if any(normalize_voice_text(item) == normalized
                    for item in pending_commands):
                 log_event("VOICE", "Duplicate command ignored; already "
-                                   f"queued: {command}")
+                                   f"queued: {redact_command(command)}")
                 return
 
             if len(pending_commands) >= MAX_PENDING_COMMANDS:
                 dropped = pending_commands.popleft()
                 log_event("VOICE", "Pending queue full; dropped the oldest "
-                                   f"command: {dropped}")
+                                   f"command: {redact_command(dropped)}")
             pending_commands.append(command)
-            latest_command = command
             log_event("VOICE", "Command queued behind the running task: "
-                               f"{command}")
-            speak("Queued.")
-            return
+                               f"{redact_command(command)}")
+            queued = True
+        else:
+            latest_command = command
+            started = True
 
-        latest_command = command
-
-    _play_ack()
-    speak("Okay.")
-    command_event.set()
+    if queued:
+        speak("Queued.")
+        return
+    if started:
+        _play_ack()
+        speak("Okay.")
+        command_event.set()
 
 
 # ---- transcription ---------------------------------------------------------
@@ -5081,8 +5978,42 @@ def describe_voice_engine() -> str:
             f"Expect dropped words; set GROQ_API_KEY for the Whisper path.")
 
 
-def voice_listener():
-    """Keep the microphone open and continuously listen for commands."""
+def describe_vad_result(result) -> str:
+    """
+    A compact, log-safe summary of why a capture did or did not contain speech.
+
+    A bare "no speech" line cannot distinguish a quiet room from a gate set too
+    high or a device that delivered no frames. These fields are the evidence
+    needed to tell those cases apart after an intermittent miss.
+    """
+    if result is None:
+        return "no capture result"
+    try:
+        level = float(getattr(result, "level", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        level = 0.0
+    parts = [
+        f"engine={getattr(result, 'engine', 'unknown')}",
+        f"level={level:.4f}",
+        f"frames={int(getattr(result, 'frames_read', 0) or 0)}",
+    ]
+    failures = int(getattr(result, "read_failures", 0) or 0)
+    if failures:
+        parts.append(f"read_failures={failures}")
+    error = getattr(result, "stream_error", "")
+    if error:
+        parts.append("error=" + redact(error))
+    return ", ".join(parts)
+
+
+def _voice_listener_session():
+    """
+    One open microphone session: capture, transcribe and submit commands.
+
+    This returns only on shutdown. A device failure is allowed to propagate so
+    voice_listener() can reopen the microphone; catching it here is what used
+    to leave the agent permanently deaf.
+    """
     recognizer = sr.Recognizer()
     recognizer.energy_threshold = 300
     recognizer.dynamic_energy_threshold = True
@@ -5130,9 +6061,12 @@ def voice_listener():
         with sr.Microphone(sample_rate=QWEN_AGENT_CAPTURE_RATE,
                            device_index=capture_device) as source:
             log_banner("VOICE LISTENER STARTED")
+            capture_rate = detected_capture_sample_rate(
+                source, QWEN_AGENT_CAPTURE_RATE)
             log_event("VOICE", "Microphone input: "
                                f"{capture_device_name(capture_device)} "
-                               f"(device={capture_device if capture_device is not None else -1}).")
+                               f"(device={capture_device if capture_device is not None else -1}, "
+                               f"{capture_rate} Hz).")
 
             if getattr(source, "stream", None) is None:
                 # Microphone.__enter__ swallows the device-open error and
@@ -5161,7 +6095,7 @@ def voice_listener():
                 raise RuntimeError(detail)
 
             print("Say any computer command.")
-            print("Newest command replaces the current task.")
+            print(QUEUE_HINT)
             print("Wake: 'Wake up'   Sleep: 'Go to sleep'")
             print(describe_voice_engine())
 
@@ -5195,6 +6129,10 @@ def voice_listener():
             log_event("VOICE", f"Ambient {ambient_level:.4f} ({ambient_db:.0f} dBFS); "
                                f"VAD gate at {QWEN_AGENT_VAD_RESOLVED_FLOOR:.4f} "
                                f"({gate_db:.0f} dBFS).")
+            set_listener_health(
+                "LISTENING",
+                f"microphone open at {capture_rate} Hz",
+                consecutive_failures=0, attempts=0)
 
             # ---- optional local wake word, fed from this stream ----
             #
@@ -5212,22 +6150,10 @@ def voice_listener():
                         and QWEN_AGENT_WAKE_ENGINE in ("auto", "openwakeword")
                         and agent_wakeword.available()):
 
-                    def _local_wake_fired():
-                        global agent_awake
-                        should_wake = False
-                        with command_lock:
-                            if not agent_awake:
-                                agent_awake = True
-                                command_event.clear()
-                                should_wake = True
-
-                        if should_wake:
-                            _play_wake_chime()
-                            print("\nWAKE MODE: AWAKE")
-                            log_event("WAKE", "Local wake word detected.")
-                            speak("Yes?")
+                    wake_stream_errors = 0
 
                     def _wake_frame():
+                        nonlocal wake_stream_errors
                         # Called from the wake listener thread. Only one of
                         # this thread and the capture path reads the stream at
                         # a time, because the sleep gate stops the listener
@@ -5249,13 +6175,26 @@ def voice_listener():
                         try:
                             # SpeechRecognition's MicrophoneStream.read()
                             # takes only a size; it forwards to PyAudio itself.
-                            return active_stream.read(wake_frame_samples)
-                        except Exception:
+                            data = active_stream.read(wake_frame_samples)
+                            wake_stream_errors = 0
+                            return data
+                        except Exception as error:
+                            # Returning b"" forever kept a dead stream hidden:
+                            # the lane looked alive, so the sleep gate never
+                            # restarted it. Ending the lane hands control back
+                            # to the restart/fallback logic above.
+                            wake_stream_errors += 1
+                            if wake_stream_errors >= MIC_STREAM_ERROR_LIMIT:
+                                log_event(
+                                    "WAKE", "Wake stream failed "
+                                    f"{wake_stream_errors} times in a row; "
+                                    "ending the wake lane so the microphone "
+                                    f"can be reopened: {redact(error)}")
+                                return None
                             time.sleep(0.02)
                             return b""
 
-                    wake_sample_rate = int(getattr(
-                        source, "SAMPLE_RATE", QWEN_AGENT_CAPTURE_RATE))
+                    wake_sample_rate = capture_rate
                     wake_frame_samples = max(
                         1, int(wake_sample_rate
                                * QWEN_AGENT_WAKE_FRAME_MS / 1000.0))
@@ -5272,18 +6211,33 @@ def voice_listener():
                         frame_ms=QWEN_AGENT_WAKE_FRAME_MS,
                         frame_provider=_wake_frame,
                         vad_threshold=QWEN_AGENT_WAKE_VAD_THRESHOLD,
+                        sample_rate=wake_sample_rate,
                     )
                     local_wake_ready = True
                     log_event("WAKE", "Local wake word ready: "
                                       f"{QWEN_AGENT_WAKE_MODEL} "
                                       f"(sensitivity {QWEN_AGENT_WAKE_SENSITIVITY}, "
-                                      f"{QWEN_AGENT_WAKE_FRAME_MS} ms frames). "
+                                      f"{QWEN_AGENT_WAKE_FRAME_MS} ms frames at "
+                                      f"{wake_sample_rate} Hz source, "
+                                      f"{agent_wakeword.MODEL_SAMPLE_RATE} Hz model). "
                                       "It listens only while the agent is asleep.")
             except Exception as error:
                 log_event("WAKE", f"Local wake word unavailable, using text wake: "
                                   f"{redact(error)}")
                 local_wake_listener = None
                 local_wake_ready = False
+
+            # Consecutive failures inside this one open session. It resets on
+            # every normal pass, so only a stream that keeps failing reaches
+            # the limit and asks the supervisor for a fresh device.
+            consecutive_errors = 0
+            # A transcription service outage is tracked separately. It must
+            # never consume the device-recovery budget or reopen a healthy
+            # microphone; it only slows the retry rate.
+            consecutive_service_errors = 0
+            # Log the pause/resume transition once per prompt instead of on
+            # every 50 ms poll.
+            confirmation_pause_logged = False
 
             while True:
                 try:
@@ -5349,6 +6303,23 @@ def voice_listener():
                                 break
                             continue
 
+                    # A spoken confirmation needs the same lock the listener
+                    # holds. Pause the capture/reacquire loop while the prompt
+                    # is queued or playing, or the speaker worker can starve.
+                    # The event is cleared before the answer window opens, so
+                    # the listener captures the yes/no reply.
+                    if confirmation_prompt_playing.is_set():
+                        if not confirmation_pause_logged:
+                            log_event("VOICE", "Capture paused while the "
+                                               "confirmation prompt plays.")
+                            confirmation_pause_logged = True
+                        time.sleep(0.05)
+                        continue
+                    if confirmation_pause_logged:
+                        log_event("VOICE", "Capture resumed for the "
+                                           "confirmation answer.")
+                        confirmation_pause_logged = False
+
                     # The lock is held across listening AND transcription, so
                     # the agent cannot capture or transcribe its own voice. It
                     # is taken after each utterance finishes, so a command the
@@ -5359,12 +6330,14 @@ def voice_listener():
                         # checked here and nowhere else, so it cannot be
                         # bypassed by any other route into the agent.
                         if mic_muted:
+                            consecutive_errors = 0
                             time.sleep(0.15)
                             continue
 
                         set_voice_state("CAPTURING")
 
                         audio = None
+                        capture_result = None
                         try:
                             # "off" and "sr" mean: do not run a capture VAD at
                             # all and let SpeechRecognition decide. Any other
@@ -5377,8 +6350,7 @@ def voice_listener():
                                     capture_result = agent_vad.capture_utterance(
                                         timeout=QWEN_AGENT_CAPTURE_TIMEOUT,
                                         phrase_time_limit=QWEN_AGENT_CAPTURE_MAX_SECONDS,
-                                        sample_rate=getattr(source, "SAMPLE_RATE",
-                                                            QWEN_AGENT_CAPTURE_RATE),
+                                        sample_rate=capture_rate,
                                         sample_width=2,
                                         frame_ms=QWEN_AGENT_CAPTURE_FRAME_MS,
                                         engine=QWEN_AGENT_CAPTURE_ENGINE,
@@ -5399,7 +6371,39 @@ def voice_listener():
                                         webrtc_mode=QWEN_AGENT_VAD_WEBRTC_MODE,
                                         webrtc_frame_ms=QWEN_AGENT_VAD_WEBRTC_FRAME_MS,
                                         silero_ref=QWEN_AGENT_VAD_SILERO_REF,
+                                        read_failure_limit=MIC_STREAM_ERROR_LIMIT,
                                     )
+                                    if (capture_result is not None
+                                            and capture_result.stream_error
+                                            and not (capture_result.has_speech
+                                                     and capture_result.audio_bytes)):
+                                        # A raising read is a dead stream, not
+                                        # silence. Count every consecutive
+                                        # failure; the session ends when the
+                                        # bounded budget is exhausted.
+                                        failed_reads = max(
+                                            1, int(capture_result.read_failures))
+                                        set_listener_health(
+                                            "DEGRADED",
+                                            "microphone read failed: "
+                                            + redact(capture_result.stream_error),
+                                            consecutive_failures=(
+                                                consecutive_errors + failed_reads))
+                                        log_event(
+                                            "VOICE",
+                                            "Microphone read failed "
+                                            f"{failed_reads} time(s) in a row; "
+                                            "not treating it as silence: "
+                                            f"{redact(capture_result.stream_error)}")
+                                        consecutive_errors = \
+                                            next_stream_failure_count(
+                                                consecutive_errors,
+                                                failures=failed_reads)
+                                        set_voice_state("IDLE")
+                                        time.sleep(min(
+                                            0.5,
+                                            mic_retry_delay(consecutive_errors)))
+                                        continue
                                     if (capture_result is not None
                                             and capture_result.has_speech
                                             and capture_result.audio_bytes):
@@ -5413,12 +6417,36 @@ def voice_listener():
                                             f"{len(capture_result.audio_bytes)} bytes "
                                             f"via {capture_result.engine} "
                                             f"(votes {capture_result.votes}).")
+                                        if capture_result.stream_error:
+                                            log_event(
+                                                "VOICE",
+                                                "Microphone read failed after "
+                                                "speech was captured; using the "
+                                                "audio already received: "
+                                                + redact(
+                                                    capture_result.stream_error))
                                     elif capture_result is not None and \
                                             not capture_result.has_speech:
-                                        log_event("VOICE", "Capture found no speech; "
-                                                          "skipping transcription.")
+                                        log_event(
+                                            "VOICE",
+                                            "Capture found no speech; skipping "
+                                            "transcription ("
+                                            + describe_vad_result(capture_result)
+                                            + ").")
                                         set_voice_state("IDLE")
+                                        if capture_result.frames_read > 0:
+                                            # Successful non-empty reads are
+                                            # evidence of a healthy stream,
+                                            # even when nobody spoke.
+                                            consecutive_errors = 0
+                                            mark_listener_healthy(
+                                                "microphone is delivering audio")
+                                        # No frames at all is not evidence of
+                                        # health, so the failure counter is
+                                        # deliberately left alone.
                                         continue
+                                except MicrophoneStreamLost:
+                                    raise
                                 except Exception as error:
                                     log_event("VOICE", f"Capture engine failed; "
                                                       f"using SpeechRecognition: "
@@ -5449,9 +6477,14 @@ def voice_listener():
                                         energy_threshold=QWEN_AGENT_VAD_RESOLVED_FLOOR,
                                     )
                                     if not vad_result.has_speech:
-                                        log_event("VOICE", "VAD found no speech; "
-                                                           "skipping transcription.")
+                                        log_event(
+                                            "VOICE",
+                                            "VAD found no speech; skipping "
+                                            "transcription ("
+                                            + describe_vad_result(vad_result)
+                                            + ").")
                                         set_voice_state("IDLE")
+                                        consecutive_errors = 0
                                         continue
                                     if vad_result.audio_bytes and \
                                             vad_result.audio_bytes != audio.get_raw_data():
@@ -5478,35 +6511,68 @@ def voice_listener():
                     # A chat reply can take seconds, and holding the lock for
                     # that long would also hold up the spoken answer.
                     if command:
-                        log_event("VOICE", f"User: {command}")
+                        log_event("VOICE", f"User: {redact_command(command)}")
                         submit_latest_command(command)
+
+                    # A complete capture/transcription pass means the stream
+                    # and the service are both working, whatever happened
+                    # before it.
+                    consecutive_errors = 0
+                    consecutive_service_errors = 0
+                    mark_listener_healthy(
+                        "microphone and transcription are working")
 
                 except sr.WaitTimeoutError:
                     # Normal: no speech during this short listening window.
+                    consecutive_errors = 0
                     continue
 
+                except MicrophoneStreamLost:
+                    # The bounded read-failure budget is spent. Hand the dead
+                    # stream to the supervisor instead of pretending it was
+                    # silence and looping forever.
+                    raise
+
                 except sr.UnknownValueError:
+                    # The service answered; only the speech was unclear. That
+                    # is evidence the transcription path is reachable.
+                    consecutive_errors = 0
+                    consecutive_service_errors = 0
+                    mark_listener_healthy("speech was captured and sent")
                     speak("Sorry, say that again.")
                     continue
 
                 except sr.RequestError as e:
                     print("Speech recognition error:", e)
-                    time.sleep(2)
+                    # A cloud outage is not a dead microphone. It gets its own
+                    # counter and backoff; the device recovery budget is
+                    # untouched, so a healthy microphone is never reopened
+                    # over a transcription-service failure.
+                    consecutive_service_errors += 1
+                    detail = (
+                        "speech recognition service unavailable "
+                        f"({consecutive_service_errors} consecutive "
+                        f"failure(s)): {redact(e)}")
+                    set_listener_health(
+                        "DEGRADED", detail,
+                        consecutive_failures=consecutive_errors)
+                    log_event(
+                        "VOICE",
+                        detail + "; the microphone remains open")
+                    time.sleep(
+                        transcription_retry_delay(
+                            consecutive_service_errors))
+                    continue
 
                 except Exception as e:
                     print("Microphone error:", e)
+                    set_listener_health(
+                        "DEGRADED",
+                        f"microphone session error: {redact(e)}",
+                        consecutive_failures=consecutive_errors + 1)
+                    consecutive_errors = next_stream_failure_count(
+                        consecutive_errors)
                     time.sleep(2)
-
-    except Exception as e:
-        # An empty message here once hid a dead listener for weeks. Name the
-        # exception type and put it in the log, not only on the console.
-        detail = f"{type(e).__name__}: {e}".strip()
-        print("Could not start microphone listener:", detail)
-        try:
-            log_event("VOICE", f"Microphone listener stopped: {redact(detail)}")
-        except Exception:
-            pass
-        command_event.set()
 
     finally:
         try:
@@ -5516,21 +6582,57 @@ def voice_listener():
             pass
 
 
+def voice_listener():
+    """
+    Keep the microphone available, reopening it after a device failure.
+
+    The supervisor is the fix for a listener that used to die permanently on
+    the first device error. It retries with capped backoff, resets the budget
+    after a healthy session, and gives up only after a bounded number of
+    consecutive failures. Health is published on every transition so the main
+    loop never claims to be listening with a dead microphone.
+    """
+    set_listener_health("STARTING", "opening the microphone")
+
+    def _on_failure(detail, attempt, max_attempts):
+        set_listener_health(
+            "DEGRADED",
+            f"microphone failed ({attempt}/{max_attempts}); reopening",
+            attempts=attempt)
+
+    def _give_up(detail):
+        # Wake the main loop so it is not left waiting for a command that can
+        # no longer arrive, and say so in the log with the real reason.
+        print("Could not start microphone listener:", detail)
+        set_listener_health(
+            "UNHEALTHY",
+            "microphone recovery exhausted: " + redact(detail))
+        command_event.set()
+
+    result = supervise_voice_listener(
+        _voice_listener_session,
+        on_give_up=_give_up,
+        on_failure=_on_failure)
+    if result:
+        set_listener_health("STOPPED", "voice listener stopped")
+    return result
+
+
 def get_latest_command(timeout=None, prefer_queue=True, track_active=True):
     """
     Wait for a command, then atomically make it the active task.
 
     Pending commands are served first, unless 'prefer_queue' is false. That
-    exception exists for a spoken confirmation: its yes/no answer is the newest
-    utterance, not the next queued task, and taking a queued command would
-    cancel the sensitive action by accident.
+    exception remains for callers that need the newest un-taken utterance
+    without consuming the task queue. Spoken confirmations no longer use it:
+    they have their own answer slot, so a queued task can never be read as a
+    yes/no reply.
 
-    'track_active' is false for a confirmation answer too. "yes" is not the
-    command that is running, and recording it as the active command would let a
-    later repeat of the real command be queued twice.
+    'track_active' is false when the caller does not want the utterance
+    recorded as the command that is running.
 
-    'timeout' bounds the wait; it exists for the spoken confirmation, which has
-    to stop waiting and cancel if nobody answers.
+    'timeout' bounds the wait; it exists for callers that must stop waiting
+    and give up if nobody answers.
     """
     global latest_command, task_active, _active_command_norm, _active_command_at
 
@@ -5598,12 +6700,15 @@ hotkey_listener = None
 
 def hotkey_stop_and_sleep(label="F8"):
     """F8: abandon the running task and sleep until F9."""
-    global agent_awake, latest_command
+    global agent_awake, latest_command, confirmation_answer
 
     with command_lock:
         agent_awake = False
         latest_command = None
         pending_commands.clear()
+        confirmation_answer = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.set()
         command_event.clear()
         if task_active:
             stop_event.set()
@@ -5620,8 +6725,18 @@ def hotkey_wake(label="F9"):
         agent_awake = True
         command_event.clear()
 
-    _play_wake_chime()
-    print("\nWAKE MODE: AWAKE")
+    health = listener_health_snapshot()
+    if health["status"] == "UNHEALTHY":
+        log_event("HOTKEY", f"{label}: agent awake, but voice input is "
+                            "unavailable: the microphone listener stopped "
+                            "after repeated failures. Hotkeys still work; "
+                            "restart the agent to restore voice.")
+        return
+    _announce_wake()
+    if health["status"] == "DEGRADED":
+        log_event("HOTKEY", f"{label}: agent awake; the microphone is being "
+                            "reopened after a failure.")
+        return
     log_event("HOTKEY", f"{label}: agent awake and listening.")
 
 
@@ -5644,7 +6759,7 @@ def toggle_microphone_mute() -> bool:
     stopped by this, because muting the microphone is about privacy and not
     about cancelling work in progress.
     """
-    global mic_muted
+    global mic_muted, latest_command, confirmation_answer
     mic_muted = not mic_muted
 
     if mic_muted:
@@ -5655,6 +6770,13 @@ def toggle_microphone_mute() -> bool:
         shut_up()
         with command_lock:
             pending_commands.clear()
+            # Nothing that arrived through the microphone may survive the
+            # switch being turned off, including a spoken confirmation answer
+            # or the command that was about to start.
+            latest_command = None
+            confirmation_answer = None
+            confirmation_answer_event.clear()
+            confirmation_cancel_event.set()
         print("\nMICROPHONE MUTED. Nothing is being recorded. Press F7 to unmute.")
         log_event("HOTKEY", "Microphone muted. The agent cannot hear anything "
                             "until F7 is pressed again.")
@@ -5676,12 +6798,15 @@ def hotkey_toggle_mic(label="F7"):
 
 def hotkey_shutdown(label="Ctrl+F8"):
     """Ctrl+F8: stop everything and exit the process."""
-    global latest_command
+    global latest_command, confirmation_answer
 
     log_event("HOTKEY", f"{label}: shutting the agent down.")
     with command_lock:
         latest_command = None
         pending_commands.clear()
+        confirmation_answer = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.set()
         stop_event.set()
     shutdown_event.set()
     command_event.set()
@@ -5816,6 +6941,10 @@ class TaskEngine:
         self._action_history: deque = deque(maxlen=8)
         self._failed_verification_streak = 0
         self._recovery_tried: List[str] = []
+        # A planner WAIT is a settle hint, not a repeatable subgoal. Tracking
+        # the subgoals whose planned WAIT has already run lets the next
+        # iteration fall through to _decide instead of replaying it forever.
+        self._planned_waits_used: set = set()
 
     # ---------- small helpers ----------
 
@@ -5843,8 +6972,9 @@ class TaskEngine:
     def log_step_start(self, subgoal: "Subgoal") -> None:
         state = self.state
         log_event("TASK", f"[STEP {subgoal.index}/{len(state.plan)}] "
-                          f"{subgoal.instruction}")
-        print(f"[STEP {subgoal.index}/{len(state.plan)}] {subgoal.instruction}",
+                          f"{redact_command(subgoal.instruction)}")
+        print(f"[STEP {subgoal.index}/{len(state.plan)}] "
+              f"{redact_command(subgoal.instruction)}",
               flush=True)
 
     def log_step_result(self, subgoal: "Subgoal", result: Dict[str, Any]) -> None:
@@ -5889,16 +7019,16 @@ class TaskEngine:
 
         if self._no_change_count >= MAX_IDENTICAL_ACTIONS:
             self.loop_warnings += 1
-            log_event("LOOP", f"same action repeated: {action.signature} "
+            log_event("LOOP", f"same action repeated: {action.safe_signature} "
                               f"{self._no_change_count} times with no screen change")
             state.loop_warning = (
-                f"WARNING: you already tried {action.signature} "
+                f"WARNING: you already tried {action.safe_signature} "
                 f"{self._no_change_count} times and the screen never changed. "
                 "Do NOT repeat it. Choose a different route."
             )
         elif self._no_change_count == 2:
             state.loop_warning = (
-                f"WARNING: {action.signature} already produced no screen change "
+                f"WARNING: {action.safe_signature} already produced no screen change "
                 "once. If it does not work now, use a different route."
             )
 
@@ -5971,26 +7101,269 @@ class TaskEngine:
 
     # ---------- action execution ----------
 
+    def _input_target_risk(self) -> Dict[str, Any]:
+        """Best available identity of the window that would receive input."""
+        try:
+            import agent_windows
+            return agent_windows.input_target_risk()
+        except Exception as error:
+            # No identity is not the same as a safe identity. Require a
+            # confirmation rather than typing into an unknown foreground.
+            return {
+                "hwnd": 0, "title": "", "process": "", "class_name": "",
+                "identified": False, "requires_confirmation": True,
+                "reason": (f"the foreground window could not be identified: "
+                           f"{redact(error)}"),
+            }
+
+    def _confirmation_expected(self, action: Action) -> str:
+        """The expected result with user-typed content removed for the prompt."""
+        expected = self.state.expected_result or "not set"
+        for key in SENSITIVE_TEXT_PARAMS.get(action.name, ()):
+            value = action.params.get(key)
+            if value is not None and str(value):
+                expected = expected.replace(str(value), _redacted_value(value))
+        return expected
+
     def _execute_action(self, action: Action) -> Tuple[bool, str, str]:
         """Run one action. Returns (ok, error, information_for_the_model)."""
         spec = ACTION_SPECS[action.name]
         information = ""
+        already_confirmed = False
+        uia_fingerprint = ""
+        focused_unknown_approved = False
 
+        # ---- password-field gate -----------------------------------------
+        # TYPE and PASTE are checked before any prompt, so a password field is
+        # refused outright. UNKNOWN is not safe: it is added to the input-risk
+        # decision below and requires an explicit answer.
+        focused_status = None
+        if action.name in SENSITIVE_TEXT_ACTIONS:
+            focused_status = inspect_focused_control_safety()
+            if focused_status.get("status") == "PASSWORD":
+                reason = ("the focused control is a password field, so no "
+                          "text was entered")
+                self.state.errors.append(f"{action.name}: {reason}")
+                log_event("SAFETY",
+                          f"{action.name} refused: the focused control is a "
+                          "password field")
+                return False, reason, ""
+
+        # ---- the original Phase 1/2 sensitive-action gate ----------------
         if spec.sensitive:
-            if CONFIRM_ALL_SENSITIVE_ACTIONS:
+            if SKIP_CONFIRMATION:
                 log_event("SAFETY",
                           f"Confirmation layer disabled by configuration: {action.describe()}")
             else:
                 approved = wait_for_confirmation(
                     f"Qwen wants to execute: {action.describe()}\n"
-                    f"Expected: {self.state.expected_result}",
+                    f"Expected: {self._confirmation_expected(action)}",
                     self.interruption_event
                 )
                 if self.interrupted():
                     return False, "interrupted during confirmation", ""
                 if not approved:
-                    self.state.cancelled_actions.append(action.signature)
+                    self.state.cancelled_actions.append(action.safe_signature)
                     return False, "cancelled by the user", ""
+                already_confirmed = True
+
+        # ---- conditional confirmation for UIA mutations ------------------
+        # The target is resolved BEFORE the prompt, so the user is asked about
+        # the real window and control rather than the model's description. A
+        # password field, an ambiguous locator or a target that cannot be read
+        # is refused here and never reaches the executor.
+        if action.name in ("UIA_CLICK_CONTROL", "UIA_SET_TEXT"):
+            try:
+                import agent_uia
+            except Exception as error:
+                return False, f"UI Automation is unavailable: {redact(error)}", ""
+            preview = agent_uia.preview_target(action.name, action.params)
+            if not preview.get("ok") or preview.get("refused"):
+                reason = str(preview.get("reason")
+                             or "the UIA target could not be resolved safely")
+                self.state.errors.append(f"{action.name}: {reason}")
+                log_event("SAFETY",
+                          f"{action.name} refused before execution: {reason}")
+                return False, reason, ""
+            if preview.get("requires_confirmation") and not already_confirmed:
+                if SKIP_CONFIRMATION:
+                    log_event("SAFETY",
+                              "UIA confirmation disabled by configuration: "
+                              f"{action.describe()}")
+                else:
+                    approved = wait_for_confirmation(
+                        f"Qwen wants to use {action.name} on a target that "
+                        "needs confirmation.\n"
+                        f"Resolved target: {preview.get('description', '')}\n"
+                        f"Reason: {preview.get('reason', '')}\n"
+                        f"Expected: {self._confirmation_expected(action)}",
+                        self.interruption_event
+                    )
+                    if self.interrupted():
+                        return False, "interrupted during confirmation", ""
+                    if not approved:
+                        self.state.cancelled_actions.append(action.safe_signature)
+                        log_event("SAFETY",
+                                  f"The user cancelled {action.describe()}")
+                        return False, "cancelled by the user", ""
+                    already_confirmed = True
+            uia_fingerprint = str(preview.get("fingerprint") or "")
+
+        # ---- shell / Run-dialog input gate -------------------------------
+        # Typing into a terminal or the Run dialog is running a command, even
+        # though the action is called TYPE. It needs the same explicit consent
+        # as a sensitive action, and an unidentifiable foreground is treated
+        # as unsafe rather than assumed harmless.
+        input_risk = None
+        if action.name in INPUT_ACTIONS:
+            input_risk = self._input_target_risk()
+            focused_unknown = bool(
+                focused_status
+                and focused_status.get("status") == "UNKNOWN")
+            if focused_unknown:
+                input_risk = dict(input_risk)
+                reasons = [str(input_risk.get("reason") or "").strip(),
+                           "the focused control's password status could not "
+                           "be determined"]
+                input_risk["reason"] = "; ".join(
+                    reason for reason in reasons if reason)
+                input_risk["requires_confirmation"] = True
+                input_risk["focused_control_unknown"] = True
+
+            needs_input_confirmation = bool(
+                input_risk.get("requires_confirmation"))
+            if needs_input_confirmation and (
+                    not already_confirmed or focused_unknown):
+                if SKIP_CONFIRMATION:
+                    if focused_unknown:
+                        reason = ("the focused control's password status could "
+                                  "not be determined, and confirmations are "
+                                  "disabled, so no input was sent")
+                        self.state.errors.append(f"{action.name}: {reason}")
+                        log_event("SAFETY",
+                                  f"{action.name} refused: {reason}")
+                        return False, reason, ""
+                    log_event("SAFETY",
+                              "Input-target confirmation disabled by "
+                              f"configuration: {action.describe()}")
+                else:
+                    approved = wait_for_confirmation(
+                        "Qwen wants to send keyboard input to a window that "
+                        "can run commands, or that could not be identified.\n"
+                        f"Action: {action.describe()}\n"
+                        f"Foreground window: "
+                        f"'{input_risk.get('title') or '(untitled)'}' "
+                        f"({input_risk.get('process') or 'unknown process'}, "
+                        f"class {input_risk.get('class_name') or 'unknown'})\n"
+                        f"Reason: {input_risk.get('reason') or 'unidentified target'}\n"
+                        f"Expected: {self._confirmation_expected(action)}",
+                        self.interruption_event
+                    )
+                    if self.interrupted():
+                        return False, "interrupted during confirmation", ""
+                    if not approved:
+                        self.state.cancelled_actions.append(action.safe_signature)
+                        log_event("SAFETY",
+                                  f"The user cancelled input to "
+                                  f"{input_risk.get('title') or 'the foreground window'}")
+                        return False, "cancelled by the user", ""
+                    already_confirmed = True
+                    focused_unknown_approved = focused_unknown
+
+            # The foreground can change while the user is answering. Sending
+            # the keystrokes to the new window would bypass the decision that
+            # was just made, so the identity is checked again.
+            recheck = self._input_target_risk()
+            if not SKIP_CONFIRMATION:
+                if (int(recheck.get("hwnd") or 0)
+                        != int(input_risk.get("hwnd") or 0)):
+                    return False, ("the foreground window changed while the "
+                                   "action was being approved, so no input "
+                                   "was sent"), ""
+                if (recheck.get("requires_confirmation")
+                        and not already_confirmed):
+                    return False, ("the foreground window now needs "
+                                   "confirmation, so no input was sent"), ""
+
+        # ---- optional confirm-every-action gate --------------------------
+        # The gates above may already have asked about a sensitive action, a
+        # risky UIA target, or keyboard input. This catch-all asks about every
+        # remaining action when the user requested it. It runs after target
+        # resolution so an unsafe target is refused before the user is asked
+        # to approve it.
+        general_confirmed = False
+        if (CONFIRM_EVERY_ACTION and not SKIP_CONFIRMATION
+                and not already_confirmed):
+            approved = wait_for_confirmation(
+                f"Qwen wants to execute: {action.describe()}\n"
+                f"Expected: {self._confirmation_expected(action)}",
+                self.interruption_event
+            )
+            if self.interrupted():
+                return False, "interrupted during confirmation", ""
+            if not approved:
+                self.state.cancelled_actions.append(action.safe_signature)
+                log_event("SAFETY", f"The user cancelled {action.describe()}")
+                return False, "cancelled by the user", ""
+            already_confirmed = True
+            general_confirmed = True
+
+        # A generic confirm-every prompt can also give the foreground time to
+        # change. Keyboard input must still go to the window that was checked
+        # before the prompt, or the approval would be attached to the wrong
+        # target.
+        if general_confirmed and action.name in INPUT_ACTIONS:
+            recheck = self._input_target_risk()
+            if (int(recheck.get("hwnd") or 0)
+                    != int(input_risk.get("hwnd") or 0)):
+                return False, ("the foreground window changed while the "
+                               "action was being approved, so no input was "
+                               "sent"), ""
+            if recheck.get("requires_confirmation"):
+                return False, ("the foreground window now needs confirmation, "
+                               "so no input was sent"), ""
+
+        # ---- final focused-control check ---------------------------------
+        # Focus can move while any confirmation is on screen. Re-inspect the
+        # control that would now receive the text, immediately before typing.
+        # A password field is always refused; UNKNOWN is refused unless the
+        # user just approved that exact uncertainty. No value is ever read.
+        if action.name in SENSITIVE_TEXT_ACTIONS:
+            final_status = inspect_focused_control_safety()
+            final_verdict = final_status.get("status")
+            if final_verdict == "PASSWORD":
+                reason = ("the focused control is a password field, so no "
+                          "text was entered")
+                self.state.errors.append(f"{action.name}: {reason}")
+                log_event("SAFETY",
+                          f"{action.name} refused: the focused control became "
+                          "a password field before execution")
+                return False, reason, ""
+            if final_verdict == "UNKNOWN" and not focused_unknown_approved:
+                reason = ("the focused control's password status could not be "
+                          "determined, so no text was entered")
+                self.state.errors.append(f"{action.name}: {reason}")
+                log_event("SAFETY",
+                          f"{action.name} refused: the focused control's "
+                          "password status was unknown at execution time")
+                return False, reason, ""
+
+        # A resolved target is pinned by fingerprint, so a control that moves
+        # or is replaced after confirmation is refused by the backend.
+        if action.name in ("UIA_CLICK_CONTROL", "UIA_SET_TEXT"):
+            try:
+                agent_uia.mark_confirmed(
+                    action.name, action.params, uia_fingerprint)
+            except Exception as error:
+                log_event("SAFETY",
+                          f"could not pin the UIA target: {redact(error)}")
+
+        if action.name.startswith("UIA_"):
+            try:
+                import agent_uia
+                agent_uia.clear_last_error()
+            except Exception:
+                pass
 
         log_event("EXECUTOR", f"Executing {action.describe()}")
         started = time.time()
@@ -6005,8 +7378,17 @@ class TaskEngine:
             self.state.errors.append(f"{action.name} was slow ({elapsed:.1f}s)")
 
         if outcome is False:
+            error = "the executor could not perform the action"
+            if action.name.startswith("UIA_"):
+                try:
+                    import agent_uia
+                    detail = agent_uia.last_error()
+                except Exception:
+                    detail = ""
+                if detail:
+                    error = detail
             log_event("EXECUTOR", f"{action.name} reported failure after {elapsed:.2f}s")
-            return False, "the executor could not perform the action", ""
+            return False, error, ""
 
         if isinstance(outcome, str) and outcome:
             information = outcome
@@ -6114,6 +7496,204 @@ class TaskEngine:
 
         return after, changed
 
+    def _programmatic_evidence(self, action: Action):
+        """
+        Three-valued proof read from Windows or the filesystem, or None.
+
+        None means the evidence source itself is unavailable. An Evidence
+        object with status UNKNOWN means it was consulted but could not decide;
+        either way the vision check still gets its chance. SUCCESS and FAILURE
+        are reliable enough to skip the model.
+        """
+        try:
+            import agent_evidence
+            return agent_evidence.evaluate(action.name, action.params)
+        except Exception as error:
+            log_event("VERIFY",
+                      f"programmatic evidence unavailable: {redact(error)}")
+            return None
+
+    def _verify_action(self, action: Action, before, after, changed: bool,
+                       information: str = "") -> Dict[str, Any]:
+        """Apply the verification policy to an action that has already run."""
+        state = self.state
+        spec = ACTION_SPECS[action.name]
+        current = state.current_subgoal
+
+        if spec.verify:
+            state.status = TaskStatus.VERIFYING
+            evidence = self._programmatic_evidence(action)
+            evidence_status = str(
+                getattr(evidence, "status", "") or "").upper()
+            evidence_reason = str(getattr(evidence, "reason", "") or "")
+
+            if evidence_status == VERIFY_SUCCESS:
+                # The operating system already answered the question. Asking a
+                # vision model to grade a screenshot after that adds latency
+                # and a chance of a false negative, not evidence.
+                result = _successful_verification(
+                    f"programmatic evidence: {evidence_reason}", True, False)
+                log_event("VERIFY", f"[PROGRAMMATIC SUCCESS] "
+                                    f"{action.describe()}: {evidence_reason}")
+            elif evidence_status == VERIFY_FAILURE:
+                # Reliable evidence contradicts the executor's success claim.
+                result = _failed_verification(
+                    f"programmatic evidence: {evidence_reason}",
+                    changed, needs="RECOVERY")
+                log_event("VERIFY", f"[PROGRAMMATIC FAILURE] "
+                                    f"{action.describe()}: {evidence_reason}")
+            else:
+                if evidence_status == VERIFY_UNKNOWN and evidence_reason:
+                    log_event("VERIFY",
+                              f"[PROGRAMMATIC UNKNOWN] {action.describe()}: "
+                              f"{evidence_reason}")
+                try:
+                    result = ask_qwen_to_verify(
+                        state,
+                        before,
+                        after,
+                        state.expected_result,
+                        action.describe(),
+                        changed,
+                        expects_change=spec.expects_change
+                    )
+                except Exception as error:
+                    # The verifier is a sensor, not the action. A crash in it
+                    # says nothing about whether the action worked, so it is
+                    # UNKNOWN and never a reason to repeat the action.
+                    log_event("ERROR",
+                              f"Verification raised: {redact(error)}")
+                    result = _unknown_verification(
+                        f"Verification failed: {redact(error)}; the outcome "
+                        "is unknown.", changed)
+            return result
+
+        result = _successful_verification(
+            "no visual result to check for this action", False, False)
+        result["verified"] = False
+        log_event("VERIFY", f"[SKIPPED] {action.describe()} needs no screen check")
+        apply_wait_honesty(result, action)
+
+        # Stage 5b: a step that only asks to LOOK can be answered by
+        # looking. Gemini routinely ends a plan with something like "verify
+        # that the Notepad window is visible", and until now no read-only
+        # result could count as proof, so the engine had to answer a
+        # question with an action. Observed cost of that: the plan's final
+        # observation step re-ran OPEN_APP on an app that was already open,
+        # hit the 5s cmd /c start timeout, fell back to a Windows search,
+        # and burned 11.94s.
+        #
+        # Every one of these must hold. This is deliberately NOT "a
+        # successful read-only action finishes the current step": two of the
+        # fourteen info actions are also sensitive -- COPY_TO_FOLDER and
+        # MOVE_TO_FOLDER return a report while moving files -- so the
+        # sensitive check below is load-bearing, not decorative.
+        evidence_text = (information or "").strip()
+        if (action.name in ACTION_INFO_ACTIONS
+                and not spec.sensitive
+                and evidence_text
+                and current is not None
+                and is_observation_subgoal(current)):
+            result["step_complete"] = True
+            result["reason"] = (f"read-only evidence for an observation "
+                                f"step: {evidence_text[:200]}")
+            # The returned text is the evidence recorded for this step.
+            current.last_action_result = information
+            current.verification = result
+            log_event("VERIFY",
+                      f"Observation step answered by {action.describe()}: "
+                      f"{evidence_text[:120]}")
+
+        # A planned action that has no screen check is finished when its
+        # handler reports success. Without this the subgoal stayed ACTIVE,
+        # so _planned_action returned the same action on every pass: the
+        # log shows STEP_VOLUME running eight times in one task. WAIT is
+        # excluded because waiting proves nothing and is handled above.
+        if (not result.get("step_complete")
+                and current is not None
+                and action.name != "WAIT"
+                and action.name
+                == (current.action_name or "").strip().upper()):
+            result["step_complete"] = True
+            result["reason"] = ("the planned action ran; it has no visual "
+                                "result to verify")
+            log_event("VERIFY", f"{action.describe()} completed its planned "
+                                "subgoal without a screen check")
+
+        return result
+
+    def _reobserve(self, action: Action, before) -> Optional[Dict[str, Any]]:
+        """
+        Look again without running the action a second time.
+
+        Used when verification came back UNKNOWN. A fresh screenshot and a
+        fresh evidence read can resolve the outcome; if they cannot, the
+        caller stops as UNVERIFIED rather than repeating a side effect.
+        """
+        state = self.state
+        after = capture_screen()
+        if after is None:
+            return None
+
+        self._last_screenshot = after
+        state.current_screen = after
+        changed = bool(before is not None and screens_differ(before, after))
+        result = self._verify_action(
+            action, before, after, changed,
+            state.last_action_result or "")
+        signature = record_screen_state(
+            state, after, action.describe(),
+            verified=bool(result.get("success")), changed=changed)
+        self._last_signature = signature
+        state.last_verification = result
+        current = state.current_subgoal
+        if current is not None:
+            current.verification = result
+            self.log_step_result(current, result)
+        return result
+
+    def _resolve_unknown(self, action: Action, before,
+                         result: Dict[str, Any]
+                         ) -> Tuple[Dict[str, Any], bool]:
+        """
+        Re-observe an UNKNOWN outcome without re-running the action.
+
+        Returns (result, resolved). False means the outcome is still unknown
+        after MAX_CONSECUTIVE_UNKNOWNS observations, and the caller must stop
+        as UNVERIFIED instead of trying the action again.
+        """
+        state = self.state
+        spec = ACTION_SPECS.get(action.name)
+        if spec is not None and not spec.repeatable:
+            state.unknown_signatures.add(action.signature)
+
+        for attempt in range(1, MAX_CONSECUTIVE_UNKNOWNS + 1):
+            state.unknown_outcomes += 1
+            log_event("VERIFY",
+                      f"The outcome of {action.describe()} is unknown "
+                      f"({attempt}/{MAX_CONSECUTIVE_UNKNOWNS}): "
+                      f"{result.get('reason', '')}. The action will not be "
+                      "re-run on this basis.")
+            if attempt >= MAX_CONSECUTIVE_UNKNOWNS:
+                return result, False
+            if not self.sleep(UNKNOWN_RECHECK_DELAY_SECONDS):
+                return result, False
+            if self.interrupted():
+                return result, False
+
+            observed = self._reobserve(action, before)
+            if observed is None:
+                continue
+            result = observed
+            status = str(result.get("status") or "").upper()
+            if status != VERIFY_UNKNOWN:
+                log_event("VERIFY",
+                          "Re-observation resolved the unknown outcome as "
+                          f"{status or 'a result'}.")
+                return result, True
+
+        return result, False
+
     def _browser_window_evidence(self, action: Action) -> str:
         """
         Look for a browser window that proves a navigation happened.
@@ -6193,53 +7773,8 @@ class TaskEngine:
         self._last_screenshot = after
         state.current_screen = after
 
-        if spec.verify:
-            state.status = TaskStatus.VERIFYING
-            result = ask_qwen_to_verify(
-                state,
-                before,
-                after,
-                state.expected_result,
-                action.describe(),
-                changed,
-                expects_change=spec.expects_change
-            )
-        else:
-            result = _successful_verification(
-                "no visual result to check for this action", False, False)
-            result["verified"] = False
-            log_event("VERIFY", f"[SKIPPED] {action.describe()} needs no screen check")
-            apply_wait_honesty(result, action)
-
-            # Stage 5b: a step that only asks to LOOK can be answered by
-            # looking. Gemini routinely ends a plan with something like "verify
-            # that the Notepad window is visible", and until now no read-only
-            # result could count as proof, so the engine had to answer a
-            # question with an action. Observed cost of that: the plan's final
-            # observation step re-ran OPEN_APP on an app that was already open,
-            # hit the 5s cmd /c start timeout, fell back to a Windows search,
-            # and burned 11.94s.
-            #
-            # Every one of these must hold. This is deliberately NOT "a
-            # successful read-only action finishes the current step": two of the
-            # fourteen info actions are also sensitive -- COPY_TO_FOLDER and
-            # MOVE_TO_FOLDER return a report while moving files -- so the
-            # sensitive check below is load-bearing, not decorative.
-            evidence_text = (information or "").strip()
-            if (action.name in ACTION_INFO_ACTIONS
-                    and not spec.sensitive
-                    and evidence_text
-                    and current is not None
-                    and is_observation_subgoal(current)):
-                result["step_complete"] = True
-                result["reason"] = (f"read-only evidence for an observation "
-                                    f"step: {evidence_text[:200]}")
-                # The returned text is the evidence recorded for this step.
-                current.last_action_result = information
-                current.verification = result
-                log_event("VERIFY",
-                          f"Observation step answered by {action.describe()}: "
-                          f"{evidence_text[:120]}")
+        result = self._verify_action(
+            action, before, after, changed, information)
 
         # Phase 3: remember the screen state, then look for a screen loop.
         signature = record_screen_state(
@@ -6247,7 +7782,12 @@ class TaskEngine:
             verified=bool(result.get("success")), changed=changed)
         self._last_signature = signature
 
+        result_status = str(result.get("status") or "").upper()
         if result.get("success"):
+            self._failed_verification_streak = 0
+        elif result_status == VERIFY_UNKNOWN:
+            # An unproven outcome is not a failed action and must not feed the
+            # failure/loop machinery.
             self._failed_verification_streak = 0
         else:
             self._failed_verification_streak += 1
@@ -6299,7 +7839,9 @@ class TaskEngine:
             if action is not None:
                 return action
 
-            log_event("QWEN", f"Discarding the answer ({why}): {response[:160]}")
+            log_event("QWEN",
+                      f"Discarding the answer ({why}): "
+                      f"{redact_action_payload(response[:160])}")
             state.errors.append(f"the model produced an unusable action: {why}")
             log_decision_debug("repair-requested", response, why,
                                accepted=False, repaired=True)
@@ -6323,6 +7865,15 @@ class TaskEngine:
         screen shows the same action is looping.
         """
         state = self.state
+        if str(result.get("status") or "").upper() == VERIFY_UNKNOWN:
+            # UNKNOWN is not a failure. Recovery exists to repair a failed
+            # action, and re-running a side effect is exactly what an unknown
+            # outcome forbids.
+            log_event("RECOVERY",
+                      "An unknown outcome is not a failure; recovery was not "
+                      "started.")
+            return
+
         first_reason = result.get("reason", "unknown failure")
         identical_proposals = 0
         current = state.current_subgoal
@@ -6331,7 +7882,8 @@ class TaskEngine:
             reason = result.get("reason", "unknown failure")
             expected = state.expected_result
 
-            state.failed_routes.append(f"{action.signature} -> {reason}")
+            state.failed_routes.append(
+                f"{action.safe_signature} -> {reason}")
 
             if reason.startswith("cancelled"):
                 log_event("RECOVERY", "The user cancelled that action. Moving on.")
@@ -6341,7 +7893,7 @@ class TaskEngine:
             if self._loop_detected():
                 log_event("RECOVERY",
                           f"Stopping recovery: the agent is stuck on "
-                          f"{action.signature}.")
+                          f"{action.safe_signature}.")
                 self._complete_subgoal("FAILED", first_reason)
                 return
 
@@ -6356,12 +7908,13 @@ class TaskEngine:
             state.status = TaskStatus.RECOVERING
             log_event("RECOVERY",
                       f"Attempt {state.retry_count}/{MAX_ACTION_RETRIES}: "
-                      f"{action.signature} did not achieve the expected result ({reason})")
+                      f"{action.safe_signature} did not achieve the expected result ({reason})")
 
             # ---- Phase 3 stage 1: cheap automatic repairs -------------------
             # These need no extra model call, which on this hardware is the
             # difference between recovering quickly and giving up.
-            automatic = recovery_candidates(state, action, self._recovery_tried)
+            automatic = recovery_candidates(
+                state, action, self._recovery_tried, self._input_target_risk())
             recovered = False
 
             for label, candidate in automatic[:MAX_RECOVERY_ATTEMPTS]:
@@ -6380,6 +7933,12 @@ class TaskEngine:
                 state.recovery_history.append(label)
 
                 auto_result, _ = self._perform_action(candidate, after)
+
+                if str(auto_result.get("status") or "").upper() == VERIFY_UNKNOWN:
+                    log_event("RECOVERY",
+                              f"The repair's outcome is unknown: {label}. "
+                              "Stopping recovery rather than repeating it.")
+                    return
 
                 if auto_result["success"]:
                     log_event("RECOVERY", f"Automatic repair worked: {label}")
@@ -6433,7 +7992,7 @@ class TaskEngine:
                 if identical_proposals >= MAX_REPEATED_PROPOSALS:
                     log_event("RECOVERY",
                               f"The model proposed the same action "
-                              f"({action.signature}) {identical_proposals} times. "
+                              f"({action.safe_signature}) {identical_proposals} times. "
                               "It has no alternative route; giving up on this subgoal.")
                     self._complete_subgoal(
                         "FAILED",
@@ -6454,13 +8013,20 @@ class TaskEngine:
             )
             log_event("RECOVERY",
                       f"Trying alternative: {recovery_action.describe()} "
-                      f"(expected: {state.expected_result})")
+                      f"(expected: {self._confirmation_expected(recovery_action)})")
             if current is not None:
                 current.recovery_count += 1
-                current.recovery_log.append(recovery_action.signature)
-            state.recovery_history.append(f"model suggested {recovery_action.signature}")
+                current.recovery_log.append(recovery_action.safe_signature)
+            state.recovery_history.append(
+                f"model suggested {recovery_action.safe_signature}")
 
             result, _ = self._perform_action(recovery_action, after)
+
+            if str(result.get("status") or "").upper() == VERIFY_UNKNOWN:
+                log_event("RECOVERY",
+                          "The alternative route's outcome is unknown. "
+                          "Stopping recovery rather than repeating it.")
+                return
 
             if result["success"]:
                 log_event("RECOVERY", "The alternative route worked.")
@@ -6532,7 +8098,8 @@ class TaskEngine:
 
         headline = success_headline(state)
         detail = (f"in {state.total_actions} action(s), "
-                  f"{state.elapsed():.0f}s - goal: {state.goal}")
+                  f"{state.elapsed():.0f}s - goal: "
+                  f"{redact_command(state.goal)}")
 
         if evidence and evidence.get("unfinished"):
             log_event("TASK", "NOTE: these plan steps were not explicitly "
@@ -6569,7 +8136,9 @@ class TaskEngine:
             self._mark_running()
             log_event("TASK", "FAILED - some requested operations did not succeed:")
             for goal in failed:
-                log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
+                log_event("TASK",
+                          f"  step {goal.index}: "
+                          f"{redact_command(goal.instruction)} ({goal.note})")
             return False
 
         evidence = self._completion_evidence()
@@ -6605,6 +8174,32 @@ class TaskEngine:
                               + " | ".join(evidence["unfinished"]))
 
         return self._report_success(evidence)
+
+    def _finish_unverified(self, action: Action,
+                           result: Dict[str, Any]) -> bool:
+        """
+        Stop honestly when an action's outcome cannot be established.
+
+        This is not a failure report: the action may well have worked. It is
+        also not a success report. Stopping here is the only safe choice when
+        repeating the action could apply the side effect twice.
+        """
+        state = self.state
+        state.status = TaskStatus.UNVERIFIED
+        self._mark_running()
+
+        current = state.current_subgoal
+        if current is not None and current.status == "ACTIVE":
+            current.finished_at = time.time()
+            current.note = "the outcome could not be verified"
+
+        log_event("TASK",
+                  f"UNVERIFIED - {action.describe()} may or may not have "
+                  f"worked, so the task stopped instead of repeating it. "
+                  f"Reason: {result.get('reason', 'unknown')}")
+        speak("I could not confirm whether that worked, so I stopped instead "
+              "of doing it twice.")
+        return False
 
     def _finish_interrupted(self) -> bool:
         state = self.state
@@ -6651,7 +8246,9 @@ class TaskEngine:
             state.status = TaskStatus.FAILED
             log_event("TASK", "FAILED - unfinished operations:")
             for goal in failed:
-                log_event("TASK", f"  step {goal.index}: {goal.instruction} ({goal.note})")
+                log_event("TASK",
+                          f"  step {goal.index}: "
+                          f"{redact_command(goal.instruction)} ({goal.note})")
             # Spoken as one sentence rather than a list. Reading five step
             # descriptions aloud is unusable, and the log keeps the detail for
             # anyone who wants it.
@@ -6690,7 +8287,8 @@ class TaskEngine:
                           f"{len(state.plan)} steps finished.")
         for subgoal in never_started:
             log_event("TASK", f"  step {subgoal.index} was never attempted: "
-                              f"{subgoal.instruction}")
+                              f"{redact_command(subgoal.instruction)}")
+        speak("I couldn't finish within the step limit.")
         return False
 
     # ---------- main loop ----------
@@ -6736,6 +8334,11 @@ class TaskEngine:
 
         kind, value = intent
 
+        if not self._confirm_direct_intent(kind, value):
+            self.state.status = TaskStatus.INTERRUPTED
+            log_event("SAFETY", f"Direct action cancelled: {kind} {value}")
+            return True
+
         if kind == "open_app":
             return self._direct_open_app(value)
         if kind == "close_window":
@@ -6749,6 +8352,41 @@ class TaskEngine:
             return self._direct_search_web(query, engine)
 
         return False
+
+    def _confirm_direct_intent(self, kind: str, value) -> bool:
+        """Apply confirm-every-action to the local fast path.
+
+        The fast path deliberately skips the planner and the engine's action
+        gate, so without this check a documented QWEN_AGENT_CONFIRM_ALL run
+        would still open, close, focus or navigate without asking. Default
+        behaviour is unchanged because CONFIRM_EVERY_ACTION is off unless the
+        user opts in.
+        """
+        if not CONFIRM_EVERY_ACTION or SKIP_CONFIRMATION:
+            return True
+
+        if kind == "search_web":
+            query, engine = value
+            description = f"search the web for {query} ({engine})"
+        else:
+            description = {
+                "open_app": f"open {value}",
+                "close_window": f"close {value}",
+                "focus_window": f"switch to {value}",
+                "open_url": f"open {value}",
+            }.get(kind, f"{kind.replace('_', ' ')} {value}")
+
+        approved = wait_for_confirmation(
+            f"Qwen wants to {description}.\n"
+            f"Expected: {self.state.expected_result or 'the requested change'}",
+            self.interruption_event
+        )
+        if self.interrupted():
+            return False
+        if not approved:
+            self.state.cancelled_actions.append(f"DIRECT {kind}: {value}")
+            return False
+        return True
 
     def _direct_begin(self, goal: str, action: str) -> None:
         """Mark the task as a local direct action before it is performed."""
@@ -6863,6 +8501,12 @@ class TaskEngine:
                                 f"full agent loop.")
             self.state.total_actions -= 1
             return False
+
+        if outcome["reason"] == "already running":
+            self._direct_finish(
+                f"{entry.display} was already running.",
+                f"Confirmed by {outcome['verified_by']} after {elapsed:.1f}s.")
+            return True
 
         self._direct_finish(
             f"Opened {entry.display} in {outcome['elapsed']:.1f} seconds.",
@@ -7049,12 +8693,18 @@ class TaskEngine:
         name = (current.action_name or "").strip().upper()
         if not name or name not in ACTION_SPECS:
             return None
+        if name == "WAIT":
+            key = (current.index, current.instruction)
+            if key in self._planned_waits_used:
+                return None
+            self._planned_waits_used.add(key)
         return Action(name=name, params=dict(current.action_params or {}),
                       raw=f"planned: {name}")
 
     def _run_task(self, command: str) -> bool:
         state = self.state = TaskState(command=command)
-        log_event("TASK", f"Task started: {command}")
+        self._planned_waits_used = set()
+        log_event("TASK", f"Task started: {redact_command(command)}")
 
         # The direct fast path runs before anything expensive is attempted. A
         # request like "open calculator" costs a planner call, a vision call
@@ -7083,6 +8733,7 @@ class TaskEngine:
             state.status = TaskStatus.FAILED
             self._mark_running()
             log_event("TASK", "FAILED - no usable plan was created.")
+            speak("I couldn't make a plan for that.")
             return False
 
         state.goal = str(plan.get("goal") or command)
@@ -7113,6 +8764,8 @@ class TaskEngine:
         state.status = TaskStatus.EXECUTING
 
         consecutive_waits = 0
+        consecutive_screen_failures = 0
+        consecutive_unknowns = 0
         logged_step = None
 
         for step in range(1, MAX_AGENT_STEPS + 1):
@@ -7142,12 +8795,25 @@ class TaskEngine:
 
             screenshot = capture_screen()
             if screenshot is None:
+                consecutive_screen_failures += 1
                 state.status = TaskStatus.WAITING
                 state.errors.append("a screenshot could not be captured")
-                log_event("ERROR", "Screenshot unavailable. Retrying after a pause.")
+                log_event("ERROR",
+                          "Screenshot unavailable "
+                          f"({consecutive_screen_failures}/"
+                          f"{MAX_CONSECUTIVE_SCREEN_FAILURES}).")
+                if consecutive_screen_failures >= MAX_CONSECUTIVE_SCREEN_FAILURES:
+                    state.status = TaskStatus.FAILED
+                    self._mark_running()
+                    log_event("TASK", "FAILED - the screen could not be captured "
+                                      f"{consecutive_screen_failures} times in a "
+                                      "row. Stopping instead of retrying forever.")
+                    speak("I cannot see the screen, so I stopped.")
+                    return False
                 if not self.sleep(1.5):
                     return self._finish_interrupted()
                 continue
+            consecutive_screen_failures = 0
 
             state.current_screen = screenshot
 
@@ -7225,11 +8891,25 @@ class TaskEngine:
                 state.total_actions += 1
                 log_event("EXECUTOR", f"Waiting {seconds}s")
                 self._record_progress(Action("WAIT", {}), False)
+                if current is not None:
+                    # A wait is an action for budget purposes. Without this,
+                    # a WAIT-only step bypassed MAX_STEPS_PER_SUBGOAL and
+                    # consumed the whole task's step budget instead.
+                    current.attempts += 1
+                    current.last_action = f"WAIT {seconds}s"
                 consecutive_waits += 1
                 if consecutive_waits >= MAX_CONSECUTIVE_WAITS:
+                    # A planner WAIT is a settle hint, not a permanent action.
+                    # Clear it so the next iteration really does call _decide;
+                    # the old code logged "Asking the model" but replayed the
+                    # stored WAIT forever.
+                    if current is not None:
+                        current.action_name = ""
+                        current.action_params = {}
                     log_event("RECOVERY",
                               f"{consecutive_waits} waits in a row with no change. "
-                              "Asking the model to act instead of waiting.")
+                              "Clearing the planned action and asking the model "
+                              "to act instead of waiting.")
                     state.loop_warning = (
                         f"WARNING: you have waited {consecutive_waits} times and the "
                         "screen still does not show the result. Do not wait again. "
@@ -7247,12 +8927,39 @@ class TaskEngine:
             if self.interrupted():
                 return self._finish_interrupted()
 
+            # An UNKNOWN outcome is not a failure. The action may have worked,
+            # and repeating a side effect because a screenshot or a model call
+            # went missing is exactly how one click becomes two. Re-observe
+            # instead, without executing the action again, and stop honestly
+            # if the bound is reached.
+            result_status = str(result.get("status") or "").upper()
+            if not result["success"] and result_status == VERIFY_UNKNOWN:
+                consecutive_screen_failures = 0
+                result, resolved = self._resolve_unknown(action, before, result)
+                if self.interrupted():
+                    return self._finish_interrupted()
+                if not resolved:
+                    return self._finish_unverified(action, result)
+
+                result_status = str(result.get("status") or "").upper()
+                state.last_verification = result
+                if current is not None:
+                    current.verification = result
+                if result["success"]:
+                    consecutive_unknowns = 0
+                elif result_status == VERIFY_UNKNOWN:
+                    return self._finish_unverified(action, result)
+                # A resolved failure now goes through the ordinary failure
+                # path below; a resolved success goes through the ordinary
+                # success path.
+
             if result["success"]:
+                consecutive_unknowns = 0
                 # The same action repeated with no screen change is a loop, even
                 # when the model claims the action worked.
                 if self._loop_detected() and not result.get("step_complete"):
                     log_event("RECOVERY",
-                              f"Verification passed but {action.signature} is looping "
+                              f"Verification passed but {action.safe_signature} is looping "
                               "with no screen change. Treating it as not achieved.")
                     result = _failed_verification(
                         "the same action was repeated with no screen change",
@@ -7270,7 +8977,7 @@ class TaskEngine:
                     state.uncorroborated_successes += 1
                     log_event("VERIFY",
                               f"Uncorroborated success #{state.uncorroborated_successes}"
-                              f" for {action.signature}: the model reported success "
+                              f" for {action.safe_signature}: the model reported success "
                               f"but the screen did not change.")
                     if state.uncorroborated_successes <= MAX_UNCORROBORATED_SUCCESSES:
                         state.last_verification = _failed_verification(
@@ -7305,6 +9012,7 @@ class TaskEngine:
                     if self._finish_done():
                         return True
             else:
+                consecutive_unknowns = 0
                 after = self._last_screenshot
                 self._handle_failure(action, before, after, result)
 
@@ -7397,12 +9105,21 @@ def _confirmation_accepts(word: str) -> bool:
     instead of hanging, which is precisely the failure being guarded against.
     """
     saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
-    saved_requeue = globals().get("requeue_command")
     saved_awake = agent_awake
+    saved_tts = TTS_ENABLED
     try:
         globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 4.0
-        globals()["requeue_command"] = lambda command: None
         globals()["agent_awake"] = True
+        # Speech is deliberately off: this exercises the confirmation path,
+        # and a live voice would make the timing depend on the audio device.
+        globals()["TTS_ENABLED"] = False
+        # Clear any flag left by a previous test before the worker starts.
+        # Otherwise the worker can see a stale True, submit early, and have
+        # its answer discarded by the next confirmation's reset.
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
 
         # The answer must only be submitted after the confirmation is actually
         # pending. Submitting it earlier races the flag: the word reaches the
@@ -7430,16 +9147,24 @@ def _confirmation_accepts(word: str) -> bool:
         return False
     finally:
         globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
-        if saved_requeue is not None:
-            globals()["requeue_command"] = saved_requeue
         globals()["agent_awake"] = saved_awake
+        globals()["TTS_ENABLED"] = saved_tts
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
 
 
 def _confirmation_times_out() -> bool:
     """No answer at all must cancel, quickly. Returns True when it did."""
     saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_tts = TTS_ENABLED
     try:
         globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 1.0
+        # This measures the confirmation wait, not the audio device. With
+        # speech on, speak() can queue behind a previous utterance and the
+        # elapsed time then says nothing about the timeout.
+        globals()["TTS_ENABLED"] = False
         started = time.time()
         approved = wait_for_confirmation("Qwen wants to execute: SHUTDOWN_PC", None)
         elapsed = time.time() - started
@@ -7449,6 +9174,7 @@ def _confirmation_times_out() -> bool:
         return False
     finally:
         globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["TTS_ENABLED"] = saved_tts
 
 
 def _yes_is_chatter_when_nothing_is_pending() -> bool:
@@ -7473,6 +9199,1758 @@ def _yes_is_chatter_when_nothing_is_pending() -> bool:
         globals()["confirmation_pending"] = False
 
 
+def _confirmation_ignores_queued_task() -> bool:
+    """
+    A queued task must never be read as the answer to a confirmation.
+
+    This is the logged failure: a queued "reduce the volume" was taken as the
+    reply to a Spotify prompt, cancelling the task and then being queued a
+    second time. The answer now has its own slot, and the task queue is left
+    untouched.
+    """
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_pending = list(pending_commands)
+    saved_latest = globals().get("latest_command")
+    saved_awake = agent_awake
+    saved_active = task_active
+    saved_answer = globals().get("confirmation_answer")
+    saved_tts = TTS_ENABLED
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 4.0
+        globals()["agent_awake"] = True
+        globals()["TTS_ENABLED"] = False
+        globals()["task_active"] = True
+        globals()["latest_command"] = None
+        globals()["confirmation_answer"] = None
+        globals()["confirmation_pending"] = False
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        pending_commands.clear()
+        pending_commands.append("open calculator")
+
+        outcome: Dict[str, Any] = {}
+
+        def answer():
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if globals().get("confirmation_pending"):
+                    break
+                time.sleep(0.02)
+            submit_latest_command("yes")
+            outcome["sent"] = True
+
+        worker = threading.Thread(target=answer, daemon=True)
+        worker.start()
+        approved = bool(wait_for_confirmation(
+            "Qwen wants to execute: DELETE_PATH PATH: D:/test", None))
+        worker.join(timeout=2.0)
+        return (approved and outcome.get("sent", False)
+                and list(pending_commands) == ["open calculator"]
+                and globals().get("latest_command") is None)
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["agent_awake"] = saved_awake
+        globals()["task_active"] = saved_active
+        globals()["TTS_ENABLED"] = saved_tts
+        globals()["latest_command"] = saved_latest
+        globals()["confirmation_answer"] = saved_answer
+        globals()["confirmation_pending"] = False
+        pending_commands.clear()
+        pending_commands.extend(saved_pending)
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+
+
+def _submit_releases_lock_while_answering() -> bool:
+    """
+    A slow answer must not hold command_lock.
+
+    The battery query can take seconds and a chat reply up to twenty, and the
+    hotkey callbacks take the same lock. Holding it across either made F7/F8/F9
+    look dead while the agent was thinking.
+    """
+    saved = {
+        "route_utterance": globals()["route_utterance"],
+        "command_intent_gate": globals()["command_intent_gate"],
+        "conversation_response": globals()["conversation_response"],
+        "conversation_open": globals()["conversation_open"],
+        "speak": globals()["speak"],
+        "_play_ack": globals()["_play_ack"],
+        "agent_awake": agent_awake,
+        "task_active": task_active,
+        "latest_command": globals().get("latest_command"),
+        "conversation_until": conversation_until,
+        "pending": list(pending_commands),
+    }
+    probe = {"route": False, "chat": False}
+    try:
+        globals()["speak"] = lambda text: None
+        globals()["_play_ack"] = lambda: None
+        globals()["agent_awake"] = True
+        globals()["task_active"] = False
+        globals()["latest_command"] = None
+        pending_commands.clear()
+
+        def route_probe(text):
+            acquired = command_lock.acquire(timeout=0.5)
+            if acquired:
+                command_lock.release()
+            probe["route"] = acquired
+            return None
+
+        globals()["route_utterance"] = route_probe
+        submit_latest_command("open notepad")
+
+        def chat_probe(text, addressed):
+            acquired = command_lock.acquire(timeout=0.5)
+            if acquired:
+                command_lock.release()
+            probe["chat"] = acquired
+            return "answered"
+
+        globals()["route_utterance"] = lambda text: None
+        globals()["command_intent_gate"] = lambda text: "not a command"
+        globals()["conversation_open"] = lambda: True
+        globals()["conversation_response"] = chat_probe
+        submit_latest_command("tell me a story")
+
+        return probe["route"] and probe["chat"]
+    except Exception:
+        return False
+    finally:
+        globals()["route_utterance"] = saved["route_utterance"]
+        globals()["command_intent_gate"] = saved["command_intent_gate"]
+        globals()["conversation_response"] = saved["conversation_response"]
+        globals()["conversation_open"] = saved["conversation_open"]
+        globals()["speak"] = saved["speak"]
+        globals()["_play_ack"] = saved["_play_ack"]
+        globals()["agent_awake"] = saved["agent_awake"]
+        globals()["task_active"] = saved["task_active"]
+        globals()["latest_command"] = saved["latest_command"]
+        globals()["conversation_until"] = saved["conversation_until"]
+        pending_commands.clear()
+        pending_commands.extend(saved["pending"])
+
+
+def _mute_clears_voice_state() -> bool:
+    """Muting must drop every pending utterance, including a confirmation."""
+    saved_latest = globals().get("latest_command")
+    saved_pending = list(pending_commands)
+    saved_answer = globals().get("confirmation_answer")
+    saved_pending_flag = confirmation_pending
+    saved_muted = mic_muted
+    try:
+        globals()["latest_command"] = "open spotify"
+        globals()["confirmation_answer"] = "yes"
+        globals()["confirmation_pending"] = True
+        pending_commands.clear()
+        pending_commands.append("open calculator")
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+
+        if mic_muted:
+            toggle_microphone_mute()      # start from unmuted
+        muted = toggle_microphone_mute()  # now mute
+
+        return (muted is True
+                and globals().get("latest_command") is None
+                and not pending_commands
+                and globals().get("confirmation_answer") is None
+                and confirmation_cancel_event.is_set())
+    except Exception:
+        return False
+    finally:
+        globals()["latest_command"] = saved_latest
+        globals()["confirmation_answer"] = saved_answer
+        globals()["confirmation_pending"] = saved_pending_flag
+        pending_commands.clear()
+        pending_commands.extend(saved_pending)
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        if mic_muted != saved_muted:
+            try:
+                toggle_microphone_mute()
+            except Exception:
+                pass
+
+
+def _mic_supervisor_is_bounded() -> bool:
+    """A dead device must be reopened a bounded number of times, then stop."""
+    calls = {"sessions": 0, "waits": [], "gave_up": []}
+
+    def session():
+        calls["sessions"] += 1
+        raise OSError("device gone")
+
+    def sleep(seconds):
+        calls["waits"].append(seconds)
+        return False
+
+    result = supervise_voice_listener(
+        session,
+        should_stop=lambda: False,
+        sleep=sleep,
+        clock=lambda: 0.0,
+        max_attempts=3,
+        stable_seconds=60.0,
+        on_give_up=lambda detail: calls["gave_up"].append(detail),
+    )
+    return (result is False
+            and calls["sessions"] == 3
+            and len(calls["waits"]) == 2
+            and all(wait > 0 for wait in calls["waits"])
+            and len(calls["gave_up"]) == 1
+            and "device gone" in calls["gave_up"][0])
+
+
+def _mic_supervisor_resets_after_stable_session() -> bool:
+    """Failures after a long healthy run start the retry budget over."""
+    state = {"now": 0.0, "sessions": 0}
+
+    def session():
+        state["sessions"] += 1
+        if state["sessions"] <= 2:
+            state["now"] += 61.0      # this session was healthy for a minute
+            raise OSError("transient")
+        return                        # third session ends deliberately
+
+    result = supervise_voice_listener(
+        session,
+        should_stop=lambda: False,
+        sleep=lambda seconds: False,
+        clock=lambda: state["now"],
+        max_attempts=2,
+        stable_seconds=60.0,
+    )
+    return result is True and state["sessions"] == 3
+
+
+def _mic_stream_failure_limit_is_bounded() -> bool:
+    """The inner loop counts failures and raises instead of reading forever."""
+    try:
+        first = next_stream_failure_count(0, limit=3)
+        second = next_stream_failure_count(first, limit=3)
+        raised = False
+        try:
+            next_stream_failure_count(second, limit=3)
+        except MicrophoneStreamLost:
+            raised = True
+
+        immediate = False
+        try:
+            next_stream_failure_count(0, limit=1)
+        except MicrophoneStreamLost:
+            immediate = True
+
+        delays = [mic_retry_delay(n) for n in (1, 2, 3, 20)]
+        return (first == 1 and second == 2 and raised and immediate
+                and all(0 < delay <= MIC_RECOVERY_BACKOFF_MAX_SECONDS
+                        for delay in delays)
+                and delays == sorted(delays))
+    except Exception:
+        return False
+
+
+class _FakeConfirmationSpeaker:
+    """A speaker seam for confirmation tests: no SAPI, no audio, no thread."""
+
+    def __init__(self, playback_seconds=0.0, finishes=True):
+        self.playback_seconds = max(0.0, float(playback_seconds))
+        self.finishes = bool(finishes)
+        self.spoken = []
+        self.wait_timeouts = []
+        self.playback_started = threading.Event()
+        self.playback_done = threading.Event()
+
+    def say(self, text):
+        self.spoken.append(str(text))
+
+    def wait_until_idle(self, timeout):
+        self.wait_timeouts.append(timeout)
+        self.playback_started.set()
+        if self.playback_seconds:
+            time.sleep(self.playback_seconds)
+        self.playback_done.set()
+        return self.finishes
+
+
+def _install_fake_speaker(fake):
+    """Replace the shared speaker for one deterministic test."""
+    saved = {
+        "_speaker": globals().get("_speaker"),
+        "_speaker_ready": globals().get("_speaker_ready"),
+        "TTS_ENABLED": globals().get("TTS_ENABLED"),
+    }
+    globals()["_speaker"] = fake
+    globals()["_speaker_ready"] = True
+    globals()["TTS_ENABLED"] = True
+    return saved
+
+
+def _restore_fake_speaker(saved) -> None:
+    globals()["_speaker"] = saved["_speaker"]
+    globals()["_speaker_ready"] = saved["_speaker_ready"]
+    globals()["TTS_ENABLED"] = saved["TTS_ENABLED"]
+
+
+def _speaker_drain_is_bounded() -> bool:
+    """The drain must wait for queued/playing speech and never run forever."""
+    import agent_speech as _speech
+
+    speaker = None
+    try:
+        class _BlockingVoice:
+            def __init__(self):
+                self.started = threading.Event()
+                self.release = threading.Event()
+                self.said = []
+
+            def say(self, text):
+                self.started.set()
+                self.release.wait(2.0)
+                self.said.append(text)
+
+            def stop(self):
+                pass
+
+        speaker = _speech.Speaker()
+        voice = _BlockingVoice()
+        speaker._speaker = voice
+        idle_before = speaker.wait_until_idle(0.05) is True
+        speaker.say("first")
+        started = voice.started.wait(1.0)
+        not_idle = speaker.wait_until_idle(0.05) is False
+        # Replace a queued utterance. The dropped one must not keep the drain
+        # waiting for audio that will never be spoken.
+        speaker.say("second")
+        speaker.say("third")
+        voice.release.set()
+        idle_after = speaker.wait_until_idle(2.0) is True
+        return (idle_before and started and not_idle and idle_after
+                and voice.said == ["first", "third"])
+    except Exception:
+        return False
+    finally:
+        if speaker is not None:
+            try:
+                speaker.stop()
+            except Exception:
+                pass
+
+
+def _confirmation_prompt_does_not_consume_timeout() -> bool:
+    """A prompt still playing must not eat the answer window."""
+    fake = _FakeConfirmationSpeaker(playback_seconds=0.5, finishes=True)
+    saved_speaker = _install_fake_speaker(fake)
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_prompt_wait = CONFIRMATION_PROMPT_MAX_WAIT_SECONDS
+    saved_awake = agent_awake
+    saved_pending = confirmation_pending
+    saved_answer = confirmation_answer
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 0.4
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = 1.0
+        globals()["agent_awake"] = True
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        outcome: Dict[str, Any] = {}
+
+        def answer():
+            while not globals().get("confirmation_pending"):
+                time.sleep(0.01)
+            # Answer after the old deadline would have expired, but inside
+            # the timeout that starts when the prompt actually finishes.
+            fake.playback_done.wait(2.0)
+            time.sleep(0.1)
+            submit_latest_command("yes")
+            outcome["sent"] = True
+
+        worker = threading.Thread(target=answer, daemon=True)
+        worker.start()
+        approved = bool(wait_for_confirmation(
+            "Qwen wants to execute: DELETE_PATH PATH: D:/test", None))
+        worker.join(timeout=2.0)
+        return (approved and outcome.get("sent", False)
+                and bool(fake.spoken)
+                and "Say yes" in fake.spoken[0]
+                and fake.wait_timeouts == [1.0])
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = saved_prompt_wait
+        globals()["agent_awake"] = saved_awake
+        globals()["confirmation_pending"] = saved_pending
+        globals()["confirmation_answer"] = saved_answer
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        _restore_fake_speaker(saved_speaker)
+
+
+def _confirmation_prompt_wait_is_bounded() -> bool:
+    """A prompt that never finishes must still let the confirmation expire."""
+    fake = _FakeConfirmationSpeaker(playback_seconds=0.2, finishes=False)
+    saved_speaker = _install_fake_speaker(fake)
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_prompt_wait = CONFIRMATION_PROMPT_MAX_WAIT_SECONDS
+    saved_awake = agent_awake
+    saved_pending = confirmation_pending
+    saved_answer = confirmation_answer
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 0.3
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = 0.2
+        globals()["agent_awake"] = True
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        started = time.time()
+        approved = wait_for_confirmation(
+            "Qwen wants to execute: SHUTDOWN_PC", None)
+        elapsed = time.time() - started
+        # It waited for the bounded prompt attempt and then the timeout.
+        return (approved is False and elapsed >= 0.4 and elapsed < 2.0
+                and fake.wait_timeouts == [0.2])
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = saved_prompt_wait
+        globals()["agent_awake"] = saved_awake
+        globals()["confirmation_pending"] = saved_pending
+        globals()["confirmation_answer"] = saved_answer
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        _restore_fake_speaker(saved_speaker)
+
+
+def _confirmation_timeout_starts_after_idle_prompt() -> bool:
+    """Normal silence still cancels, and the prompt was actually spoken."""
+    fake = _FakeConfirmationSpeaker(playback_seconds=0.0, finishes=True)
+    saved_speaker = _install_fake_speaker(fake)
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_prompt_wait = CONFIRMATION_PROMPT_MAX_WAIT_SECONDS
+    saved_awake = agent_awake
+    saved_pending = confirmation_pending
+    saved_answer = confirmation_answer
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 0.3
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = 1.0
+        globals()["agent_awake"] = True
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        started = time.time()
+        approved = wait_for_confirmation(
+            "Qwen wants to execute: SHUTDOWN_PC", None)
+        elapsed = time.time() - started
+        return (approved is False and 0.25 <= elapsed < 2.0
+                and fake.wait_timeouts == [1.0]
+                and bool(fake.spoken))
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = saved_prompt_wait
+        globals()["agent_awake"] = saved_awake
+        globals()["confirmation_pending"] = saved_pending
+        globals()["confirmation_answer"] = saved_answer
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        _restore_fake_speaker(saved_speaker)
+
+
+def _confirmation_pauses_capture_during_prompt() -> bool:
+    """The listener must be paused while the prompt is playing."""
+    fake = _FakeConfirmationSpeaker(playback_seconds=0.2, finishes=True)
+    observed = []
+    original_wait = fake.wait_until_idle
+
+    def wait(timeout):
+        # Record what the listener would see at the moment the speaker worker
+        # is trying to play the prompt.
+        observed.append(confirmation_prompt_playing.is_set())
+        return original_wait(timeout)
+
+    fake.wait_until_idle = wait
+    saved_speaker = _install_fake_speaker(fake)
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_prompt_wait = CONFIRMATION_PROMPT_MAX_WAIT_SECONDS
+    saved_awake = agent_awake
+    saved_pending = confirmation_pending
+    saved_answer = confirmation_answer
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 1.0
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = 1.0
+        globals()["agent_awake"] = True
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        confirmation_prompt_playing.clear()
+
+        outcome: Dict[str, Any] = {}
+
+        def answer():
+            while not globals().get("confirmation_pending"):
+                time.sleep(0.01)
+            fake.playback_done.wait(2.0)
+            time.sleep(0.05)
+            submit_latest_command("yes")
+            outcome["sent"] = True
+
+        worker = threading.Thread(target=answer, daemon=True)
+        worker.start()
+        approved = bool(wait_for_confirmation(
+            "Qwen wants to execute: DELETE_PATH PATH: D:/test", None))
+        worker.join(timeout=2.0)
+        return (approved and outcome.get("sent", False)
+                and bool(observed) and all(observed)
+                and not confirmation_prompt_playing.is_set())
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["CONFIRMATION_PROMPT_MAX_WAIT_SECONDS"] = saved_prompt_wait
+        globals()["agent_awake"] = saved_awake
+        globals()["confirmation_pending"] = saved_pending
+        globals()["confirmation_answer"] = saved_answer
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        confirmation_prompt_playing.clear()
+        _restore_fake_speaker(saved_speaker)
+
+
+def _planned_wait_is_one_shot() -> bool:
+    """A planner WAIT is a settle hint, not an action replayed forever."""
+    engine = TaskEngine()
+    state = TaskState(command="wait")
+    goal = Subgoal(index=1, instruction="wait for the page to load",
+                   action_name="WAIT", action_params={"SECONDS": "0"})
+    state.plan = [goal]
+    state.current_step = 1
+    goal.status = "ACTIVE"
+    engine.state = state
+    first = engine._planned_action(goal)
+    second = engine._planned_action(goal)
+    return (first is not None and first.name == "WAIT" and second is None)
+
+
+def _wait_step_respects_subgoal_limit() -> bool:
+    """A WAIT-only step must fail on the subgoal budget, not the task budget."""
+    saved = {
+        "create_plan": globals()["create_plan"],
+        "capture_screen": globals()["capture_screen"],
+        "speak": globals()["speak"],
+        "fast_path": globals()["FAST_PATH_ENABLED"],
+    }
+    try:
+        plan = {
+            "goal": "wait then open",
+            "source": "planner",
+            "planner_ok": True,
+            "steps": [
+                {"step": 1, "instruction": "wait for the page to load",
+                 "action": {"name": "WAIT",
+                            "params": {"SECONDS": "1"}}},
+                {"step": 2, "instruction": "open notepad",
+                 "action": {"name": "OPEN_APP",
+                            "params": {"APP": "notepad"}}},
+            ],
+        }
+        globals()["create_plan"] = lambda command: plan
+        globals()["capture_screen"] = lambda: Image.new("RGB", (8, 8), "black")
+        globals()["speak"] = lambda text: None
+        globals()["FAST_PATH_ENABLED"] = False
+
+        engine = TaskEngine()
+        success_result = {
+            "success": True,
+            "verified": True,
+            "step_complete": True,
+            "task_complete": False,
+            "needs": "ACTION",
+            "reason": "ok",
+            "status": "SUCCESS",
+            "corroborated": True,
+        }
+        engine._perform_action = (
+            lambda action, before: (dict(success_result), True))
+        # The planner WAIT runs once, then the engine asks the model. This
+        # stub keeps that deterministic and offline while still exercising
+        # the real WAIT branch and its attempt accounting.
+        engine._decide = lambda screenshot: Action("WAIT", {"SECONDS": 0})
+        engine.sleep = lambda seconds: True
+        ok = engine._run_task("wait then open")
+        first, second = engine.state.plan
+        return (ok is False
+                and first.status == "FAILED"
+                and "step limit" in first.note.lower()
+                and first.attempts == MAX_STEPS_PER_SUBGOAL
+                and second.status == "DONE"
+                and engine.state.total_actions < MAX_AGENT_STEPS)
+    except Exception:
+        return False
+    finally:
+        globals()["create_plan"] = saved["create_plan"]
+        globals()["capture_screen"] = saved["capture_screen"]
+        globals()["speak"] = saved["speak"]
+        globals()["FAST_PATH_ENABLED"] = saved["fast_path"]
+
+
+def _local_wake_leaves_the_microphone_free() -> bool:
+    """A local wake must not speak over the command that follows it."""
+    saved = {
+        "_play_wake_chime": globals()["_play_wake_chime"],
+        "_play_ack": globals()["_play_ack"],
+        "speak": globals()["speak"],
+        "route_utterance": globals()["route_utterance"],
+        "agent_awake": agent_awake,
+        "latest_command": globals().get("latest_command"),
+        "task_active": task_active,
+        "pending": list(pending_commands),
+        "command_event": command_event.is_set(),
+        "confirmation_pending": confirmation_pending,
+    }
+    try:
+        chimes = []
+        spoken = []
+        globals()["_play_wake_chime"] = lambda: chimes.append(True)
+        globals()["_play_ack"] = lambda: None
+        globals()["speak"] = lambda text: spoken.append(str(text))
+        globals()["route_utterance"] = lambda text: None
+        globals()["agent_awake"] = False
+        globals()["latest_command"] = None
+        globals()["task_active"] = False
+        globals()["confirmation_pending"] = False
+        pending_commands.clear()
+        command_event.clear()
+
+        _local_wake_fired()
+        woke = agent_awake
+        # The command follows immediately, before any speech could take the
+        # listening lock.
+        submit_latest_command("open notepad")
+        return (woke is True and chimes == [True]
+                and "Yes?" not in spoken
+                and latest_command == "open notepad"
+                and command_event.is_set())
+    except Exception:
+        return False
+    finally:
+        globals()["_play_wake_chime"] = saved["_play_wake_chime"]
+        globals()["_play_ack"] = saved["_play_ack"]
+        globals()["speak"] = saved["speak"]
+        globals()["route_utterance"] = saved["route_utterance"]
+        globals()["agent_awake"] = saved["agent_awake"]
+        globals()["latest_command"] = saved["latest_command"]
+        globals()["task_active"] = saved["task_active"]
+        globals()["confirmation_pending"] = saved["confirmation_pending"]
+        pending_commands.clear()
+        pending_commands.extend(saved["pending"])
+        if saved["command_event"]:
+            command_event.set()
+        else:
+            command_event.clear()
+
+
+def _listener_wake_then_command() -> bool:
+    """A wake phrase followed immediately by a command must submit it."""
+    saved = {
+        "_play_wake_chime": globals()["_play_wake_chime"],
+        "_play_ack": globals()["_play_ack"],
+        "speak": globals()["speak"],
+        "route_utterance": globals()["route_utterance"],
+        "agent_awake": agent_awake,
+        "latest_command": globals().get("latest_command"),
+        "task_active": task_active,
+        "pending": list(pending_commands),
+        "command_event": command_event.is_set(),
+        "confirmation_pending": confirmation_pending,
+    }
+    try:
+        spoken = []
+        globals()["_play_wake_chime"] = lambda: None
+        globals()["_play_ack"] = lambda: None
+        globals()["speak"] = lambda text: spoken.append(str(text))
+        globals()["route_utterance"] = lambda text: None
+        globals()["agent_awake"] = False
+        globals()["latest_command"] = None
+        globals()["task_active"] = False
+        globals()["confirmation_pending"] = False
+        pending_commands.clear()
+        command_event.clear()
+
+        submit_latest_command("wake up")
+        woke = agent_awake
+        submit_latest_command("open calculator")
+        return (woke is True
+                and latest_command == "open calculator"
+                and "Yes?" not in spoken)
+    except Exception:
+        return False
+    finally:
+        globals()["_play_wake_chime"] = saved["_play_wake_chime"]
+        globals()["_play_ack"] = saved["_play_ack"]
+        globals()["speak"] = saved["speak"]
+        globals()["route_utterance"] = saved["route_utterance"]
+        globals()["agent_awake"] = saved["agent_awake"]
+        globals()["latest_command"] = saved["latest_command"]
+        globals()["task_active"] = saved["task_active"]
+        globals()["confirmation_pending"] = saved["confirmation_pending"]
+        pending_commands.clear()
+        pending_commands.extend(saved["pending"])
+        if saved["command_event"]:
+            command_event.set()
+        else:
+            command_event.clear()
+
+
+def _listener_sleep_ignores_commands() -> bool:
+    """Ordinary commands are ignored until a wake phrase is heard."""
+    saved = {
+        "_play_wake_chime": globals()["_play_wake_chime"],
+        "_play_ack": globals()["_play_ack"],
+        "speak": globals()["speak"],
+        "route_utterance": globals()["route_utterance"],
+        "agent_awake": agent_awake,
+        "latest_command": globals().get("latest_command"),
+        "task_active": task_active,
+        "pending": list(pending_commands),
+        "command_event": command_event.is_set(),
+        "stop_event": stop_event.is_set(),
+        "confirmation_pending": confirmation_pending,
+    }
+    try:
+        globals()["_play_wake_chime"] = lambda: None
+        globals()["_play_ack"] = lambda: None
+        globals()["speak"] = lambda text: None
+        globals()["route_utterance"] = lambda text: None
+        globals()["agent_awake"] = False
+        globals()["latest_command"] = None
+        globals()["task_active"] = False
+        globals()["confirmation_pending"] = False
+        pending_commands.clear()
+        command_event.clear()
+        stop_event.clear()
+
+        submit_latest_command("open notepad")
+        ignored = latest_command is None
+        submit_latest_command("wake up")
+        woke = agent_awake is True
+        submit_latest_command("open calculator")
+        accepted = latest_command == "open calculator"
+        submit_latest_command("go to sleep")
+        slept = agent_awake is False and latest_command is None
+        submit_latest_command("open paint")
+        ignored_again = latest_command is None
+        return ignored and woke and accepted and slept and ignored_again
+    except Exception:
+        return False
+    finally:
+        globals()["_play_wake_chime"] = saved["_play_wake_chime"]
+        globals()["_play_ack"] = saved["_play_ack"]
+        globals()["speak"] = saved["speak"]
+        globals()["route_utterance"] = saved["route_utterance"]
+        globals()["agent_awake"] = saved["agent_awake"]
+        globals()["latest_command"] = saved["latest_command"]
+        globals()["task_active"] = saved["task_active"]
+        globals()["confirmation_pending"] = saved["confirmation_pending"]
+        pending_commands.clear()
+        pending_commands.extend(saved["pending"])
+        if saved["command_event"]:
+            command_event.set()
+        else:
+            command_event.clear()
+        if saved["stop_event"]:
+            stop_event.set()
+        else:
+            stop_event.clear()
+
+
+def _listener_stop_cancels_active_and_queued_work() -> bool:
+    """A stop phrase must clear the queue and interrupt the active task."""
+    saved = {
+        "_play_ack": globals()["_play_ack"],
+        "speak": globals()["speak"],
+        "agent_awake": agent_awake,
+        "latest_command": globals().get("latest_command"),
+        "task_active": task_active,
+        "pending": list(pending_commands),
+        "command_event": command_event.is_set(),
+        "stop_event": stop_event.is_set(),
+        "confirmation_pending": confirmation_pending,
+        "confirmation_cancel": confirmation_cancel_event.is_set(),
+    }
+    try:
+        globals()["_play_ack"] = lambda: None
+        globals()["speak"] = lambda text: None
+        globals()["agent_awake"] = True
+        globals()["task_active"] = True
+        globals()["latest_command"] = "open notepad"
+        globals()["confirmation_pending"] = False
+        pending_commands.clear()
+        pending_commands.extend(["open calculator", "open paint"])
+        command_event.clear()
+        stop_event.clear()
+        confirmation_cancel_event.clear()
+
+        submit_latest_command("stop")
+        return (agent_awake is True
+                and latest_command is None
+                and not pending_commands
+                and stop_event.is_set())
+    except Exception:
+        return False
+    finally:
+        globals()["_play_ack"] = saved["_play_ack"]
+        globals()["speak"] = saved["speak"]
+        globals()["agent_awake"] = saved["agent_awake"]
+        globals()["latest_command"] = saved["latest_command"]
+        globals()["task_active"] = saved["task_active"]
+        globals()["confirmation_pending"] = saved["confirmation_pending"]
+        pending_commands.clear()
+        pending_commands.extend(saved["pending"])
+        if saved["command_event"]:
+            command_event.set()
+        else:
+            command_event.clear()
+        if saved["stop_event"]:
+            stop_event.set()
+        else:
+            stop_event.clear()
+        if saved["confirmation_cancel"]:
+            confirmation_cancel_event.set()
+        else:
+            confirmation_cancel_event.clear()
+
+
+def _listener_confirmation_answer_is_not_a_command() -> bool:
+    """An answer goes to the confirmation slot, never the task slot."""
+    saved_timeout = CONFIRMATION_TIMEOUT_SECONDS
+    saved_tts = TTS_ENABLED
+    saved_awake = agent_awake
+    saved_task = task_active
+    saved_latest = globals().get("latest_command")
+    saved_pending = list(pending_commands)
+    saved_answer = confirmation_answer
+    saved_pending_flag = confirmation_pending
+    try:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = 2.0
+        globals()["TTS_ENABLED"] = False
+        globals()["agent_awake"] = True
+        globals()["task_active"] = False
+        globals()["latest_command"] = None
+        globals()["confirmation_pending"] = False
+        globals()["confirmation_answer"] = None
+        pending_commands.clear()
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+        outcome: Dict[str, Any] = {}
+
+        def answer():
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if globals().get("confirmation_pending"):
+                    break
+                time.sleep(0.01)
+            submit_latest_command("yes")
+            outcome["sent"] = True
+
+        worker = threading.Thread(target=answer, daemon=True)
+        worker.start()
+        approved = bool(wait_for_confirmation(
+            "Qwen wants to execute: DELETE_PATH PATH: D:/test", None))
+        worker.join(timeout=2.0)
+        return (approved and outcome.get("sent", False)
+                and latest_command is None
+                and not pending_commands
+                and task_active is False
+                and confirmation_pending is False)
+    except Exception:
+        return False
+    finally:
+        globals()["CONFIRMATION_TIMEOUT_SECONDS"] = saved_timeout
+        globals()["TTS_ENABLED"] = saved_tts
+        globals()["agent_awake"] = saved_awake
+        globals()["task_active"] = saved_task
+        globals()["latest_command"] = saved_latest
+        globals()["confirmation_answer"] = saved_answer
+        globals()["confirmation_pending"] = saved_pending_flag
+        pending_commands.clear()
+        pending_commands.extend(saved_pending)
+        confirmation_answer_event.clear()
+        confirmation_cancel_event.clear()
+
+
+def _listener_playback_does_not_consume_command() -> bool:
+    """Capture waits for speech to finish, then the command is submitted."""
+    class _LockSpeaker:
+        def __init__(self):
+            self.listening_lock = threading.Lock()
+
+        def say(self, text):
+            pass
+
+        def wait_until_idle(self, timeout):
+            return True
+
+    fake = _LockSpeaker()
+    saved_speaker = _install_fake_speaker(fake)
+    saved = {
+        "_play_ack": globals()["_play_ack"],
+        "route_utterance": globals()["route_utterance"],
+        "agent_awake": agent_awake,
+        "latest_command": globals().get("latest_command"),
+        "task_active": task_active,
+        "pending": list(pending_commands),
+        "command_event": command_event.is_set(),
+        "confirmation_pending": confirmation_pending,
+    }
+    worker = None
+    try:
+        globals()["_play_ack"] = lambda: None
+        globals()["route_utterance"] = lambda text: None
+        globals()["agent_awake"] = True
+        globals()["latest_command"] = None
+        globals()["task_active"] = False
+        globals()["confirmation_pending"] = False
+        pending_commands.clear()
+        command_event.clear()
+        outcome: Dict[str, Any] = {}
+        started = threading.Event()
+
+        def capture():
+            started.set()
+            with listening_lock():
+                outcome["captured"] = True
+                submit_latest_command("open notepad")
+
+        # Hold the lock as the speaker does while audio is playing.
+        fake.listening_lock.acquire()
+        worker = threading.Thread(target=capture, daemon=True)
+        worker.start()
+        started.wait(1.0)
+        blocked = not outcome and latest_command is None
+        fake.listening_lock.release()
+        worker.join(timeout=2.0)
+        return (blocked and outcome.get("captured", False)
+                and latest_command == "open notepad")
+    except Exception:
+        return False
+    finally:
+        try:
+            if fake.listening_lock.locked():
+                fake.listening_lock.release()
+        except Exception:
+            pass
+        if worker is not None:
+            worker.join(timeout=1.0)
+        globals()["_play_ack"] = saved["_play_ack"]
+        globals()["route_utterance"] = saved["route_utterance"]
+        globals()["agent_awake"] = saved["agent_awake"]
+        globals()["latest_command"] = saved["latest_command"]
+        globals()["task_active"] = saved["task_active"]
+        globals()["confirmation_pending"] = saved["confirmation_pending"]
+        pending_commands.clear()
+        pending_commands.extend(saved["pending"])
+        if saved["command_event"]:
+            command_event.set()
+        else:
+            command_event.clear()
+        _restore_fake_speaker(saved_speaker)
+
+
+def _listener_failure_is_not_silent() -> bool:
+    """A dead microphone must return failure and wake the main loop."""
+    saved_session = globals()["_voice_listener_session"]
+    saved_max = MIC_RECOVERY_MAX_ATTEMPTS
+    saved_backoff = MIC_RECOVERY_BACKOFF_SECONDS
+    saved_log = globals()["log_event"]
+    saved_health = listener_health_snapshot()
+    was_shutdown = shutdown_event.is_set()
+    was_command = command_event.is_set()
+    logs = []
+    try:
+        def broken_session():
+            raise OSError("device gone")
+
+        globals()["_voice_listener_session"] = broken_session
+        globals()["MIC_RECOVERY_MAX_ATTEMPTS"] = 2
+        globals()["MIC_RECOVERY_BACKOFF_SECONDS"] = 0.01
+        globals()["log_event"] = lambda kind, message: logs.append(
+            (kind, message))
+        shutdown_event.clear()
+        command_event.clear()
+        result = voice_listener()
+        health = listener_health_snapshot()
+        return (result is False
+                and command_event.is_set()
+                and health["status"] == "UNHEALTHY"
+                and "device gone" in health["detail"]
+                and any(kind == "VOICE" and "could not be reopened" in message
+                        for kind, message in logs)
+                and any("device gone" in message for _, message in logs))
+    except Exception:
+        return False
+    finally:
+        globals()["_voice_listener_session"] = saved_session
+        globals()["MIC_RECOVERY_MAX_ATTEMPTS"] = saved_max
+        globals()["MIC_RECOVERY_BACKOFF_SECONDS"] = saved_backoff
+        globals()["log_event"] = saved_log
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+        if was_shutdown:
+            shutdown_event.set()
+        else:
+            shutdown_event.clear()
+        if was_command:
+            command_event.set()
+        else:
+            command_event.clear()
+
+
+def _mic_supervisor_reopens_after_one_failure() -> bool:
+    """One transient failure reopens the stream and keeps the listener."""
+    calls = {"sessions": 0, "waits": 0}
+
+    def session():
+        calls["sessions"] += 1
+        if calls["sessions"] == 1:
+            raise MicrophoneStreamLost("read failed five times in a row")
+        return  # recovered session ends deliberately
+
+    result = supervise_voice_listener(
+        session,
+        should_stop=lambda: False,
+        sleep=lambda seconds: calls.__setitem__("waits", calls["waits"] + 1),
+        clock=lambda: 0.0,
+        max_attempts=3,
+        stable_seconds=60.0,
+    )
+    return result is True and calls["sessions"] == 2 and calls["waits"] == 1
+
+
+def _listener_health_reports_recovery() -> bool:
+    """Health is visible, changes on failure, and returns to LISTENING."""
+    saved = listener_health_snapshot()
+    try:
+        degraded = set_listener_health(
+            "DEGRADED", "microphone read failed", consecutive_failures=3,
+            attempts=1, log=False)
+        unhealthy = listener_is_unhealthy()
+        accepts = listener_accepts_commands()
+        healthy = mark_listener_healthy("audio is flowing")
+        return (degraded["status"] == "DEGRADED"
+                and degraded["consecutive_failures"] == 3
+                and unhealthy is False
+                and accepts is True
+                and healthy["status"] == "LISTENING"
+                and healthy["consecutive_failures"] == 0)
+    finally:
+        set_listener_health(
+            saved["status"], saved["detail"],
+            consecutive_failures=saved["consecutive_failures"],
+            attempts=saved["attempts"], log=False)
+
+
+def _unhealthy_main_loop_does_not_run_queued_work() -> bool:
+    """A dead listener waits for a restart without consuming queued commands."""
+    saved = listener_health_snapshot()
+    saved_pending = list(pending_commands)
+    was_event = command_event.is_set()
+    pending_commands.clear()
+    pending_commands.append("DELETE_PATH PATH: D:/never-run.txt")
+    command_event.set()
+    reported = []
+    sleeps = []
+    try:
+        set_listener_health("UNHEALTHY", "device gone", log=False)
+        health = wait_while_listener_unhealthy(
+            should_stop=lambda: len(sleeps) >= 2,
+            sleep=lambda seconds: sleeps.append(seconds),
+            report=lambda item: reported.append(item),
+            interval=0.1)
+        return (len(reported) == 1
+                and len(sleeps) == 2
+                and health["status"] == "UNHEALTHY"
+                and list(pending_commands) == [
+                    "DELETE_PATH PATH: D:/never-run.txt"])
+    finally:
+        pending_commands.clear()
+        pending_commands.extend(saved_pending)
+        if was_event:
+            command_event.set()
+        else:
+            command_event.clear()
+        set_listener_health(
+            saved["status"], saved["detail"],
+            consecutive_failures=saved["consecutive_failures"],
+            attempts=saved["attempts"], log=False)
+
+
+def _unhealthy_listener_is_not_called_listening() -> bool:
+    """The main loop's error message must match the real listener state."""
+    saved_health = listener_health_snapshot()
+    saved_speak = globals()["speak"]
+    spoken = []
+    try:
+        globals()["speak"] = lambda text: spoken.append(str(text))
+        set_listener_health("UNHEALTHY", "device gone", log=False)
+        _report_task_error(RuntimeError("boom"))
+        unhealthy_text = spoken[-1].lower() if spoken else ""
+        globals()["speak"] = lambda text: spoken.append(str(text))
+        set_listener_health("DEGRADED", "reopening", log=False)
+        _report_task_error(RuntimeError("boom"))
+        degraded_text = spoken[-1].lower() if spoken else ""
+        return ("microphone is unavailable" in unhealthy_text
+                and "still listening" not in unhealthy_text
+                and "reconnect" in degraded_text)
+    finally:
+        globals()["speak"] = saved_speak
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+class _StopTest(BaseException):
+    """Escape a deliberately long-running listener loop from a test."""
+
+
+class _FakeSpeechSource:
+    def __init__(self):
+        self.stream = object()
+
+
+class _FakeSpeechMicrophone:
+    def __init__(self, *args, **kwargs):
+        self.source = _FakeSpeechSource()
+
+    def __enter__(self):
+        return self.source
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class _FakeSpeechRecognizer:
+    def __init__(self):
+        self.energy_threshold = 300
+        self.dynamic_energy_threshold = True
+        self.dynamic_energy_ratio = 1.5
+        self.pause_threshold = 0.8
+        self.phrase_threshold = 0.3
+        self.non_speaking_duration = 0.5
+
+    def adjust_for_ambient_noise(self, source, duration=0.5):
+        pass
+
+
+class _FakeSpeechRecognition:
+    """Only the attributes _voice_listener_session actually touches."""
+
+    Recognizer = _FakeSpeechRecognizer
+    Microphone = _FakeSpeechMicrophone
+    AudioData = object
+
+    class WaitTimeoutError(Exception):
+        pass
+
+    class UnknownValueError(Exception):
+        pass
+
+    class RequestError(Exception):
+        pass
+
+
+def _session_counts_capture_stream_errors() -> bool:
+    """F2: a capture_result.stream_error reaches the session failure counter."""
+    import agent_vad
+
+    saved = {
+        "sr": globals()["sr"],
+        "capture": agent_vad.capture_utterance,
+        "counter": globals()["next_stream_failure_count"],
+        "log_event": globals()["log_event"],
+        "set_listener_health": globals()["set_listener_health"],
+        "mark_listener_healthy": globals()["mark_listener_healthy"],
+        "set_voice_state": globals()["set_voice_state"],
+        "resolve_capture_device": globals()["resolve_capture_device"],
+        "detected_capture_sample_rate":
+            globals()["detected_capture_sample_rate"],
+        "capture_device_name": globals()["capture_device_name"],
+        "log_banner": globals()["log_banner"],
+        "mic_retry_delay": globals()["mic_retry_delay"],
+        "describe_voice_engine": globals()["describe_voice_engine"],
+        "local_wake": globals()["QWEN_AGENT_LOCAL_WAKE"],
+        "ambient": globals()["QWEN_AGENT_VAD_AMBIENT"],
+        "floor": globals()["QWEN_AGENT_VAD_RESOLVED_FLOOR"],
+    }
+    saved_health = listener_health_snapshot()
+    counter_calls = []
+    health_events = []
+    logs = []
+    voice_states = []
+    capture_calls = {"n": 0}
+    raised = False
+    try:
+        def _capture(**kwargs):
+            capture_calls["n"] += 1
+            if capture_calls["n"] == 1:
+                return agent_vad.VadResult(
+                    False, 0.0, None, 16000, 2, engine="error",
+                    read_failures=3, stream_error="OSError: device gone")
+            if capture_calls["n"] == 2:
+                return agent_vad.VadResult(
+                    False, 0.0, None, 16000, 2, engine="error",
+                    read_failures=2, stream_error="OSError: device gone")
+            raise _StopTest("capture stream-error branch did not stop")
+
+        def _counter(consecutive_errors, limit=None, failures=1):
+            counter_calls.append((int(consecutive_errors), int(failures)))
+            if len(counter_calls) == 1:
+                return 3
+            raise MicrophoneStreamLost("read failed five times in a row")
+
+        def _health(status, detail="", consecutive_failures=None,
+                    attempts=None, log=True):
+            event = {
+                "status": status,
+                "detail": detail,
+                "consecutive_failures": consecutive_failures,
+                "attempts": attempts,
+            }
+            health_events.append(event)
+            return event
+
+        globals()["sr"] = _FakeSpeechRecognition
+        agent_vad.capture_utterance = _capture
+        globals()["next_stream_failure_count"] = _counter
+        globals()["log_event"] = lambda kind, message: logs.append(
+            (kind, message))
+        globals()["set_listener_health"] = _health
+        globals()["mark_listener_healthy"] = (
+            lambda detail="": health_events.append({
+                "status": "LISTENING", "detail": detail,
+                "consecutive_failures": 0, "attempts": None}))
+        globals()["set_voice_state"] = (
+            lambda state, detail="": voice_states.append(state))
+        globals()["resolve_capture_device"] = lambda: None
+        globals()["detected_capture_sample_rate"] = (
+            lambda source, requested: 16000)
+        globals()["capture_device_name"] = lambda device: "test microphone"
+        globals()["log_banner"] = lambda title: None
+        globals()["mic_retry_delay"] = lambda attempt: 0.0
+        globals()["describe_voice_engine"] = lambda: "voice engine: test"
+        globals()["QWEN_AGENT_LOCAL_WAKE"] = "off"
+
+        try:
+            _voice_listener_session()
+        except MicrophoneStreamLost:
+            raised = True
+        except BaseException:
+            return False
+
+        degraded = [event for event in health_events
+                    if event["status"] == "DEGRADED"]
+        return (raised
+                and counter_calls == [(0, 3), (3, 2)]
+                and len(degraded) == 2
+                and degraded[0]["consecutive_failures"] == 3
+                and degraded[1]["consecutive_failures"] == 5
+                and all("microphone read failed" in event["detail"]
+                        for event in degraded)
+                and sum(1 for kind, message in logs
+                        if "not treating it as silence" in message) == 2
+                and voice_states.count("IDLE") == 1
+                and not any(event["status"] == "LISTENING"
+                            for event in health_events[1:]))
+    finally:
+        globals()["sr"] = saved["sr"]
+        agent_vad.capture_utterance = saved["capture"]
+        globals()["next_stream_failure_count"] = saved["counter"]
+        globals()["log_event"] = saved["log_event"]
+        globals()["set_listener_health"] = saved["set_listener_health"]
+        globals()["mark_listener_healthy"] = saved["mark_listener_healthy"]
+        globals()["set_voice_state"] = saved["set_voice_state"]
+        globals()["resolve_capture_device"] = saved["resolve_capture_device"]
+        globals()["detected_capture_sample_rate"] = \
+            saved["detected_capture_sample_rate"]
+        globals()["capture_device_name"] = saved["capture_device_name"]
+        globals()["log_banner"] = saved["log_banner"]
+        globals()["mic_retry_delay"] = saved["mic_retry_delay"]
+        globals()["describe_voice_engine"] = saved["describe_voice_engine"]
+        globals()["QWEN_AGENT_LOCAL_WAKE"] = saved["local_wake"]
+        globals()["QWEN_AGENT_VAD_AMBIENT"] = saved["ambient"]
+        globals()["QWEN_AGENT_VAD_RESOLVED_FLOOR"] = saved["floor"]
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+def _hotkey_wake_survives_unhealthy_listener() -> bool:
+    """F2: F9 still wakes the agent and reports the dead microphone."""
+    saved_health = listener_health_snapshot()
+    saved_awake = globals()["agent_awake"]
+    was_command = command_event.is_set()
+    saved_log = globals()["log_event"]
+    saved_announce = globals()["_announce_wake"]
+    logs = []
+    announced = []
+    expected = ("F9: agent awake, but voice input is unavailable: the "
+                "microphone listener stopped after repeated failures. "
+                "Hotkeys still work; restart the agent to restore voice.")
+    try:
+        set_listener_health(
+            "UNHEALTHY",
+            "microphone recovery exhausted: OSError: device gone",
+            log=False)
+        globals()["agent_awake"] = False
+        command_event.set()
+        globals()["log_event"] = lambda kind, message: logs.append(
+            (kind, message))
+        globals()["_announce_wake"] = lambda: announced.append(True)
+
+        hotkey_wake("F9")
+        return (agent_awake is True
+                and not command_event.is_set()
+                and not announced
+                and any(kind == "HOTKEY" and message == expected
+                        for kind, message in logs))
+    finally:
+        globals()["agent_awake"] = saved_awake
+        globals()["log_event"] = saved_log
+        globals()["_announce_wake"] = saved_announce
+        if was_command:
+            command_event.set()
+        else:
+            command_event.clear()
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+def _hotkey_shutdown_survives_unhealthy_listener() -> bool:
+    """F2: Ctrl+F8 still stops everything while the listener is dead."""
+    saved_health = listener_health_snapshot()
+    saved_shutdown = shutdown_event.is_set()
+    saved_stop = stop_event.is_set()
+    saved_command = command_event.is_set()
+    saved_pending = list(pending_commands)
+    saved_latest = globals().get("latest_command")
+    saved_answer = globals().get("confirmation_answer")
+    saved_answer_event = confirmation_answer_event.is_set()
+    saved_cancel_event = confirmation_cancel_event.is_set()
+    saved_log = globals()["log_event"]
+    logs = []
+    try:
+        set_listener_health("UNHEALTHY", "device gone", log=False)
+        shutdown_event.clear()
+        stop_event.clear()
+        command_event.clear()
+        confirmation_answer_event.set()
+        confirmation_cancel_event.clear()
+        pending_commands.clear()
+        pending_commands.append("open notepad")
+        globals()["latest_command"] = "open notepad"
+        globals()["confirmation_answer"] = "yes"
+        globals()["log_event"] = lambda kind, message: logs.append(
+            (kind, message))
+
+        hotkey_shutdown("Ctrl+F8")
+        return (shutdown_event.is_set()
+                and stop_event.is_set()
+                and command_event.is_set()
+                and not pending_commands
+                and globals().get("latest_command") is None
+                and globals().get("confirmation_answer") is None
+                and not confirmation_answer_event.is_set()
+                and confirmation_cancel_event.is_set()
+                and any(kind == "HOTKEY"
+                        and "shutting the agent down" in message
+                        for kind, message in logs))
+    finally:
+        globals()["log_event"] = saved_log
+        globals()["latest_command"] = saved_latest
+        globals()["confirmation_answer"] = saved_answer
+        pending_commands.clear()
+        pending_commands.extend(saved_pending)
+        if saved_shutdown:
+            shutdown_event.set()
+        else:
+            shutdown_event.clear()
+        if saved_stop:
+            stop_event.set()
+        else:
+            stop_event.clear()
+        if saved_command:
+            command_event.set()
+        else:
+            command_event.clear()
+        if saved_answer_event:
+            confirmation_answer_event.set()
+        else:
+            confirmation_answer_event.clear()
+        if saved_cancel_event:
+            confirmation_cancel_event.set()
+        else:
+            confirmation_cancel_event.clear()
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+def _unhealthy_report_is_exact() -> bool:
+    """F2: the user-facing dead-microphone message is pinned verbatim."""
+    import contextlib
+    import io
+
+    saved_health = listener_health_snapshot()
+    saved_log = globals()["log_event"]
+    saved_speak = globals()["speak"]
+    logs = []
+    spoken = []
+    output = io.StringIO()
+    detail = "microphone recovery exhausted: OSError: device gone"
+    expected = ("VOICE INPUT IS UNAVAILABLE. The microphone listener stopped "
+                f"after repeated failures ({detail}). The agent is still "
+                "running and global hotkeys still work, but voice commands "
+                "cannot be heard until the agent is restarted.")
+    try:
+        set_listener_health("UNHEALTHY", detail, log=False)
+        globals()["log_event"] = lambda kind, message: logs.append(
+            (kind, message))
+        globals()["speak"] = lambda text: spoken.append(str(text))
+        with contextlib.redirect_stdout(output):
+            _report_unhealthy_listener()
+        printed = output.getvalue()
+        return (("\n" + expected) in printed
+                and any(kind == "VOICE" and message == expected
+                        for kind, message in logs)
+                and spoken == ["The microphone is unavailable. Voice "
+                               "commands cannot be heard."])
+    finally:
+        globals()["log_event"] = saved_log
+        globals()["speak"] = saved_speak
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+def _transcription_errors_do_not_exhaust_microphone() -> bool:
+    """F2: a cloud outage must not reopen the device or exhaust its budget."""
+    import agent_vad
+
+    saved = {
+        "sr": globals()["sr"],
+        "capture": agent_vad.capture_utterance,
+        "transcribe": globals()["transcribe"],
+        "submit": globals()["submit_latest_command"],
+        "counter": globals()["next_stream_failure_count"],
+        "service_delay": globals()["transcription_retry_delay"],
+        "log_event": globals()["log_event"],
+        "set_listener_health": globals()["set_listener_health"],
+        "mark_listener_healthy": globals()["mark_listener_healthy"],
+        "set_voice_state": globals()["set_voice_state"],
+        "resolve_capture_device": globals()["resolve_capture_device"],
+        "detected_capture_sample_rate":
+            globals()["detected_capture_sample_rate"],
+        "capture_device_name": globals()["capture_device_name"],
+        "log_banner": globals()["log_banner"],
+        "describe_voice_engine": globals()["describe_voice_engine"],
+        "local_wake": globals()["QWEN_AGENT_LOCAL_WAKE"],
+        "ambient": globals()["QWEN_AGENT_VAD_AMBIENT"],
+        "floor": globals()["QWEN_AGENT_VAD_RESOLVED_FLOOR"],
+    }
+    saved_health = listener_health_snapshot()
+    counter_calls = []
+    health_events = []
+    retry_calls = []
+    submitted = []
+    transcribe_calls = {"n": 0}
+    stopped = False
+    try:
+        def _capture(**kwargs):
+            return agent_vad.VadResult(
+                True, 1.0, b"\x00\x00" * 1600, 16000, 2,
+                engine="energy", frames_read=50)
+
+        def _transcribe(audio, recognizer):
+            transcribe_calls["n"] += 1
+            if transcribe_calls["n"] in (1, 2, 4):
+                raise _FakeSpeechRecognition.RequestError("service down")
+            if transcribe_calls["n"] == 3:
+                return "open notepad"
+            raise _StopTest("service-error branch did not stop")
+
+        def _counter(*args, **kwargs):
+            counter_calls.append((args, kwargs))
+            raise MicrophoneStreamLost(
+                "the device budget must not be used for service errors")
+
+        def _service_delay(consecutive_errors):
+            retry_calls.append(int(consecutive_errors))
+            return 0.0
+
+        def _health(status, detail="", consecutive_failures=None,
+                    attempts=None, log=True):
+            event = {
+                "status": status,
+                "detail": detail,
+                "consecutive_failures": consecutive_failures,
+                "attempts": attempts,
+            }
+            health_events.append(event)
+            return event
+
+        globals()["sr"] = _FakeSpeechRecognition
+        agent_vad.capture_utterance = _capture
+        globals()["transcribe"] = _transcribe
+        globals()["submit_latest_command"] = (
+            lambda command: submitted.append(command))
+        globals()["next_stream_failure_count"] = _counter
+        globals()["transcription_retry_delay"] = _service_delay
+        globals()["log_event"] = lambda kind, message: None
+        globals()["set_listener_health"] = _health
+        globals()["mark_listener_healthy"] = (
+            lambda detail="": health_events.append({
+                "status": "LISTENING", "detail": detail,
+                "consecutive_failures": 0, "attempts": None}))
+        globals()["set_voice_state"] = lambda state, detail="": None
+        globals()["resolve_capture_device"] = lambda: None
+        globals()["detected_capture_sample_rate"] = (
+            lambda source, requested: 16000)
+        globals()["capture_device_name"] = lambda device: "test microphone"
+        globals()["log_banner"] = lambda title: None
+        globals()["describe_voice_engine"] = lambda: "voice engine: test"
+        globals()["QWEN_AGENT_LOCAL_WAKE"] = "off"
+
+        try:
+            _voice_listener_session()
+        except _StopTest:
+            stopped = True
+        except BaseException:
+            return False
+
+        service_health = [
+            event for event in health_events
+            if event["status"] == "DEGRADED"
+            and "speech recognition service" in event["detail"]]
+        return (stopped
+                and counter_calls == []
+                and len(service_health) == 3
+                and all(event["consecutive_failures"] == 0
+                        for event in service_health)
+                and not any(event["status"] == "UNHEALTHY"
+                            for event in health_events)
+                and retry_calls == [1, 2, 1]
+                and submitted == ["open notepad"])
+    finally:
+        globals()["sr"] = saved["sr"]
+        agent_vad.capture_utterance = saved["capture"]
+        globals()["transcribe"] = saved["transcribe"]
+        globals()["submit_latest_command"] = saved["submit"]
+        globals()["next_stream_failure_count"] = saved["counter"]
+        globals()["transcription_retry_delay"] = saved["service_delay"]
+        globals()["log_event"] = saved["log_event"]
+        globals()["set_listener_health"] = saved["set_listener_health"]
+        globals()["mark_listener_healthy"] = saved["mark_listener_healthy"]
+        globals()["set_voice_state"] = saved["set_voice_state"]
+        globals()["resolve_capture_device"] = saved["resolve_capture_device"]
+        globals()["detected_capture_sample_rate"] = \
+            saved["detected_capture_sample_rate"]
+        globals()["capture_device_name"] = saved["capture_device_name"]
+        globals()["log_banner"] = saved["log_banner"]
+        globals()["describe_voice_engine"] = saved["describe_voice_engine"]
+        globals()["QWEN_AGENT_LOCAL_WAKE"] = saved["local_wake"]
+        globals()["QWEN_AGENT_VAD_AMBIENT"] = saved["ambient"]
+        globals()["QWEN_AGENT_VAD_RESOLVED_FLOOR"] = saved["floor"]
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+def _default_capture_device_is_named() -> bool:
+    """F5: the default endpoint is reported by name, not 'system default'."""
+    import sys
+    import types
+
+    saved = sys.modules.get("pyaudio")
+    fake = types.ModuleType("pyaudio")
+
+    class _FakeAudio:
+        def get_default_input_device_info(self):
+            return {"name": "Microphone (AB13X USB Audio)", "index": 1}
+
+        def get_device_info_by_index(self, index):
+            return {"name": f"device {index}"}
+
+        def terminate(self):
+            pass
+
+    fake.PyAudio = _FakeAudio
+    sys.modules["pyaudio"] = fake
+    try:
+        if capture_device_name(None) != "Microphone (AB13X USB Audio)":
+            return False
+        if capture_device_name(3) != "device 3":
+            return False
+    finally:
+        if saved is None:
+            sys.modules.pop("pyaudio", None)
+        else:
+            sys.modules["pyaudio"] = saved
+
+    class _BrokenAudio:
+        def __init__(self):
+            raise OSError("no audio subsystem")
+
+    fake.PyAudio = _BrokenAudio
+    sys.modules["pyaudio"] = fake
+    try:
+        return capture_device_name(None) == "system default"
+    finally:
+        if saved is None:
+            sys.modules.pop("pyaudio", None)
+        else:
+            sys.modules["pyaudio"] = saved
+
+
+def _no_speech_diagnostics_are_reported() -> bool:
+    """F5: a missed capture logs level, frames and device health."""
+    import agent_vad
+
+    silent = agent_vad.VadResult(
+        False, 0.0, None, 16000, 2, engine="none", level=0.0049,
+        frames_read=42)
+    dead = agent_vad.VadResult(
+        False, 0.0, None, 16000, 2, engine="error", level=0.0,
+        frames_read=0, read_failures=3, stream_error="OSError: device gone")
+    silent_text = describe_vad_result(silent)
+    dead_text = describe_vad_result(dead)
+    if not ("level=0.0049" in silent_text
+            and "frames=42" in silent_text
+            and "engine=none" in silent_text):
+        return False
+    if not ("read_failures=3" in dead_text
+            and "device gone" in dead_text):
+        return False
+
+    saved = {
+        "sr": globals()["sr"],
+        "capture": agent_vad.capture_utterance,
+        "log_event": globals()["log_event"],
+        "set_listener_health": globals()["set_listener_health"],
+        "mark_listener_healthy": globals()["mark_listener_healthy"],
+        "set_voice_state": globals()["set_voice_state"],
+        "resolve_capture_device": globals()["resolve_capture_device"],
+        "detected_capture_sample_rate":
+            globals()["detected_capture_sample_rate"],
+        "capture_device_name": globals()["capture_device_name"],
+        "log_banner": globals()["log_banner"],
+        "describe_voice_engine": globals()["describe_voice_engine"],
+        "local_wake": globals()["QWEN_AGENT_LOCAL_WAKE"],
+        "ambient": globals()["QWEN_AGENT_VAD_AMBIENT"],
+        "floor": globals()["QWEN_AGENT_VAD_RESOLVED_FLOOR"],
+    }
+    saved_health = listener_health_snapshot()
+    logs = []
+    calls = {"n": 0}
+    try:
+        def _capture(**kwargs):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise _StopTest("no-speech diagnostics test finished")
+            return agent_vad.VadResult(
+                False, 0.0, None, 16000, 2, engine="none",
+                level=0.0049, frames_read=42)
+
+        globals()["sr"] = _FakeSpeechRecognition
+        agent_vad.capture_utterance = _capture
+        globals()["log_event"] = lambda kind, message: logs.append(
+            (kind, message))
+        globals()["set_listener_health"] = (
+            lambda *args, **kwargs: {"status": "LISTENING"})
+        globals()["mark_listener_healthy"] = lambda detail="": None
+        globals()["set_voice_state"] = lambda state, detail="": None
+        globals()["resolve_capture_device"] = lambda: None
+        globals()["detected_capture_sample_rate"] = (
+            lambda source, requested: 16000)
+        globals()["capture_device_name"] = lambda device: "test microphone"
+        globals()["log_banner"] = lambda title: None
+        globals()["describe_voice_engine"] = lambda: "voice engine: test"
+        globals()["QWEN_AGENT_LOCAL_WAKE"] = "off"
+
+        try:
+            _voice_listener_session()
+        except _StopTest:
+            pass
+        except BaseException:
+            return False
+
+        no_speech = [message for kind, message in logs
+                     if "no speech" in message.lower()]
+        return (bool(no_speech)
+                and all("level=" in message and "frames=" in message
+                        and "engine=" in message for message in no_speech))
+    finally:
+        globals()["sr"] = saved["sr"]
+        agent_vad.capture_utterance = saved["capture"]
+        globals()["log_event"] = saved["log_event"]
+        globals()["set_listener_health"] = saved["set_listener_health"]
+        globals()["mark_listener_healthy"] = saved["mark_listener_healthy"]
+        globals()["set_voice_state"] = saved["set_voice_state"]
+        globals()["resolve_capture_device"] = saved["resolve_capture_device"]
+        globals()["detected_capture_sample_rate"] = \
+            saved["detected_capture_sample_rate"]
+        globals()["capture_device_name"] = saved["capture_device_name"]
+        globals()["log_banner"] = saved["log_banner"]
+        globals()["describe_voice_engine"] = saved["describe_voice_engine"]
+        globals()["QWEN_AGENT_LOCAL_WAKE"] = saved["local_wake"]
+        globals()["QWEN_AGENT_VAD_AMBIENT"] = saved["ambient"]
+        globals()["QWEN_AGENT_VAD_RESOLVED_FLOOR"] = saved["floor"]
+        set_listener_health(
+            saved_health["status"], saved_health["detail"],
+            consecutive_failures=saved_health["consecutive_failures"],
+            attempts=saved_health["attempts"], log=False)
+
+
+class _FakeMicrophoneStream:
+    """A deterministic stream seam: bytes, exceptions, then empty reads."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.reads = 0
+
+    def read(self, frames):
+        self.reads += 1
+        if not self.script:
+            return b""
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def stop_stream(self):
+        pass
+
+    def close(self):
+        pass
+
+
 def _source_of(function) -> str:
     """The source of a function, or an empty string if it cannot be read."""
     try:
@@ -7495,6 +10973,15 @@ def run_self_test() -> int:
     print("=" * 46)
     print("AGENT SELF TEST (no model, no API, no microphone)")
     print("=" * 46)
+
+    # The policy switches are environment-driven. Force them off for the
+    # deterministic suite, then restore them before returning, so a developer
+    # running --selftest with QWEN_AGENT_CONFIRM_ALL=1 still gets the same
+    # results as CI.
+    _saved_confirm_every = globals()["CONFIRM_EVERY_ACTION"]
+    _saved_skip_confirmation = globals()["SKIP_CONFIRMATION"]
+    globals()["CONFIRM_EVERY_ACTION"] = False
+    globals()["SKIP_CONFIRMATION"] = False
 
     # 1. every registered action parses from its own documented example
     for name, spec in ACTION_SPECS.items():
@@ -7548,7 +11035,14 @@ def run_self_test() -> int:
     check("identical screens", not screens_differ(base, same))
     check("different screens", screens_differ(base, other))
     check("score in range", 0.0 <= screen_change_score(base, other) <= 1.0)
-    check("missing screen counts as changed", screens_differ(None, other))
+    check("a missing screen is not a change", not screens_differ(None, other))
+    check("an all-black frame is unusable",
+          screen_is_blank(Image.new("RGB", (320, 200), (0, 0, 0))))
+    check("a normal frame is usable", not screen_is_blank(base))
+    dark_text = Image.new("RGB", (320, 200), (0, 0, 0))
+    dark_text.putpixel((10, 10), (200, 200, 200))
+    check("a dark frame with any content is still usable",
+          not screen_is_blank(dark_text))
 
     # 6. task state and subgoal tracking
     state = TaskState(command="test")
@@ -7567,6 +11061,47 @@ def run_self_test() -> int:
     engine._complete_subgoal("FAILED", "not found")
     check("failure recorded", len(state.failed_steps) == 1)
     check("no next subgoal", state.next_pending() is None)
+
+    # A planner-chosen action with verify=False has no screen check to wait
+    # for, so its success must close the step. It used to stay ACTIVE and the
+    # same action was replayed until the per-subgoal limit: STEP_VOLUME ran
+    # eight times in one logged task.
+    no_check_engine = TaskEngine()
+    no_check_engine.state = TaskState(command="volume")
+    no_check_engine.state.plan = [Subgoal(
+        index=1, instruction="increase the volume",
+        action_name="STEP_VOLUME", action_params={"AMOUNT": 10})]
+    no_check_engine._activate_next_subgoal()
+    _saved_execute_action = globals()["execute_action"]
+    _saved_observe_after = no_check_engine._observe_after
+    try:
+        globals()["execute_action"] = lambda *args, **kwargs: True
+        no_check_engine._observe_after = lambda action, before: (same, False)
+        planned_result, _ = no_check_engine._perform_action(
+            Action("STEP_VOLUME", {"AMOUNT": 10}), same)
+        check("a planned no-check action completes its step",
+              planned_result.get("step_complete") is True)
+        unplanned_result, _ = no_check_engine._perform_action(
+            Action("VOLUME_UP", {}), same)
+        check("an unplanned no-check action leaves the step open",
+              unplanned_result.get("step_complete") is False)
+    finally:
+        globals()["execute_action"] = _saved_execute_action
+        no_check_engine._observe_after = _saved_observe_after
+
+    # A missing after-shot must carry the full verification shape and be
+    # labelled UNKNOWN, not as an action failure: the action may have worked.
+    missing_after = ask_qwen_to_verify(
+        no_check_engine.state, same, None, "something", "TEST", False)
+    check("a missing after-shot is an observation problem",
+          missing_after.get("needs") == "OBSERVE")
+    check("a missing after-shot is UNKNOWN, not a failure",
+          missing_after.get("status") == VERIFY_UNKNOWN
+          and missing_after.get("success") is False)
+    check("a missing after-shot has every verification field",
+          {"success", "verified", "status", "step_complete", "task_complete",
+           "needs", "reason", "next_route", "corroborated"}
+          <= set(missing_after))
 
     # 7. loop detection
     engine.state = TaskState(command="loop test")
@@ -7725,6 +11260,66 @@ def run_self_test() -> int:
         check(f"phase2 action {name}", name in ACTION_SPECS)
         check(f"phase2 handler {name}", name in ACTION_HANDLERS)
 
+    # 10b-ter. app discovery: the everyday applications resolve, aliases agree
+    # with the registry, and an app that is already running is not launched
+    # again. Re-launching was the ordering bug in launch_and_confirm.
+    import agent_apps as _apps_check
+    for spoken in ("spotify", "chrome", "edge", "firefox", "word", "excel",
+                   "powerpoint", "teams", "vs code", "outlook", "discord",
+                   "slack", "zoom", "telegram", "whatsapp", "steam", "vlc",
+                   "sticky notes", "on-screen keyboard"):
+        check(f"app registry resolves {spoken}",
+              _apps_check.lookup_app(spoken, strict=True) is not None)
+    check("app aliases resolve to the same entry",
+          _apps_check.lookup_app("ms word", strict=True)
+          is _apps_check.lookup_app("word", strict=True))
+
+    _saved_running = _apps_check.app_is_running
+    _saved_launch = _apps_check.launch
+    try:
+        _launched = []
+        _apps_check.app_is_running = lambda entry, deep=True: True
+        _apps_check.launch = (
+            lambda entry: _launched.append(entry.key) or True)
+        _outcome = _apps_check.launch_and_confirm(
+            _apps_check.lookup_app("notepad", strict=True))
+        check("a running app is not launched a second time",
+              _outcome["ok"] and _outcome["reason"] == "already running"
+              and not _launched)
+    finally:
+        _apps_check.app_is_running = _saved_running
+        _apps_check.launch = _saved_launch
+
+    # 10b-quater. a browser tab is not an application window. "Notepad tricks -
+    # Google Chrome" must not satisfy a request to close Notepad.
+    import agent_windows as _win_check
+    check("a browser tab is not mistaken for an app",
+          not _win_check.title_matches("Notepad tricks - Google Chrome",
+                                       "notepad"))
+    check("a browser name matches its own window",
+          _win_check.title_matches("a page - Google Chrome", "google chrome"))
+    check("an exact window title always matches",
+          _win_check.title_matches("Untitled - Notepad", "untitled - notepad"))
+    check("a whole title segment matches",
+          _win_check.title_matches("Untitled - Notepad", "notepad"))
+    check("a word fragment inside another word does not match",
+          not _win_check.title_matches("Notepad++", "pad"))
+
+    _saved_windows = _win_check.list_windows
+    try:
+        _win_check.list_windows = lambda visible_only=True: [
+            {"hwnd": 1, "title": "Notepad tricks - Google Chrome",
+             "process": "chrome.exe"},
+            {"hwnd": 2, "title": "Untitled - Notepad",
+             "process": "notepad.exe"},
+        ]
+        check("find_window skips a browser tab for a non-browser name",
+              _win_check.find_window("notepad")["hwnd"] == 2)
+        check("find_window can select by process name alone",
+              _win_check.find_window("", process="chrome.exe")["hwnd"] == 1)
+    finally:
+        _win_check.list_windows = _saved_windows
+
     # 10b-bis. browser shortcuts send raw keystrokes, so they must refuse to
     # fire when the focused window is not a browser. Sending Ctrl+H into
     # Notepad is worse than doing nothing at all.
@@ -7752,12 +11347,190 @@ def run_self_test() -> int:
     finally:
         _browser.foreground_title = _real_foreground
 
+    # The new browser navigation helpers must use the same guard, and the
+    # engine must see their False instead of _void turning it into success.
+    _real_hotkey = _browser._hotkey
+    try:
+        sent = []
+        _browser._hotkey = lambda *keys, **kwargs: sent.append(keys) or True
+        _browser.foreground_title = lambda: "quarterly report - Notepad"
+        check("browser tab close refuses outside a browser",
+              _browser.close_tab() is False and not sent)
+        check("browser zoom refuses outside a browser",
+              _browser.zoom_in() is False and not sent)
+        check("a guarded browser action fails instead of reporting success",
+              execute_action("NEW_TAB") is False and not sent)
+
+        _browser.foreground_title = lambda: "a page - Google Chrome"
+        check("browser tab close fires inside a browser",
+              _browser.close_tab() is True and sent == [("ctrl", "w")])
+    finally:
+        _browser._hotkey = _real_hotkey
+        _browser.foreground_title = _real_foreground
+
     # The browser zoom used pyautogui key names that do not exist. The bare
     # except swallowed the error, so zoom silently never worked.
     check("browser zoom key names are real pyautogui keys",
           {"add", "subtract"} <= set(pyautogui.KEYBOARD_KEYS))
 
-    for name in ("LOCK_PC", "RUN_COMMAND", "CREATE_FILE", "RENAME_FILE",
+    # 10b-quinquies. File mutations have one implementation in agent_files.
+    # Creating a file must never truncate one that already exists.
+    import agent_files as _files_check
+    import shutil as _shutil_check
+    _file_root = tempfile.mkdtemp(prefix="agent_files_selftest_")
+    try:
+        _created = os.path.join(_file_root, "nested", "notes.txt")
+        check("create_file creates the file and its folder",
+              _files_check.create_file(_created) and os.path.isfile(_created))
+
+        with open(_created, "w", encoding="utf-8") as _handle:
+            _handle.write("keep me")
+        with open(_created, encoding="utf-8") as _handle:
+            _kept = _handle.read()
+        check("create_file never truncates an existing file",
+              _files_check.create_file(_created) is False
+              and _kept == "keep me")
+
+        _renamed = os.path.join(_file_root, "nested", "renamed.txt")
+        check("rename_path renames a file",
+              _files_check.rename_path(_created, _renamed)
+              and os.path.isfile(_renamed)
+              and not os.path.exists(_created))
+        check("rename_path refuses to overwrite",
+              _files_check.rename_path(_renamed, _renamed) is False)
+
+        _copied = os.path.join(_file_root, "copy.txt")
+        check("copy_path copies a file",
+              _files_check.copy_path(_renamed, _copied)
+              and os.path.isfile(_copied))
+        check("copy_path refuses to overwrite",
+              _files_check.copy_path(_renamed, _copied) is False)
+
+        _moved = os.path.join(_file_root, "moved.txt")
+        check("move_path moves a file",
+              _files_check.move_path(_copied, _moved)
+              and os.path.isfile(_moved)
+              and not os.path.exists(_copied))
+        check("move_path refuses to overwrite",
+              _files_check.move_path(_renamed, _moved) is False)
+
+        _core = os.path.join(_file_root, "core.txt")
+        check("the core file actions delegate to agent_files",
+              create_file(_core) is True
+              and copy_file(_core, _core + ".copy") is True
+              and rename_file(_core + ".copy", _core + ".renamed") is True
+              and move_file(_core + ".renamed", _core + ".moved") is True
+              and os.path.isfile(_core + ".moved"))
+    finally:
+        _shutil_check.rmtree(_file_root, ignore_errors=True)
+
+    # 10b-sexies. Programmatic evidence: deterministic outcomes are read from
+    # Windows or the filesystem, and vision remains the fallback for anything
+    # that cannot be proven this way.
+    import agent_evidence as _evidence
+    _evidence_root = tempfile.mkdtemp(prefix="agent_evidence_selftest_")
+    try:
+        _proof = os.path.join(_evidence_root, "proof.txt")
+        with open(_proof, "w", encoding="utf-8") as _handle:
+            _handle.write("proof")
+
+        check("evidence proves a created file",
+              bool(_evidence.verify("CREATE_FILE", {"PATH": _proof})))
+        check("evidence proves a missing file",
+              bool(_evidence.verify("DELETE_FILE",
+                                    {"PATH": _proof + ".gone"})))
+        _proof_copy = _proof + ".copy"
+        _shutil_check.copy2(_proof, _proof_copy)
+        check("evidence proves a copy",
+              bool(_evidence.verify("COPY_FILE",
+                                    {"SOURCE": _proof,
+                                     "DESTINATION": _proof_copy})))
+        check("evidence refuses to call OPEN_FILE proven",
+              _evidence.verify("OPEN_FILE", {"PATH": _proof}) is None)
+
+        import agent_apps as _apps_evidence
+        import agent_windows as _win_evidence
+        _saved_lookup = _apps_evidence.lookup_app
+        _saved_find_window = _win_evidence.find_window
+        try:
+            _entry = _apps_evidence.lookup_app("notepad", strict=True)
+            _apps_evidence.lookup_app = lambda name, strict=False: _entry
+            _win_evidence.find_window = (
+                lambda fragment, visible_only=True, process=None:
+                {"title": "Untitled - Notepad", "process": "notepad.exe"})
+            check("evidence proves an application window",
+                  "visible window" in (_evidence.verify(
+                      "OPEN_APP", {"APP": "notepad"}) or ""))
+
+            _win_evidence.find_window = (
+                lambda fragment, visible_only=True, process=None: None)
+            check("evidence does not claim an app with no window",
+                  _evidence.verify("OPEN_APP", {"APP": "notepad"}) is None)
+
+            # The registry is curated, not exhaustive. A window that names the
+            # requested app is still proof even when no entry exists.
+            _apps_evidence.lookup_app = lambda name, strict=False: None
+            _win_evidence.find_window = (
+                lambda fragment, visible_only=True, process=None:
+                {"title": "Widget Studio", "process": "widget.exe"})
+            check("evidence proves an unregistered app by its window",
+                  "visible window" in (_evidence.verify(
+                      "OPEN_APP", {"APP": "widget"}) or ""))
+            _win_evidence.find_window = (
+                lambda fragment, visible_only=True, process=None: None)
+            check("evidence does not invent an unregistered app",
+                  _evidence.verify("OPEN_APP", {"APP": "widget"}) is None)
+            check("evidence proves a closed window",
+                  bool(_evidence.verify("CLOSE_WINDOW_BY_TITLE",
+                                        {"TITLE": "Notepad"})))
+        finally:
+            _apps_evidence.lookup_app = _saved_lookup
+            _win_evidence.find_window = _saved_find_window
+    finally:
+        _shutil_check.rmtree(_evidence_root, ignore_errors=True)
+
+    # The engine must consult that evidence before it asks the vision model.
+    _saved_ask_verify = globals()["ask_qwen_to_verify"]
+    _saved_evidence_evaluate = _evidence.evaluate
+    try:
+        _evidence_engine = TaskEngine()
+        _evidence_state = TaskState(command="c")
+        _evidence_state.plan = [
+            Subgoal(index=1, instruction="open notepad")]
+        _evidence_state.plan[0].status = "ACTIVE"
+        _evidence_state.current_step = 1
+        _evidence_engine.state = _evidence_state
+        _evidence_engine._execute_action = (
+            lambda action, **_kw: (True, "", ""))
+        _evidence_engine._observe_after = (
+            lambda action, before: (None, False))
+        _evidence_engine._mark_running = lambda: None
+        _evidence.evaluate = (
+            lambda name, params=None: _evidence.Evidence(
+                "SUCCESS", "test evidence"))
+        globals()["ask_qwen_to_verify"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("vision was asked despite evidence")))
+        _evidence_result, _ = _evidence_engine._perform_action(
+            Action("OPEN_APP", {"APP": "notepad"}), None)
+        check("programmatic evidence is used before vision",
+              _evidence_result.get("success") is True
+              and _evidence_result.get("step_complete") is True
+              and "test evidence" in _evidence_result.get("reason", ""))
+    finally:
+        globals()["ask_qwen_to_verify"] = _saved_ask_verify
+        _evidence.evaluate = _saved_evidence_evaluate
+
+    # The model-visible registry has no unrestricted shell path. The function
+    # remains for compatibility, but it is neither advertised nor dispatchable.
+    check("RUN_COMMAND is not in the action registry",
+          "RUN_COMMAND" not in ACTION_SPECS)
+    check("RUN_COMMAND is not advertised to the model",
+          "RUN_COMMAND" not in render_action_list())
+    check("RUN_COMMAND has no model-visible handler",
+          "RUN_COMMAND" not in ACTION_HANDLERS)
+
+    for name in ("LOCK_PC", "CREATE_FILE", "RENAME_FILE",
                  "COPY_FILE", "MOVE_FILE", "DELETE_FILE", "SHUTDOWN_PC",
                  "RESTART_PC", "SIGN_OUT_PC", "SLEEP_PC", "EMPTY_RECYCLE_BIN",
                  "CREATE_FOLDER", "DELETE_PATH", "COPY_TO_FOLDER",
@@ -7879,6 +11652,26 @@ def run_self_test() -> int:
     except SyntaxError as error:
         check("doctor source parses", False, str(error))
 
+    # ---- F8: diagnostic labels and summaries must not lie ----
+    check("an optional diagnostic result is WARN, not OK",
+          doctor_status_label(None) == "WARN")
+    check("a passed diagnostic is OK and a failed one is FAIL",
+          doctor_status_label(True) == "OK  "
+          and doctor_status_label(False) == "FAIL")
+    check("warnings are counted separately from passes",
+          doctor_counts([True, None, False]) == (1, 1, 1))
+    check("the optional microphone probe is recorded as a warning",
+          'record("microphone capture (optional)", None' in doctor_source,
+          "the optional probe must not be reported as OK")
+    check("the TTS diagnostic says off by configuration, not default",
+          "off by configuration" in TTS_DISABLED_HINT
+          and "off by default" not in TTS_DISABLED_HINT)
+    check("the queue banner does not promise replacement",
+          "replaces" not in QUEUE_HINT.lower()
+          and "queued" in QUEUE_HINT.lower()
+          and QUEUE_MODE_BANNER == "COMMAND QUEUE MODE",
+          f"{QUEUE_MODE_BANNER}: {QUEUE_HINT}")
+
     # ---- Phase 3: screen state memory ----
     black = Image.new("RGB", (400, 300), (0, 0, 0))
     white = Image.new("RGB", (400, 300), (255, 255, 255))
@@ -7938,20 +11731,74 @@ def run_self_test() -> int:
     check("one repeated action is not called alternation",
           not alternator._detect_alternation())
 
+    # ---- Batch 4.1: a planned WAIT must not loop forever ----
+    check("a planned WAIT is used once per subgoal",
+          _planned_wait_is_one_shot())
+    check("a WAIT-only subgoal is stopped by its own attempt budget",
+          _wait_step_respects_subgoal_limit())
+
     # ---- Phase 3: automatic recovery strategies ----
     recovery_state = TaskState(command="recover")
     recovery_state.plan = [Subgoal(index=1, instruction="one")]
     failed_open = Action("OPEN_APP", {"APP": "chrome"})
-    strategies = recovery_candidates(recovery_state, failed_open, [])
+
+    # Without a foreground report, only context-free repairs are safe.
+    context_free = recovery_candidates(recovery_state, failed_open, [])
+    free_names = [label for label, _ in context_free]
+    check("without a foreground report the first repair is waiting",
+          bool(free_names) and "wait" in free_names[0], str(free_names))
+    check("without a foreground report escape is not offered",
+          not any("escape" in name for name in free_names), str(free_names))
+    check("without a foreground report a refresh is not offered",
+          not any("refresh" in name for name in free_names), str(free_names))
+    check("without a foreground report going back is not offered",
+          not any("go back" in name for name in free_names), str(free_names))
+    check("windows search is offered for a failed launch",
+          any("Windows Search" in name for name in free_names), str(free_names))
+
+    safe_context = {"title": "Settings", "process": "systemsettings.exe",
+                    "identified": True, "terminal": False}
+    strategies = recovery_candidates(
+        recovery_state, failed_open, [], safe_context)
     names = [label for label, _ in strategies]
-    check("escape is the first automatic repair",
+    check("escape is the first automatic repair in an identified window",
           bool(names) and "escape" in names[0], str(names))
     check("waiting is offered", any("wait" in name for name in names))
-    check("refreshing is offered", any("refresh" in name for name in names))
-    check("going back is offered", any("go back" in name for name in names))
-    check("windows search is offered for a failed launch",
-          any("Windows Search" in name for name in names), str(names))
-    second_pass = recovery_candidates(recovery_state, failed_open, names)
+    check("a refresh is not offered outside a browser",
+          not any("refresh" in name for name in names), str(names))
+    check("going back is not offered outside a browser",
+          not any("go back" in name for name in names), str(names))
+
+    terminal_context = {"title": "PowerShell", "process": "powershell.exe",
+                        "identified": True, "terminal": True}
+    terminal_names = [label for label, _ in recovery_candidates(
+        recovery_state, failed_open, [], terminal_context)]
+    check("escape is not offered in a terminal",
+          not any("escape" in name for name in terminal_names),
+          str(terminal_names))
+    check("waiting is still offered in a terminal",
+          any("wait" in name for name in terminal_names))
+
+    unknown_context = {"title": "", "process": "", "identified": False}
+    unknown_names = [label for label, _ in recovery_candidates(
+        recovery_state, failed_open, [], unknown_context)]
+    check("escape is not offered for an unidentified window",
+          not any("escape" in name for name in unknown_names),
+          str(unknown_names))
+
+    browser_context = {"title": "Python - Google Chrome",
+                       "process": "chrome.exe",
+                       "identified": True, "terminal": False}
+    browser_names = [label for label, _ in recovery_candidates(
+        recovery_state, failed_open, [], browser_context)]
+    check("a refresh is offered in a browser",
+          any("refresh" in name for name in browser_names),
+          str(browser_names))
+    check("going back is offered in a browser",
+          any("go back" in name for name in browser_names), str(browser_names))
+
+    second_pass = recovery_candidates(
+        recovery_state, failed_open, names, safe_context)
     check("already tried repairs are not repeated",
           not ({label for label, _ in second_pass} & set(names)))
     check("automatic repairs are never sensitive",
@@ -8790,18 +12637,27 @@ def run_self_test() -> int:
           success_headline(object()) == "COMPLETED")
 
     def drive_terminal(builder, method_name):
-        """Run one terminal path with logs captured, so its wording is testable."""
+        """Run one terminal path with logs and speech captured.
+
+        Speech is captured as well as silenced: the self-test must never talk
+        to the room, and a terminal path that only logs its failure is exactly
+        the defect these checks guard against.
+        """
         engine = TaskEngine()
         engine.state = builder()
         captured = []
+        spoken = []
         real_log = globals()["log_event"]
+        real_speak = globals()["speak"]
         globals()["log_event"] = lambda tag, message: captured.append(
             f"{tag}: {message}")
+        globals()["speak"] = lambda text: spoken.append(str(text))
         try:
             result = getattr(engine, method_name)()
         finally:
             globals()["log_event"] = real_log
-        return result, engine.state, captured
+            globals()["speak"] = real_speak
+        return result, engine.state, captured, spoken
 
     def planned_all_done(planner_ok=True):
         state = TaskState(command="c", planner_ok=planner_ok)
@@ -8815,7 +12671,7 @@ def run_self_test() -> int:
         return state
 
     # The ordinary success path, planned and unplanned.
-    ok_planned, st_planned, log_planned = drive_terminal(
+    ok_planned, st_planned, log_planned, spoken_planned = drive_terminal(
         lambda: planned_all_done(True), "_finish_from_subgoals")
     check("a planned task still succeeds from the subgoals",
           ok_planned is True and st_planned.status == TaskStatus.COMPLETED)
@@ -8824,7 +12680,7 @@ def run_self_test() -> int:
               and "- goal: open notepad" in line for line in log_planned),
           str(log_planned))
 
-    ok_degraded, st_degraded, log_degraded = drive_terminal(
+    ok_degraded, st_degraded, log_degraded, spoken_degraded = drive_terminal(
         lambda: planned_all_done(False), "_finish_from_subgoals")
     check("a degraded task still succeeds from the subgoals",
           ok_degraded is True and st_degraded.status == TaskStatus.COMPLETED)
@@ -8842,7 +12698,7 @@ def run_self_test() -> int:
         state.plan[0].note = "it did not open"
         return state
 
-    failed_result, failed_state, failed_log = drive_terminal(
+    failed_result, failed_state, failed_log, spoken_failed = drive_terminal(
         planned_one_failed, "_finish_from_subgoals")
     check("a failed subgoal still fails from the subgoals",
           failed_result is False and failed_state.status == TaskStatus.FAILED)
@@ -8855,7 +12711,8 @@ def run_self_test() -> int:
         state.completion_doubts = MAX_COMPLETION_DOUBTS   # stop it re-asking
         return state
 
-    done_ok, done_state, done_log = drive_terminal(done_ready, "_finish_done")
+    done_ok, done_state, done_log, spoken_done = drive_terminal(
+        done_ready, "_finish_done")
     check("_finish_done still succeeds when the evidence is accepted",
           done_ok is True and done_state.status == TaskStatus.COMPLETED)
     check("both success paths use the same wording",
@@ -8868,7 +12725,8 @@ def run_self_test() -> int:
         state.completion_doubts = MAX_COMPLETION_DOUBTS
         return state
 
-    dgo_ok, dgo_state, dgo_log = drive_terminal(done_degraded, "_finish_done")
+    dgo_ok, dgo_state, dgo_log, spoken_dgo = drive_terminal(
+        done_degraded, "_finish_done")
     check("_finish_done is honest when the planner is gone",
           dgo_ok is True
           and any("FINISHED WITHOUT A PLAN" in line for line in dgo_log)
@@ -8887,7 +12745,8 @@ def run_self_test() -> int:
         state.plan[0].status = "ACTIVE"
         return state
 
-    int_result, int_state, int_log = drive_terminal(one_active_step, "_finish_interrupted")
+    int_result, int_state, int_log, spoken_int = drive_terminal(
+        one_active_step, "_finish_interrupted")
     check("interrupted still does not claim success",
           int_result is False
           and int_state.status == TaskStatus.INTERRUPTED
@@ -8897,7 +12756,8 @@ def run_self_test() -> int:
           any("interrupted before it was verified" == s.note
               for s in int_state.plan))
 
-    to_result, to_state, to_log = drive_terminal(one_active_step, "_finish_timeout")
+    to_result, to_state, to_log, spoken_to = drive_terminal(
+        one_active_step, "_finish_timeout")
     check("timeout still does not claim success",
           to_result is False
           and to_state.status == TaskStatus.FAILED
@@ -8906,12 +12766,63 @@ def run_self_test() -> int:
     check("timeout marks the active step as failed",
           all(s.status == "FAILED" for s in to_state.plan))
 
-    ms_result, ms_state, ms_log = drive_terminal(one_active_step, "_finish_max_steps")
+    ms_result, ms_state, ms_log, spoken_ms = drive_terminal(
+        one_active_step, "_finish_max_steps")
     check("the step limit still does not claim success",
           ms_result is False
           and ms_state.status == TaskStatus.FAILED
           and any("reached the step limit" in line for line in ms_log)
           and not any("COMPLETED" in line for line in ms_log), str(ms_log))
+    check("the step limit is spoken, not only logged",
+          any("step limit" in line.lower() for line in spoken_ms),
+          str(spoken_ms))
+
+    # F6: the no-plan failure used to be logged and then met with silence.
+    # Patching create_plan keeps this offline and deterministic.
+    _saved_no_plan = {
+        "speak": globals()["speak"],
+        "create_plan": globals()["create_plan"],
+        "fast_path": globals()["FAST_PATH_ENABLED"],
+    }
+    _no_plan_spoken = []
+    try:
+        globals()["speak"] = lambda text: _no_plan_spoken.append(str(text))
+        globals()["create_plan"] = lambda command: None
+        globals()["FAST_PATH_ENABLED"] = False
+        _no_plan_engine = TaskEngine()
+        _no_plan_ok = _no_plan_engine._run_task("do something impossible")
+        check("a missing plan fails and is spoken",
+              _no_plan_ok is False
+              and _no_plan_engine.state.status == TaskStatus.FAILED
+              and any("plan" in line.lower() for line in _no_plan_spoken),
+              str(_no_plan_spoken))
+    finally:
+        globals()["speak"] = _saved_no_plan["speak"]
+        globals()["create_plan"] = _saved_no_plan["create_plan"]
+        globals()["FAST_PATH_ENABLED"] = _saved_no_plan["fast_path"]
+
+    # F6: an unexpected error must reach a voice-only user, not just the log.
+    _error_spoken = []
+    _error_logged = []
+    _saved_error = {
+        "speak": globals()["speak"],
+        "log_event": globals()["log_event"],
+    }
+    try:
+        globals()["speak"] = lambda text: _error_spoken.append(str(text))
+        globals()["log_event"] = lambda tag, message: _error_logged.append(
+            f"{tag}: {message}")
+        _report_task_error(RuntimeError("boom"))
+        check("an unexpected task error is logged",
+              any("Agent error" in line for line in _error_logged),
+              str(_error_logged))
+        check("an unexpected task error is spoken",
+              bool(_error_spoken)
+              and "still listening" in _error_spoken[-1].lower(),
+              str(_error_spoken))
+    finally:
+        globals()["speak"] = _saved_error["speak"]
+        globals()["log_event"] = _saved_error["log_event"]
 
     # No terminal path may ever emit a bare COMPLETED while the planner is gone.
     for builder, method in ((lambda: planned_all_done(False), "_finish_from_subgoals"),
@@ -8921,7 +12832,8 @@ def run_self_test() -> int:
                             (one_active_step, "_finish_max_steps")):
         state = builder()
         state.planner_ok = False
-        _result, _state, lines = drive_terminal(lambda s=state: s, method)
+        _result, _state, lines, _spoken = drive_terminal(
+            lambda s=state: s, method)
         check(f"no bare COMPLETED from {method} without a plan",
               not any(line.startswith("TASK: COMPLETED") for line in lines),
               str(lines))
@@ -8983,6 +12895,15 @@ def run_self_test() -> int:
         submit_latest_command("go to sleep")
         check("the sleep phrase bypasses the gate", agent_awake is False)
 
+        # The same phrases, as they arrive from speech recognition.
+        globals()["agent_awake"] = False
+        submit_latest_command("Wake up.")
+        check("a punctuated wake phrase bypasses the gate",
+              agent_awake is True)
+        submit_latest_command("Go to sleep.")
+        check("a punctuated sleep phrase bypasses the gate",
+              agent_awake is False)
+
         # A wake alias must also wake, and may carry a command behind it.
         globals()["agent_awake"] = False
         globals()["latest_command"] = None
@@ -9043,6 +12964,201 @@ def run_self_test() -> int:
               _byte_listener._score_frame(b"\x00\x00\x00") >= 0.0)
         check("an empty frame scores zero",
               _byte_listener._score_frame(b"") == 0.0)
+
+        # ---- F9: the wake model expects 16 kHz; convert, never relabel ----
+        _native_data = b"\x01\x00" * 1280
+        _native_listener = _wakeword.WakeListener(sample_rate=16000)
+        _native_listener._inject_scores = lambda frame: 0.0
+        _native_ready = _native_listener.prepare()
+        _native_frames = _native_listener._frames_for_model(_native_data)
+        check("F9 native 16 kHz audio is not resampled",
+              _native_ready is True
+              and _native_listener.sample_rate == 16000
+              and _native_frames == [_native_data])
+
+        _converted_80ms = _wakeword.resample_audio(
+            b"\x01\x00" * 3528, 44100)
+        check("F9 44.1 kHz audio becomes a 16 kHz 80 ms frame",
+              len(_converted_80ms) == 2560,
+              str(len(_converted_80ms)))
+
+        _converted_second = _wakeword.resample_audio(
+            b"\x01\x00" * 44100, 44100)
+        check("F9 resampling preserves duration and sample count",
+              len(_converted_second) == 32000,
+              str(len(_converted_second)))
+
+        _resampler = _wakeword.WakeFrameResampler(44100)
+        _resampler_frames = _resampler.push(b"\x01\x00" * 3528)
+        check("F9 the frame resampler emits one complete 80 ms frame",
+              len(_resampler_frames) == 1
+              and len(_resampler_frames[0]) == 2560)
+
+        # 48 kHz is a separate hardware rate from 44.1 kHz. It must convert
+        # to the same exact 80 ms model frame, not merely be labelled 16 kHz.
+        _converted_48_80ms = _wakeword.resample_audio(
+            b"\x01\x00" * 3840, 48000)
+        _converted_48_second = _wakeword.resample_audio(
+            b"\x01\x00" * 48000, 48000)
+        _resampler_48 = _wakeword.WakeFrameResampler(48000)
+        _resampler_48_frames = _resampler_48.push(b"\x01\x00" * 3840)
+        check("F9 48 kHz audio becomes a 16 kHz 80 ms frame",
+              len(_converted_48_80ms) == 2560
+              and len(_converted_48_second) == 32000
+              and len(_resampler_48_frames) == 1
+              and len(_resampler_48_frames[0]) == 2560,
+              f"{len(_converted_48_80ms)}/"
+              f"{len(_converted_48_second)}/"
+              f"{[len(frame) for frame in _resampler_48_frames]}")
+
+        # A restart must not carry buffered audio or converter state from the
+        # previous listening session into the first frame of the next one.
+        _reset_resampler = _wakeword.WakeFrameResampler(44100)
+        _reset_resampler.push(b"\x01\x00" * 100)
+        _reset_was_dirty = (len(_reset_resampler._buffer) > 0
+                            and _reset_resampler._state is not None)
+        _reset_resampler.reset()
+        _reset_is_clean = (len(_reset_resampler._buffer) == 0
+                           and _reset_resampler._state is None
+                           and _reset_resampler._engine == "auto")
+
+        _restart_listener = _wakeword.WakeListener(
+            sample_rate=44100,
+            frame_provider=lambda: None,
+            cooldown_seconds=10.0,
+        )
+        _restart_listener._inject_scores = lambda frame: 0.0
+        _restart_prepared = _restart_listener.prepare()
+        if _restart_listener._resampler is not None:
+            _restart_listener._resampler.push(b"\x02\x00" * 100)
+        _restart_was_dirty = (
+            _restart_listener._resampler is not None
+            and len(_restart_listener._resampler._buffer) > 0)
+        _restart_started = _restart_listener.start()
+        _restart_is_clean = (
+            _restart_listener._resampler is not None
+            and len(_restart_listener._resampler._buffer) == 0
+            and _restart_listener._resampler._state is None
+            and _restart_listener._resampler._engine == "auto")
+        _restart_listener.stop()
+        check("F9 restarting the listener clears resampler state",
+              _reset_was_dirty and _reset_is_clean
+              and _restart_prepared is True
+              and _restart_was_dirty
+              and _restart_started is True
+              and _restart_is_clean)
+
+        # Every emitted frame is 1,280 int16 samples (2,560 bytes), not just
+        # the first one and not a frame rounded differently at a boundary.
+        _exact_frame_resampler = _wakeword.WakeFrameResampler(48000)
+        _exact_frames = []
+        for _ in range(3):
+            _exact_frames.extend(
+                _exact_frame_resampler.push(b"\x01\x00" * 3840))
+        check("F9 every resampled frame is exactly 1280 samples",
+              _exact_frame_resampler.frame_bytes == 2560
+              and len(_exact_frames) == 3
+              and all(len(frame) == 2560 for frame in _exact_frames)
+              and all(len(frame) // 2 == 1280 for frame in _exact_frames)
+              and len(_exact_frame_resampler._buffer) == 0,
+              f"{[len(frame) for frame in _exact_frames]}")
+
+        # Prepare-time converter failure is covered above. A converter that
+        # dies after a successful prepare must end the wake lane, not keep
+        # scoring silence or stale audio.
+        _saved_runtime_audioop = _wakeword._resample_with_audioop
+        _saved_runtime_numpy = _wakeword._resample_with_numpy
+        _saved_runtime_report = _wakeword._report_once
+        _runtime_reports = []
+        _runtime_listener = _wakeword.WakeListener(
+            sample_rate=44100,
+            frame_provider=lambda: b"\x01\x00" * 3528,
+            cooldown_seconds=10.0,
+        )
+        _runtime_listener._inject_scores = lambda frame: 0.0
+        _runtime_prepared = _runtime_listener.prepare()
+
+        def _runtime_no_resampler(*args, **kwargs):
+            raise RuntimeError("converter unavailable")
+
+        _wakeword._resample_with_audioop = _runtime_no_resampler
+        _wakeword._resample_with_numpy = _runtime_no_resampler
+        _wakeword._report_once = (
+            lambda message: _runtime_reports.append(message))
+        try:
+            _runtime_listener._run()
+        finally:
+            _wakeword._resample_with_audioop = _saved_runtime_audioop
+            _wakeword._resample_with_numpy = _saved_runtime_numpy
+            _wakeword._report_once = _saved_runtime_report
+        check("F9 a runtime conversion failure disables the wake lane",
+              _runtime_prepared is True
+              and bool(_runtime_listener.last_error)
+              and "could not be converted"
+              in _runtime_listener.last_error
+              and "16000" in _runtime_listener.last_error
+              and _runtime_listener.is_running() is False
+              and len(_runtime_reports) == 1,
+              _runtime_listener.last_error)
+
+        _bad_rate = _wakeword.WakeListener(sample_rate=12345)
+        _bad_rate._inject_scores = lambda frame: 0.0
+        _bad_prepared = _bad_rate.prepare()
+        check("F9 an unsupported rate disables the wake lane",
+              _bad_prepared is False
+              and _bad_rate.start() is False
+              and "12345" in _bad_rate.last_error,
+              _bad_rate.last_error)
+
+        _invalid_raised = False
+        try:
+            _wakeword.resample_audio(None, 44100)
+        except _wakeword.WakeResampleError:
+            _invalid_raised = True
+        check("F9 empty audio is empty, invalid audio is refused",
+              _wakeword.resample_audio(b"", 44100) == b""
+              and _invalid_raised)
+
+        _saved_audioop = _wakeword._resample_with_audioop
+        _saved_numpy = _wakeword._resample_with_numpy
+
+        def _no_resampler(*args, **kwargs):
+            raise RuntimeError("converter unavailable")
+
+        _wakeword._resample_with_audioop = _no_resampler
+        _wakeword._resample_with_numpy = _no_resampler
+        try:
+            _failed_listener = _wakeword.WakeListener(sample_rate=44100)
+            _failed_listener._inject_scores = lambda frame: 0.0
+            _failed_prepared = _failed_listener.prepare()
+            _failed_started = _failed_listener.start()
+            check("F9 a resampling failure disables the lane safely",
+                  _failed_prepared is False
+                  and _failed_started is False
+                  and "convert" in _failed_listener.last_error.lower(),
+                  _failed_listener.last_error)
+        finally:
+            _wakeword._resample_with_audioop = _saved_audioop
+            _wakeword._resample_with_numpy = _saved_numpy
+
+        _scored_lengths = []
+        _source_chunks = [b"\x01\x00" * 3528 for _ in range(2)]
+        _rate_listener = _wakeword.WakeListener(
+            sample_rate=44100,
+            frame_provider=lambda: (_source_chunks.pop(0)
+                                    if _source_chunks else None),
+            cooldown_seconds=10.0,
+        )
+        _rate_listener._inject_scores = (
+            lambda frame: _scored_lengths.append(len(frame)) or 0.0)
+        _rate_started = _rate_listener.start()
+        if _rate_listener._thread is not None:
+            _rate_listener._thread.join(timeout=2)
+        check("F9 non-16 kHz frames reach the model as 80 ms frames",
+              _rate_started is True
+              and len(_scored_lengths) >= 1
+              and all(length == 2560 for length in _scored_lengths),
+              str(_scored_lengths))
 
         class _BrokenModel:
             def predict(self, frame):
@@ -9279,6 +13395,82 @@ def run_self_test() -> int:
         )
         check("VAD capture returns no speech for silence",
               _quiet_capture.has_speech is False)
+
+        # F2: a raising read is a device failure, not silence. These use the
+        # same fake-stream seam the listener uses, so no hardware is involved.
+        _silence_stream = _FakeMicrophoneStream([_silent, _silent])
+        _silence_result = agent_vad.capture_utterance(
+            stream=_silence_stream,
+            timeout=0.05,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            engine="energy",
+            read_failure_limit=3,
+        )
+        check("F2 normal silence has no read failures",
+              _silence_result.has_speech is False
+              and _silence_result.read_failures == 0
+              and _silence_result.frames_read == 2
+              and not _silence_result.stream_error)
+
+        _good_stream = _FakeMicrophoneStream(
+            [_loud, _loud, _loud, _silent, _silent])
+        _good_result = agent_vad.capture_utterance(
+            stream=_good_stream,
+            timeout=0.2,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            onset_frames=2,
+            engine="energy",
+            read_failure_limit=3,
+        )
+        check("F2 successful capture is reported as healthy",
+              _good_result.has_speech is True
+              and bool(_good_result.audio_bytes)
+              and _good_result.read_failures == 0
+              and _good_result.frames_read >= 3
+              and not _good_result.stream_error)
+
+        _recover_stream = _FakeMicrophoneStream(
+            [OSError("transient read failure"),
+             _loud, _loud, _loud, _silent, _silent])
+        _recover_result = agent_vad.capture_utterance(
+            stream=_recover_stream,
+            timeout=0.2,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            onset_frames=2,
+            engine="energy",
+            read_failure_limit=3,
+        )
+        check("F2 one temporary read failure recovers",
+              _recover_result.has_speech is True
+              and bool(_recover_result.audio_bytes)
+              and _recover_result.read_failures == 0
+              and _recover_result.frames_read >= 3
+              and not _recover_result.stream_error)
+
+        _dead_stream = _FakeMicrophoneStream(
+            [OSError("device gone")] * 3)
+        _dead_result = agent_vad.capture_utterance(
+            stream=_dead_stream,
+            timeout=1.0,
+            phrase_time_limit=1.0,
+            min_speech_ms=32,
+            min_silence_ms=64,
+            engine="energy",
+            read_failure_limit=3,
+        )
+        check("F2 repeated read failures are not ordinary no-speech",
+              _dead_result.has_speech is False
+              and _dead_result.read_failures == 3
+              and _dead_result.frames_read == 0
+              and "device gone" in _dead_result.stream_error
+              and _dead_result.engine == "error"
+              and _dead_stream.reads == 3)
     except Exception as _capture_error:
         check("VAD capture self test did not crash", False,
               str(_capture_error))
@@ -9359,6 +13551,25 @@ def run_self_test() -> int:
         )
         check("VAD capture does not busy-wait on an empty read",
               (time.monotonic() - _started) < 3.0)
+
+        # A live but quiet stream returns frames continuously. The timeout
+        # used to be checked only on an empty read, so this path ran for the
+        # whole phrase_time_limit instead of the one-second listening window.
+        def _slow_hiss():
+            time.sleep(0.032)
+            return _hiss_frame
+
+        _started = time.monotonic()
+        _quiet_capture = agent_vad.capture_utterance(
+            frame_provider=_slow_hiss,
+            timeout=0.2,
+            phrase_time_limit=2.0,
+            engine="energy",
+        )
+        _quiet_elapsed = time.monotonic() - _started
+        check("VAD capture honours the timeout on continuous quiet frames",
+              _quiet_capture.has_speech is False and _quiet_elapsed < 1.0,
+              f"{_quiet_elapsed:.2f}s")
 
         # The gate has to actually skip the models, or the cascade is slower
         # than the loop it replaced.
@@ -9563,6 +13774,97 @@ def run_self_test() -> int:
         _browser_module.is_browser_focused = _saved_direct["is_browser_focused"]
         _browser_module.default_search_url = _saved_direct["default_search_url"]
 
+    # ---- F3: confirm-all and skip-confirmation are different switches ----
+    #
+    # QWEN_AGENT_CONFIRM_ALL used to be read from QWEN_AGENT_SKIP_CONFIRMATION,
+    # so setting either variable did the opposite of what its name said. These
+    # probes patch the executor, so no real action runs.
+    _saved_gate = {
+        "confirm_every": globals()["CONFIRM_EVERY_ACTION"],
+        "skip": globals()["SKIP_CONFIRMATION"],
+        "wait": globals()["wait_for_confirmation"],
+        "execute": globals()["execute_action"],
+    }
+    _gate_prompts = []
+    _gate_executed = []
+
+    def _gate_probe(action_name, params, approved=False):
+        _gate_prompts.clear()
+        _gate_executed.clear()
+        globals()["wait_for_confirmation"] = (
+            lambda description, event=None:
+            _gate_prompts.append(description) or approved)
+        globals()["execute_action"] = (
+            lambda name, **kwargs:
+            _gate_executed.append((name, kwargs)) or True)
+        engine = TaskEngine()
+        engine.state = TaskState(command="gate probe")
+        ok, error, _information = engine._execute_action(
+            Action(name=action_name, params=dict(params), raw="probe"))
+        return ok, error
+
+    try:
+        globals()["CONFIRM_EVERY_ACTION"] = False
+        globals()["SKIP_CONFIRMATION"] = False
+        ok, _error = _gate_probe("OPEN_APP", {"APP": "notepad"})
+        check("default policy does not prompt for an ordinary action",
+              ok is True and _gate_prompts == [] and len(_gate_executed) == 1,
+              str(_gate_prompts))
+
+        globals()["CONFIRM_EVERY_ACTION"] = True
+        ok, error = _gate_probe("OPEN_APP", {"APP": "notepad"}, approved=False)
+        check("confirm-all prompts before an ordinary action",
+              ok is False and error == "cancelled by the user"
+              and len(_gate_prompts) == 1 and _gate_executed == [],
+              f"{error} {_gate_prompts}")
+
+        ok, _error = _gate_probe("OPEN_APP", {"APP": "notepad"}, approved=True)
+        check("confirm-all runs an ordinary action after approval",
+              ok is True and len(_gate_prompts) == 1
+              and len(_gate_executed) == 1, str(_gate_prompts))
+
+        globals()["CONFIRM_EVERY_ACTION"] = False
+        globals()["SKIP_CONFIRMATION"] = True
+        ok, _error = _gate_probe("SHUTDOWN_PC", {}, approved=False)
+        check("skip-confirmation disables the sensitive-action prompt",
+              ok is True and _gate_prompts == []
+              and len(_gate_executed) == 1, str(_gate_prompts))
+
+        globals()["CONFIRM_EVERY_ACTION"] = True
+        globals()["SKIP_CONFIRMATION"] = True
+        ok, _error = _gate_probe("SHUTDOWN_PC", {}, approved=False)
+        check("skip-confirmation wins when confirm-all is also set",
+              ok is True and _gate_prompts == []
+              and len(_gate_executed) == 1, str(_gate_prompts))
+
+        # The direct fast path bypasses the engine gate, so confirm-all has to
+        # be applied there too or the documented setting would be a lie.
+        globals()["CONFIRM_EVERY_ACTION"] = True
+        globals()["SKIP_CONFIRMATION"] = False
+        _gate_prompts.clear()
+        engine = TaskEngine()
+        engine.state = TaskState(command="open calculator")
+        handled = engine._try_direct("open calculator")
+        check("confirm-all gates the direct fast path",
+              handled is True
+              and engine.state.status == TaskStatus.INTERRUPTED
+              and len(_gate_prompts) == 1
+              and bool(engine.state.cancelled_actions),
+              f"{handled} {engine.state.status} {_gate_prompts}")
+
+        globals()["CONFIRM_EVERY_ACTION"] = False
+        _gate_prompts.clear()
+        engine = TaskEngine()
+        engine.state = TaskState(command="open calculator")
+        allowed = engine._confirm_direct_intent("open_app", "calculator")
+        check("default policy lets the direct fast path run unasked",
+              allowed is True and _gate_prompts == [])
+    finally:
+        globals()["CONFIRM_EVERY_ACTION"] = _saved_gate["confirm_every"]
+        globals()["SKIP_CONFIRMATION"] = _saved_gate["skip"]
+        globals()["wait_for_confirmation"] = _saved_gate["wait"]
+        globals()["execute_action"] = _saved_gate["execute"]
+
     # ---- wake aliases and one-edit tolerance ----
     check("the wake alias works", is_wake_phrase("hey jarvis"))
     check("a common mishearing wakes the agent", is_wake_phrase("javis"))
@@ -9576,6 +13878,29 @@ def run_self_test() -> int:
           extract_wake_command("open notepad") == (False, "open notepad"))
     check("punctuation after the wake word is not a command",
           extract_wake_command("jarvis,") == (True, ""))
+
+    # ---- F1: punctuation must not defeat control phrases ----
+    # Speech recognition attaches sentence punctuation to the final word.
+    # These are exact-match phrases, so "Wake up." and "Stop it." used to be
+    # routed as commands or ignored.
+    check("a punctuated wake phrase still wakes",
+          extract_wake_command("Wake up.") == (True, ""))
+    check("a punctuated wake alias still wakes",
+          extract_wake_command("Hey, Jarvis.") == (True, ""))
+    check("a punctuated sleep phrase is recognised",
+          is_sleep_command("Go to sleep."))
+    check("a punctuated stop phrase is recognised",
+          is_stop_only_command("Stop it."))
+    check("a punctuated cancel phrase is recognised",
+          is_stop_only_command("Cancel that."))
+    check("control normalisation preserves internal apostrophes",
+          normalize_control_phrase("don't") == "don't")
+    check("a chained command keeps its payload punctuation",
+          extract_wake_command("Wake up, open notepad.") ==
+          (True, "open notepad."))
+    check("punctuation inside a chained payload is preserved",
+          extract_wake_command("wake up type don't panic!") ==
+          (True, "type don't panic!"))
 
     # ---- queueing, duplicate suppression, and cancellation ----
     _saved_voice = {
@@ -9649,6 +13974,18 @@ def run_self_test() -> int:
         submit_latest_command("stop")
         check("stop clears the queue",
               not pending_commands and latest_command is None)
+
+        # The same command with the punctuation speech recognition adds.
+        pending_commands.append("open calculator")
+        globals()["latest_command"] = "open calculator"
+        globals()["task_active"] = True
+        stop_event.clear()
+        submit_latest_command("Stop it.")
+        check("a punctuated stop phrase cancels the task",
+              not pending_commands and latest_command is None
+              and stop_event.is_set())
+        stop_event.clear()
+        globals()["task_active"] = False
     finally:
         globals()["speak"] = _saved_voice["speak"]
         globals()["_play_ack"] = _saved_voice["_play_ack"]
@@ -9701,6 +14038,9 @@ def run_self_test() -> int:
           _apps.lookup_app("my computer folder", strict=True) is None)
     check("an unknown app name is not resolved",
           _apps.lookup_app("not a real program") is None)
+    check("'notebook' resolves to Notepad",
+          _apps.lookup_app("notebook", strict=True)
+          is _apps.lookup_app("notepad", strict=True))
 
     # A launch that works but is reported as failed is the most expensive bug
     # this project has had: 'cmd /c start' hands the launched program its own
@@ -9721,9 +14061,48 @@ def run_self_test() -> int:
 
     check("a launch cannot block on a pipe the new program will hold", 
           _launch_source_is_safe())
-    check("open_app cannot block on a pipe either",
-          "DEVNULL" in _source_of(open_app)
-          and "capture_output" not in _source_of(open_app))
+    def _open_app_delegates_launch():
+        source = _source_of(open_app)
+        return ("agent_apps.launch" in source
+                and "subprocess.run" not in source
+                and "DEVNULL" not in source)
+
+    check("open_app delegates its launch to agent_apps",
+          _open_app_delegates_launch())
+
+    # An unregistered name must keep the old raw-target behavior, but still go
+    # through the one launch implementation instead of a second copy. Its
+    # return value is a proof claim, so an accepted command with no process is
+    # not success.
+    _saved_app_lookup = _apps.lookup_app
+    _saved_app_launch = _apps.launch
+    _saved_app_running = _apps.app_is_running
+    _saved_app_timeout = _apps.LAUNCH_CONFIRM_TIMEOUT
+    _saved_app_poll = _apps.LAUNCH_POLL_INTERVAL
+    try:
+        _raw_targets = []
+        _apps.lookup_app = lambda name, strict=False: None
+        _apps.launch = lambda entry: _raw_targets.append(entry) or True
+        _apps.LAUNCH_CONFIRM_TIMEOUT = 0.05
+        _apps.LAUNCH_POLL_INTERVAL = 0.01
+        _apps.app_is_running = lambda entry, deep=True: False
+        check("open_app preserves an unregistered raw target without "
+              "claiming an unverified launch",
+              open_app("unregistered-app.exe") is False
+              and len(_raw_targets) == 1
+              and _raw_targets[0].target == "unregistered-app.exe"
+              and _raw_targets[0].process == "unregistered-app.exe")
+        _apps.app_is_running = lambda entry, deep=True: True
+        _raw_targets.clear()
+        check("open_app reports a verified raw launch",
+              open_app("unregistered-app.exe") is True
+              and len(_raw_targets) == 1)
+    finally:
+        _apps.lookup_app = _saved_app_lookup
+        _apps.launch = _saved_app_launch
+        _apps.app_is_running = _saved_app_running
+        _apps.LAUNCH_CONFIRM_TIMEOUT = _saved_app_timeout
+        _apps.LAUNCH_POLL_INTERVAL = _saved_app_poll
 
     # A registry entry that cannot be confirmed cheaply must not be able to
     # claim success, so the fast path has to be able to tell that apart.
@@ -9875,10 +14254,84 @@ def run_self_test() -> int:
     check("speech is off unless it was asked for",
           isinstance(TTS_ENABLED, bool))
     check("speaking with speech off is a no-op, not a crash", speak("x") is None)
+    try:
+        import agent_speech as _speech
+        check("the default speech rate is SAPI's normal speed",
+              _speech.sapi_rate(175) == 0)
+        check("speech rate maps 25 wpm per SAPI step",
+              _speech.sapi_rate(200) == 1 and _speech.sapi_rate(150) == -1)
+        check("speech rate is clamped to the SAPI range",
+              _speech.sapi_rate(9999) == 10 and _speech.sapi_rate(-9999) == -10)
+    except Exception as error:
+        check("speech rate mapping", False, redact(error))
     check("a confirmation timeout is finite and positive",
           0 < CONFIRMATION_TIMEOUT_SECONDS <= 120)
     check("mute starts off and toggles both ways",
           _toggle_mute_safely())
+    check("mute drops the pending command and confirmation answer",
+          _mute_clears_voice_state())
+    check("microphone recovery is bounded and backs off",
+          _mic_supervisor_is_bounded())
+    check("a healthy microphone session resets the retry budget",
+          _mic_supervisor_resets_after_stable_session())
+    check("a dead stream raises after a bounded number of failures",
+          _mic_stream_failure_limit_is_bounded())
+    check("F2 a transient microphone failure reopens the stream",
+          _mic_supervisor_reopens_after_one_failure())
+    check("F2 listener health reports failure and recovery",
+          _listener_health_reports_recovery())
+    check("F2 an unhealthy main loop does not run queued work",
+          _unhealthy_main_loop_does_not_run_queued_work())
+    check("F2 an unhealthy listener is not called listening",
+          _unhealthy_listener_is_not_called_listening())
+    check("F2 session capture stream errors reach the failure counter",
+          _session_counts_capture_stream_errors())
+    check("F2 hotkey wake reports an unhealthy microphone without pretending",
+          _hotkey_wake_survives_unhealthy_listener())
+    check("F2 hotkey shutdown still stops the agent when the listener is "
+          "unhealthy",
+          _hotkey_shutdown_survives_unhealthy_listener())
+    check("F2 the unhealthy microphone report is exact",
+          _unhealthy_report_is_exact())
+    check("F2 transcription service failures do not exhaust the microphone "
+          "budget",
+          _transcription_errors_do_not_exhaust_microphone())
+
+    # ---- Batch 2 F5: microphone diagnostics before any threshold tuning ----
+    check("F5 the default capture device is named, not 'system default'",
+          _default_capture_device_is_named())
+    check("F5 a no-speech capture logs its level, frames and device health",
+          _no_speech_diagnostics_are_reported())
+
+    # ---- Batch 2 F4: prompt playback and the answer window ----
+    check("speaker drain waits for queued and playing audio",
+          _speaker_drain_is_bounded())
+    check("a playing confirmation prompt does not consume the answer window",
+          _confirmation_prompt_does_not_consume_timeout())
+    check("a prompt that never finishes cannot hang a confirmation",
+          _confirmation_prompt_wait_is_bounded())
+    check("normal confirmation silence still times out after the prompt",
+          _confirmation_timeout_starts_after_idle_prompt())
+    check("the listener pauses while the confirmation prompt plays",
+          _confirmation_pauses_capture_during_prompt())
+
+    # ---- Batch 2 F7: local wake leaves the microphone free ----
+    check("a local wake does not speak over the next command",
+          _local_wake_leaves_the_microphone_free())
+
+    # ---- Batch 2 F10: listener/session integration ----
+    check("wake followed immediately by a command submits it",
+          _listener_wake_then_command())
+    check("sleep ignores ordinary commands until wake",
+          _listener_sleep_ignores_commands())
+    check("stop cancels the active task and clears queued work",
+          _listener_stop_cancels_active_and_queued_work())
+    check("a confirmation answer is not executed as a command",
+          _listener_confirmation_answer_is_not_a_command())
+    check("speaker playback does not consume the next command",
+          _listener_playback_does_not_consume_command())
+    check("F2 a dead microphone fails loudly and wakes the main loop",
+          _listener_failure_is_not_silent())
 
     # ---- a sensitive action must be answerable, and must fail safe ----
     #
@@ -9892,10 +14345,18 @@ def run_self_test() -> int:
           _confirmation_accepts("no") is False)
     check("'do it' counts as a confirmation",
           _confirmation_accepts("do it") is True)
+    check("a punctuated 'yes' still confirms",
+          _confirmation_accepts("Yes.") is True)
+    check("a punctuated 'no' still cancels",
+          _confirmation_accepts("No.") is False)
     check("silence cancels rather than hanging",
           _confirmation_times_out())
     check("'yes' outside a confirmation is still refused as chatter",
           _yes_is_chatter_when_nothing_is_pending())
+    check("a queued task is never read as a confirmation answer",
+          _confirmation_ignores_queued_task())
+    check("answering does not hold the command lock",
+          _submit_releases_lock_while_answering())
     check("the pending flag is always cleared",
           confirmation_pending is False)
 
@@ -9971,6 +14432,1034 @@ def run_self_test() -> int:
     release_gpu_memory()
     check("releasing gpu memory twice is safe", release_gpu_memory() is None)
 
+    # ================================================================
+    # Phase 3: tri-state outcomes, no-repeat-on-unknown and input gating
+    # ================================================================
+    _p3_unknown = _parse_verify_response(
+        "RESULT: UNKNOWN\nNEEDS: OBSERVE\nREASON: the dialog is covered",
+        True)
+    check("verification reads UNKNOWN",
+          _p3_unknown.get("status") == VERIFY_UNKNOWN
+          and _p3_unknown.get("success") is False
+          and _p3_unknown.get("needs") == "OBSERVE")
+    _p3_unknown_shape = _unknown_verification("x")
+    check("the unknown helper has the full shape",
+          {"success", "verified", "status", "step_complete", "task_complete",
+           "needs", "reason", "next_route", "corroborated"}
+          <= set(_p3_unknown_shape))
+    check("the unknown helper is not a failure claim",
+          _p3_unknown_shape["success"] is False
+          and _p3_unknown_shape["status"] == VERIFY_UNKNOWN)
+
+    # A vision exception must not become FAILURE. It is an observation
+    # problem, so the action may still have worked.
+    _p3_saved_generate = globals()["_generate_with_images"]
+    try:
+        def _p3_vision_down(*args, **kwargs):
+            raise RuntimeError("vision backend down")
+        globals()["_generate_with_images"] = _p3_vision_down
+        _p3_vision_error = ask_qwen_to_verify(
+            TaskState(command="vision"), same, other, "something", "TEST",
+            True)
+        check("a vision exception is UNKNOWN, not FAILURE",
+              _p3_vision_error.get("status") == VERIFY_UNKNOWN
+              and _p3_vision_error.get("success") is False)
+    finally:
+        globals()["_generate_with_images"] = _p3_saved_generate
+
+    _p3_missing = ask_qwen_to_verify(
+        TaskState(command="missing"), same, None, "something", "TEST", True)
+    check("a missing screenshot is UNKNOWN",
+          _p3_missing.get("status") == VERIFY_UNKNOWN
+          and _p3_missing.get("needs") == "OBSERVE")
+
+    # Evidence is three-valued, while the old verify() wrapper still reports
+    # only proven successes.
+    _p3_evidence_root = tempfile.mkdtemp(prefix="agent_p3_evidence_")
+    try:
+        _p3_file = os.path.join(_p3_evidence_root, "proof.txt")
+        with open(_p3_file, "w", encoding="utf-8") as _handle:
+            _handle.write("proof")
+        _p3_success = _evidence.evaluate("CREATE_FILE", {"PATH": _p3_file})
+        _p3_failure = _evidence.evaluate("DELETE_FILE", {"PATH": _p3_file})
+        _p3_unknown_evidence = _evidence.evaluate(
+            "OPEN_FILE", {"PATH": _p3_file})
+        check("evidence returns SUCCESS for a real file",
+              _p3_success.status == "SUCCESS")
+        check("evidence returns FAILURE for a contradicted result",
+              _p3_failure.status == "FAILURE")
+        check("evidence returns UNKNOWN for an unprovable action",
+              _p3_unknown_evidence.status == "UNKNOWN")
+        check("the old verify wrapper only reports SUCCESS",
+              bool(_evidence.verify("CREATE_FILE", {"PATH": _p3_file}))
+              and _evidence.verify("DELETE_FILE",
+                                    {"PATH": _p3_file}) is None
+              and _evidence.verify("OPEN_FILE",
+                                    {"PATH": _p3_file}) is None)
+    finally:
+        _shutil_check.rmtree(_p3_evidence_root, ignore_errors=True)
+
+    # An unknown outcome must never be offered as an automatic retry.
+    _p3_recovery_state = TaskState(command="unknown")
+    _p3_recovery_state.plan = [Subgoal(index=1, instruction="one")]
+    _p3_repeatable = Action("WAIT", {"SECONDS": 1})
+    _p3_recovery_state.unknown_signatures.add(_p3_repeatable.signature)
+    _p3_candidates = recovery_candidates(
+        _p3_recovery_state, _p3_repeatable, [])
+    check("an unknown outcome is never offered as a retry",
+          all(item.signature != _p3_repeatable.signature
+              for _, item in _p3_candidates))
+    if "UIA_CLICK_CONTROL" in ACTION_SPECS:
+        _p3_uia_click = Action(
+            "UIA_CLICK_CONTROL", {"WINDOW": "Notepad", "NAME": "Save"})
+        _p3_candidates = recovery_candidates(
+            _p3_recovery_state, _p3_uia_click, [])
+        check("a non-repeatable action is never offered as a retry",
+              all(item.signature != _p3_uia_click.signature
+                  for _, item in _p3_candidates))
+
+    # _handle_failure must not be reachable for UNKNOWN, even if a caller
+    # tries. The model must not be asked to "repair" an outcome nobody knows.
+    _p3_guard_engine = TaskEngine()
+    _p3_guard_engine.state = TaskState(command="unknown")
+    _p3_guard_engine.state.plan = [Subgoal(index=1, instruction="one")]
+    _p3_guard_engine.state.plan[0].status = "ACTIVE"
+    _p3_guard_engine.state.current_step = 1
+    _p3_saved_recovery = globals()["ask_qwen_for_recovery"]
+    try:
+        globals()["ask_qwen_for_recovery"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("recovery was asked about an UNKNOWN outcome")))
+        _p3_guard_engine._handle_failure(
+            Action("TYPE", {"TEXT": "x"}), same, same,
+            _unknown_verification("not known"))
+        check("UNKNOWN never enters recovery",
+              not _p3_guard_engine.state.failed_routes)
+    finally:
+        globals()["ask_qwen_for_recovery"] = _p3_saved_recovery
+
+    # A missing after-shot plus a vision exception stays UNKNOWN through the
+    # whole _perform_action path, and never reaches _handle_failure.
+    _p3_unknown_engine = TaskEngine()
+    _p3_unknown_state = TaskState(command="unknown")
+    _p3_unknown_state.plan = [Subgoal(index=1, instruction="type")]
+    _p3_unknown_state.plan[0].status = "ACTIVE"
+    _p3_unknown_state.current_step = 1
+    _p3_unknown_engine.state = _p3_unknown_state
+    _p3_unknown_engine._execute_action = lambda action, **kw: (True, "", "")
+    _p3_unknown_engine._observe_after = lambda action, before: (None, False)
+    _p3_unknown_engine._programmatic_evidence = lambda action: None
+    _p3_unknown_engine._handle_failure = (
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("an UNKNOWN outcome entered failure handling")))
+    _p3_saved_ask_verify = globals()["ask_qwen_to_verify"]
+    try:
+        def _p3_verify_down(*args, **kwargs):
+            raise RuntimeError("vision down")
+        globals()["ask_qwen_to_verify"] = _p3_verify_down
+        _p3_result, _ = _p3_unknown_engine._perform_action(
+            Action("TYPE", {"TEXT": "hello"}), same)
+        check("a missing screenshot with a vision exception is UNKNOWN",
+              _p3_result.get("status") == VERIFY_UNKNOWN
+              and _p3_result.get("needs") == "OBSERVE"
+              and _p3_result.get("success") is False)
+    finally:
+        globals()["ask_qwen_to_verify"] = _p3_saved_ask_verify
+
+    # Re-observation resolves an UNKNOWN without executing the action again.
+    _p3_reobserve_engine = TaskEngine()
+    _p3_reobserve_engine.state = TaskState(command="unknown")
+    _p3_reobserve_engine.sleep = lambda seconds: True
+    _p3_reobserved = []
+    _p3_reobserve_engine._reobserve = (
+        lambda action, before: (
+            _p3_reobserved.append(action.signature)
+            or _successful_verification("re-observed", False, False)))
+    _p3_resolved, _p3_resolved_ok = _p3_reobserve_engine._resolve_unknown(
+        Action("TYPE", {"TEXT": "x"}), same, _unknown_verification("x"))
+    check("UNKNOWN is resolved by re-observation, not re-execution",
+          _p3_resolved_ok is True
+          and _p3_resolved.get("success") is True
+          and len(_p3_reobserved) == 1)
+
+    # Persistent UNKNOWN is bounded and then stops as UNVERIFIED.
+    _p3_persistent_engine = TaskEngine()
+    _p3_persistent_engine.state = TaskState(command="unknown")
+    _p3_persistent_engine.sleep = lambda seconds: True
+    _p3_persistent_engine._reobserve = (
+        lambda action, before: _unknown_verification("still unknown"))
+    _p3_persistent, _p3_persistent_ok = (
+        _p3_persistent_engine._resolve_unknown(
+            Action("TYPE", {"TEXT": "x"}), same,
+            _unknown_verification("x")))
+    check("persistent UNKNOWN is not resolved",
+          _p3_persistent_ok is False
+          and _p3_persistent.get("status") == VERIFY_UNKNOWN)
+    check("UNKNOWN re-observation is bounded",
+          _p3_persistent_engine.state.unknown_outcomes
+          == MAX_CONSECUTIVE_UNKNOWNS)
+
+    _p3_finish_engine = TaskEngine()
+    _p3_finish_engine.state = TaskState(command="unknown")
+    _p3_finish_engine.state.plan = [Subgoal(index=1, instruction="one")]
+    _p3_finish_engine.state.plan[0].status = "ACTIVE"
+    _p3_finish_engine.state.current_step = 1
+    _p3_finish_engine._mark_running = lambda: None
+    _p3_saved_speak = globals()["speak"]
+    try:
+        globals()["speak"] = lambda text: None
+        _p3_finished = _p3_finish_engine._finish_unverified(
+            Action("TYPE", {"TEXT": "x"}), _unknown_verification("x"))
+    finally:
+        globals()["speak"] = _p3_saved_speak
+    check("persistent UNKNOWN ends as UNVERIFIED",
+          _p3_finished is False
+          and _p3_finish_engine.state.status == TaskStatus.UNVERIFIED)
+    check("UNVERIFIED is not recorded as a failed step",
+          not _p3_finish_engine.state.failed_steps)
+
+    # End to end through the task loop: an UNKNOWN action runs exactly once,
+    # never enters failure recovery, and ends the task as UNVERIFIED.
+    _p3_run_engine = TaskEngine()
+    _p3_calls = {"perform": 0, "failure": 0}
+    _p3_saved_plan = globals()["create_plan"]
+    _p3_saved_capture = globals()["capture_screen"]
+    _p3_saved_speak = globals()["speak"]
+    _p3_saved_fast = globals()["FAST_PATH_ENABLED"]
+    try:
+        globals()["create_plan"] = lambda command: {
+            "goal": command,
+            "steps": [{"instruction": "do the thing"}],
+            "source": "groq", "planner_ok": True}
+        globals()["capture_screen"] = (
+            lambda *args, **kwargs: Image.new("RGB", (320, 200), (40, 40, 40)))
+        globals()["speak"] = lambda text: None
+        globals()["FAST_PATH_ENABLED"] = False
+        _p3_run_engine._decide = (
+            lambda screenshot: Action("TYPE", {"TEXT": "hello"}))
+        _p3_run_engine._mark_running = lambda: None
+
+        def _p3_perform(action, before):
+            _p3_calls["perform"] += 1
+            return _unknown_verification("test unknown"), False
+
+        _p3_run_engine._perform_action = _p3_perform
+        _p3_run_engine._resolve_unknown = (
+            lambda action, before, result: (result, False))
+        _p3_run_engine._handle_failure = (
+            lambda *args, **kwargs: _p3_calls.__setitem__(
+                "failure", _p3_calls["failure"] + 1))
+        _p3_run_ok = _p3_run_engine._run_task("do the thing")
+    finally:
+        globals()["create_plan"] = _p3_saved_plan
+        globals()["capture_screen"] = _p3_saved_capture
+        globals()["speak"] = _p3_saved_speak
+        globals()["FAST_PATH_ENABLED"] = _p3_saved_fast
+    check("an UNKNOWN action is executed once, never retried by the loop",
+          _p3_calls["perform"] == 1 and _p3_calls["failure"] == 0)
+    check("the task ends UNVERIFIED when the outcome stays unknown",
+          _p3_run_ok is False
+          and _p3_run_engine.state.status == TaskStatus.UNVERIFIED)
+
+    # ---- terminal / Run-dialog input gating ----
+    import agent_windows as _p3_windows
+    _p3_terminal_risk = {
+        "hwnd": 123, "title": "Command Prompt", "process": "cmd.exe",
+        "class_name": "ConsoleWindowClass", "identified": True,
+        "terminal": True, "run_dialog": False,
+        "requires_confirmation": True, "reason": "terminal window",
+    }
+    _p3_safe_risk = {
+        "hwnd": 456, "title": "Untitled - Notepad", "process": "notepad.exe",
+        "class_name": "Notepad", "identified": True,
+        "terminal": False, "run_dialog": False,
+        "requires_confirmation": False, "reason": "",
+    }
+    _p3_run_risk = {
+        "hwnd": 789, "title": "Run", "process": "explorer.exe",
+        "class_name": "#32770", "identified": True,
+        "terminal": False, "run_dialog": True,
+        "requires_confirmation": True, "reason": "Run dialog",
+    }
+    check("a terminal is identified as risky",
+          _p3_windows.classify_window_risk(
+              "Command Prompt", "cmd.exe",
+              "ConsoleWindowClass").get("terminal") is True)
+    check("the Run dialog is identified as risky",
+          _p3_windows.classify_window_risk(
+              "Run", "explorer.exe", "#32770").get("run_dialog") is True)
+    check("an unidentified foreground needs confirmation",
+          _p3_windows.classify_window_risk("", "", "").get(
+              "requires_confirmation") is True)
+    check("Notepad does not need input confirmation",
+          _p3_windows.classify_window_risk(
+              "Untitled - Notepad", "notepad.exe", "Notepad").get(
+                  "requires_confirmation") is False)
+
+    _p3_input_engine = TaskEngine()
+    _p3_input_engine.state = TaskState(command="input")
+    _p3_input_engine.state.expected_result = "type a command"
+    _p3_saved_wait = globals()["wait_for_confirmation"]
+    _p3_saved_exec = globals()["execute_action"]
+    _p3_saved_skip = globals()["SKIP_CONFIRMATION"]
+    _p3_saved_risk = _p3_windows.input_target_risk
+    _p3_saved_focus = globals()["inspect_focused_control_safety"]
+    _p3_prompts = []
+    try:
+        globals()["SKIP_CONFIRMATION"] = False
+        # Deterministic focused-control status: these tests are about the
+        # foreground-window gate, not UI Automation. The F5 block below covers
+        # the real focused-control classification through the fake UIA backend.
+        globals()["inspect_focused_control_safety"] = lambda: {
+            "status": "SAFE", "reason": "test text field", "control": ""}
+        globals()["wait_for_confirmation"] = (
+            lambda prompt, event=None: (_p3_prompts.append(prompt) or False))
+        globals()["execute_action"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("a denied action was executed")))
+        _p3_windows.input_target_risk = lambda: dict(_p3_terminal_risk)
+        _p3_ok, _p3_error, _ = _p3_input_engine._execute_action(
+            Action("TYPE", {"TEXT": "dir"}))
+        check("terminal input is gated behind confirmation",
+              _p3_ok is False and "cancelled" in _p3_error)
+        check("the input prompt names the real window",
+              bool(_p3_prompts)
+              and "Command Prompt" in _p3_prompts[0]
+              and "cmd.exe" in _p3_prompts[0])
+
+        # A safe foreground is not interrupted by a confirmation.
+        _p3_windows.input_target_risk = lambda: dict(_p3_safe_risk)
+        globals()["wait_for_confirmation"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("safe input was confirmed")))
+        globals()["execute_action"] = lambda *args, **kwargs: True
+        _p3_ok, _, _ = _p3_input_engine._execute_action(
+            Action("TYPE", {"TEXT": "hello"}))
+        check("ordinary input is not blocked", _p3_ok is True)
+
+        # If the foreground changes while the prompt is open, the keystrokes
+        # must not go to the new window.
+        _p3_risk_sequence = iter(
+            [dict(_p3_terminal_risk), dict(_p3_safe_risk)])
+        _p3_windows.input_target_risk = lambda: next(_p3_risk_sequence)
+        globals()["wait_for_confirmation"] = (
+            lambda *args, **kwargs: True)
+        globals()["execute_action"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("input was sent after the target changed")))
+        _p3_ok, _p3_error, _ = _p3_input_engine._execute_action(
+            Action("TYPE", {"TEXT": "dir"}))
+        check("input is refused if the foreground changes during approval",
+              _p3_ok is False and "changed" in _p3_error)
+    finally:
+        globals()["wait_for_confirmation"] = _p3_saved_wait
+        globals()["execute_action"] = _p3_saved_exec
+        globals()["SKIP_CONFIRMATION"] = _p3_saved_skip
+        _p3_windows.input_target_risk = _p3_saved_risk
+        globals()["inspect_focused_control_safety"] = _p3_saved_focus
+
+    # A denied sensitive action still never executes.
+    _p3_sensitive_engine = TaskEngine()
+    _p3_sensitive_engine.state = TaskState(command="confirm")
+    _p3_sensitive_engine.state.expected_result = "delete the file"
+    try:
+        globals()["SKIP_CONFIRMATION"] = False
+        globals()["wait_for_confirmation"] = (
+            lambda prompt, event=None: False)
+        globals()["execute_action"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("a denied sensitive action was executed")))
+        _p3_ok, _p3_error, _ = _p3_sensitive_engine._execute_action(
+            Action("DELETE_PATH", {"PATH": "D:/test"}))
+        check("a denied sensitive action never executes",
+              _p3_ok is False and "cancelled" in _p3_error)
+        check("a denied action is recorded as cancelled",
+              bool(_p3_sensitive_engine.state.cancelled_actions))
+    finally:
+        globals()["wait_for_confirmation"] = _p3_saved_wait
+        globals()["execute_action"] = _p3_saved_exec
+        globals()["SKIP_CONFIRMATION"] = _p3_saved_skip
+
+    # ---- parameter bounds shared by planner and model paths ----
+    _p3_bad_values = (
+        ("MAX_DEPTH", "int", "99"),
+        ("MAX_RESULTS", "int", "999"),
+        ("INDEX", "int", "999"),
+        ("TIMEOUT", "float", "99"),
+        ("TEXT", "uia_text", "x" * 2001),
+    )
+    for _p3_name, _p3_kind, _p3_value in _p3_bad_values:
+        try:
+            _coerce_param_value(_p3_name, _p3_kind, _p3_value, strict=True)
+            _p3_rejected = False
+        except ValueError:
+            _p3_rejected = True
+        check(f"planner rejects out-of-range {_p3_name}", _p3_rejected)
+
+    _p3_one_of = ActionSpec(
+        "TEST", (("NAME", "locator"), ("AUTOMATION_ID", "automation_id")),
+        one_of=(("NAME", "AUTOMATION_ID"),))
+    check("one-of locator group rejects an empty locator",
+          _one_of_problem(_p3_one_of, {}) is not None)
+    check("one-of locator group accepts a real locator",
+          _one_of_problem(_p3_one_of, {"NAME": "Save"}) is None)
+    check("a planner cannot smuggle RUN_COMMAND back in",
+          validate_planned_action(
+              {"action": "RUN_COMMAND",
+               "params": {"COMMAND": "whoami"}}) is None)
+    check("a planner cannot send an out-of-range click",
+          validate_planned_action(
+              {"action": "CLICK",
+               "params": {"X": "999999", "Y": "5"}}) is None)
+    check("a planner cannot send an out-of-range wait",
+          validate_planned_action(
+              {"action": "WAIT", "params": {"SECONDS": "99"}}) is None)
+
+    # Repeatability is metadata, not a guessed name list.
+    for _p3_name in ("CLICK", "DOUBLE_CLICK", "RIGHT_CLICK", "DRAG",
+                     "TYPE", "PRESS", "HOTKEY", "PASTE", "CUT", "UNDO",
+                     "REDO", "SAVE"):
+        _p3_spec = ACTION_SPECS.get(_p3_name)
+        check(f"{_p3_name} is marked non-repeatable",
+              _p3_spec is not None and _p3_spec.repeatable is False)
+    for _p3_name in ("WAIT", "OPEN_APP", "REFRESH"):
+        _p3_spec = ACTION_SPECS.get(_p3_name)
+        check(f"{_p3_name} is marked repeatable",
+              _p3_spec is not None and _p3_spec.repeatable is True)
+
+    # ================================================================
+    # Phase 3: optional UI Automation, exercised through a fake backend.
+    # These tests never touch the real desktop and do not need the
+    # uiautomation package: only the adapter's worker, validation, redaction
+    # and registration paths are under test here.
+    # ================================================================
+    import agent_uia as _uia
+
+    _uia_available = _uia.available()
+    _uia_report = _uia.availability_report()
+    check("UIA availability is reported without raising",
+          isinstance(_uia_report, dict)
+          and isinstance(_uia_report.get("available"), bool)
+          and isinstance(_uia_report.get("reason"), str))
+    if _uia_available:
+        check("UIA registers its six actions when available",
+              set(_uia.UIA_ACTION_NAMES) <= set(ACTION_SPECS))
+        _uia_prompt = render_action_list()
+        check("UIA actions are advertised when available",
+              all(name in _uia_prompt for name in _uia.UIA_ACTION_NAMES))
+        check("the UIA usage hint is present when available",
+              "UIA actions address real controls" in _uia_prompt)
+        for _uia_name in ("UIA_CLICK_CONTROL", "UIA_SET_TEXT"):
+            _uia_spec = ACTION_SPECS.get(_uia_name)
+            check(f"{_uia_name} is registered as non-repeatable",
+                  _uia_spec is not None and _uia_spec.repeatable is False)
+        for _uia_name in ("UIA_LIST_CONTROLS", "UIA_FIND_CONTROL",
+                          "UIA_GET_CONTROL", "UIA_WAIT_FOR_CONTROL"):
+            _uia_spec = ACTION_SPECS.get(_uia_name)
+            check(f"{_uia_name} is registered as repeatable",
+                  _uia_spec is not None and _uia_spec.repeatable is True)
+    else:
+        check("UIA actions stay hidden without the optional package",
+              not any(name.startswith("UIA_") for name in ACTION_SPECS))
+        check("the UIA usage hint stays hidden without the package",
+              "UIA actions address real controls" not in render_action_list())
+
+    # Registration is conditional unless a caller forces it. The collectors
+    # are local, so this proves the contract without mutating the live table.
+    _uia_specs = []
+    _uia_handlers = {}
+
+    def _uia_collect_spec(spec):
+        _uia_specs.append(spec)
+
+    def _uia_collect_handler(name, function, info=False):
+        _uia_handlers[name] = (function, bool(info))
+
+    _uia_count = _uia.register(
+        _uia_collect_spec, _uia_collect_handler, force=True)
+    check("forced UIA registration publishes six actions", _uia_count == 6)
+    check("forced UIA registration names every action",
+          {item["name"] for item in _uia_specs} == set(_uia.UIA_ACTION_NAMES))
+    check("forced UIA registration wires every handler",
+          set(_uia_handlers) == set(_uia.UIA_ACTION_NAMES))
+    check("UIA read actions are marked informational",
+          all(_uia_handlers[name][1] for name in (
+              "UIA_LIST_CONTROLS", "UIA_FIND_CONTROL", "UIA_GET_CONTROL",
+              "UIA_WAIT_FOR_CONTROL")))
+    _uia_mutating = {item["name"]: item for item in _uia_specs}
+    for _uia_name in ("UIA_CLICK_CONTROL", "UIA_SET_TEXT"):
+        check(f"{_uia_name} requires a meaningful locator group",
+              _uia_mutating[_uia_name].get("one_of")
+              == (("NAME", "AUTOMATION_ID"),))
+        check(f"{_uia_name} is not auto-repeatable",
+              _uia_mutating[_uia_name].get("repeatable") is False)
+
+    _uia_saved_available = _uia.available
+    try:
+        _uia.available = lambda: False
+        _uia_specs.clear()
+        _uia_handlers.clear()
+        _uia_hidden_count = _uia.register(
+            _uia_collect_spec, _uia_collect_handler, force=False)
+        check("UIA registration is empty when the package is missing",
+              _uia_hidden_count == 0
+              and not _uia_specs
+              and not _uia_handlers)
+    finally:
+        _uia.available = _uia_saved_available
+
+    # ---- fake backend: controls, windows and mutation state --------------
+    _uia_window = _uia.WindowInfo(
+        hwnd=101, title="Notepad", process="notepad.exe",
+        class_name="Notepad")
+    _uia_cmd_window = _uia.WindowInfo(
+        hwnd=202, title="Command Prompt", process="cmd.exe",
+        class_name="ConsoleWindowClass")
+    _uia_save = _uia.ControlInfo(
+        control_type="ButtonControl", name="Save",
+        automation_id="saveButton", class_name="Button",
+        enabled=True, offscreen=False, rect=(10, 10, 80, 30))
+    _uia_ok_one = _uia.ControlInfo(
+        control_type="ButtonControl", name="OK",
+        automation_id="okOne", class_name="Button",
+        enabled=True, offscreen=False, rect=(90, 10, 140, 30))
+    _uia_ok_two = _uia.ControlInfo(
+        control_type="ButtonControl", name="OK",
+        automation_id="okTwo", class_name="Button",
+        enabled=True, offscreen=False, rect=(150, 10, 200, 30))
+    _uia_disabled = _uia.ControlInfo(
+        control_type="ButtonControl", name="Apply",
+        automation_id="applyButton", class_name="Button",
+        enabled=False, offscreen=False, rect=(210, 10, 260, 30))
+    _uia_offscreen = _uia.ControlInfo(
+        control_type="ButtonControl", name="Hidden",
+        automation_id="hiddenButton", class_name="Button",
+        enabled=True, offscreen=True, rect=(-500, -500, -450, -470))
+    _uia_editor = _uia.ControlInfo(
+        control_type="EditControl", name="Text editor",
+        automation_id="editor", class_name="RichEditD2DPT",
+        enabled=True, offscreen=False, rect=(10, 40, 400, 300),
+        value="hello", value_available=True)
+    _uia_password = _uia.ControlInfo(
+        control_type="EditControl", name="Password",
+        automation_id="passwordBox", class_name="Edit",
+        enabled=True, offscreen=False, rect=(10, 310, 400, 340),
+        password=True, value="hunter2", value_available=True)
+    _uia_delete = _uia.ControlInfo(
+        control_type="ButtonControl", name="Delete",
+        automation_id="deleteButton", class_name="Button",
+        enabled=True, offscreen=False, rect=(410, 10, 470, 30))
+    _uia_run = _uia.ControlInfo(
+        control_type="ButtonControl", name="Run",
+        automation_id="runButton", class_name="Button",
+        enabled=True, offscreen=False, rect=(480, 10, 530, 30))
+
+    _uia_fake = _uia.FakeBackend(
+        windows=[_uia_window, _uia_cmd_window],
+        controls=[_uia_save, _uia_ok_one, _uia_ok_two, _uia_disabled,
+                  _uia_offscreen, _uia_editor, _uia_password,
+                  _uia_delete, _uia_run])
+    _uia_fake_worker = _uia.UiaWorker(
+        backend_factory=lambda: _uia_fake, shutdown_timeout=0.2)
+    _uia.set_worker_for_tests(_uia_fake_worker)
+    _uia.clear_last_error()
+
+    _uia_listing = _uia.uia_list_controls(window="Notepad", max_results=20)
+    check("UIA lists controls through the worker",
+          isinstance(_uia_listing, str)
+          and "Save" in _uia_listing
+          and "Text editor" in _uia_listing)
+    _uia_found = _uia.uia_find_control(window="Notepad", name="OK")
+    check("UIA find reports every match instead of guessing",
+          isinstance(_uia_found, str) and "2 control(s)" in _uia_found)
+
+    # Ambiguity: a mutating action must refuse rather than click the first
+    # match. INDEX is the explicit way to disambiguate.
+    _uia.clear_last_error()
+    _uia_ambiguous = _uia.uia_click_control(window="Notepad", name="OK")
+    check("an ambiguous UIA click is refused",
+          _uia_ambiguous is False
+          and "ambiguous" in _uia.last_error().lower())
+    check("an ambiguous UIA click does not touch either match",
+          _uia_ok_one.value != "clicked" and _uia_ok_two.value != "clicked")
+
+    _uia.clear_last_error()
+    _uia_indexed = _uia.uia_click_control(
+        window="Notepad", name="OK", index=1)
+    check("UIA INDEX selects one ambiguous match",
+          isinstance(_uia_indexed, str)
+          and "UIA_CLICK_CONTROL" in _uia_indexed
+          and _uia_ok_two.value == "clicked"
+          and _uia_ok_one.value != "clicked")
+
+    _uia.clear_last_error()
+    _uia_disabled_result = _uia.uia_click_control(
+        window="Notepad", name="Apply")
+    check("a disabled UIA control is refused",
+          _uia_disabled_result is False
+          and "disabled" in _uia.last_error().lower())
+    check("a disabled UIA control is not clicked",
+          _uia_disabled.value != "clicked")
+
+    _uia.clear_last_error()
+    _uia_offscreen_result = _uia.uia_click_control(
+        window="Notepad", name="Hidden")
+    check("an offscreen UIA control is refused",
+          _uia_offscreen_result is False
+          and "offscreen" in _uia.last_error().lower())
+    check("an offscreen UIA control is not clicked",
+          _uia_offscreen.value != "clicked")
+
+    _uia.clear_last_error()
+    _uia_no_locator = _uia.uia_click_control(window="Notepad")
+    check("a mutating UIA action refuses an empty locator",
+          _uia_no_locator is False
+          and "meaningful name or automation_id"
+          in _uia.last_error().lower())
+
+    _uia.clear_last_error()
+    _uia_no_window = _uia.uia_click_control(
+        window="No Such Window", name="Save")
+    check("a missing UIA window is a safe refusal",
+          _uia_no_window is False
+          and "no visible window" in _uia.last_error().lower())
+
+    # ---- password handling ------------------------------------------------
+    _uia_password_text = _uia.uia_get_control(
+        window="Notepad", name="Password")
+    check("UIA never returns a password value",
+          isinstance(_uia_password_text, str)
+          and "hunter2" not in _uia_password_text
+          and "value=<redacted>" in _uia_password_text
+          and "password=yes" in _uia_password_text)
+
+    _uia.clear_last_error()
+    _uia_password_write = _uia.uia_set_text(
+        window="Notepad", name="Password", text="newpass")
+    check("UIA refuses to set text in a password field",
+          _uia_password_write is False
+          and "password" in _uia.last_error().lower())
+    check("a refused password write leaves the value untouched",
+          _uia_password.value == "hunter2")
+
+    _uia_password_preview = _uia.preview_target(
+        "UIA_SET_TEXT",
+        {"WINDOW": "Notepad", "NAME": "Password", "TEXT": "newpass"})
+    check("the UIA preview refuses a password target",
+          _uia_password_preview.get("ok") is False
+          and _uia_password_preview.get("refused") is True
+          and "password" in str(
+              _uia_password_preview.get("reason", "")).lower())
+    check("the UIA preview never includes the password value",
+          "hunter2" not in str(_uia_password_preview))
+
+    _uia_password_verify = _uia.verify_set_text(
+        {"WINDOW": "Notepad", "NAME": "Password", "TEXT": "newpass"})
+    check("UIA evidence refuses to read a password value",
+          _uia_password_verify.get("status") == "UNKNOWN"
+          and "password" in _uia_password_verify.get("reason", "").lower()
+          and "hunter2" not in _uia_password_verify.get("reason", ""))
+
+    # ---- F5: TYPE/PASTE password-field gate and sensitive logging ---------
+    # Everything below runs against the fake UIA backend. No real window is
+    # touched and the "credential" is a test literal.
+    _f5_secret = "hunter2"
+    _f5_safe_focus = _uia.ControlInfo(
+        control_type="EditControl", name="Text editor",
+        automation_id="editor", class_name="RichEditD2DPT",
+        enabled=True, offscreen=False)
+    _f5_password_focus = _uia.ControlInfo(
+        control_type="EditControl", name="Password",
+        automation_id="passwordBox", class_name="Edit",
+        enabled=True, offscreen=False, password=True,
+        value=_f5_secret, value_available=True)
+    _f5_unknown_focus = _uia.ControlInfo(
+        control_type="EditControl", name="Mystery",
+        automation_id="mystery", class_name="Edit",
+        enabled=True, offscreen=False, password_known=False)
+
+    _f5_saved = {
+        "log": globals()["log_event"],
+        "wait": globals()["wait_for_confirmation"],
+        "exec": globals()["execute_action"],
+        "skip": globals()["SKIP_CONFIRMATION"],
+        "confirm_all": globals()["CONFIRM_EVERY_ACTION"],
+        "risk": _p3_windows.input_target_risk,
+        "focused": _uia_fake.focused,
+    }
+    _f5_logs, _f5_prompts, _f5_executed = [], [], []
+    try:
+        globals()["log_event"] = (
+            lambda tag, message: _f5_logs.append(f"[{tag}] {message}"))
+        globals()["CONFIRM_EVERY_ACTION"] = False
+        globals()["SKIP_CONFIRMATION"] = False
+        _p3_windows.input_target_risk = lambda: dict(_p3_safe_risk)
+
+        def _f5_run(action, focus, approved=False):
+            _uia_fake.focused = focus
+            _f5_prompts.clear()
+            _f5_executed.clear()
+            globals()["wait_for_confirmation"] = (
+                lambda prompt, event=None:
+                _f5_prompts.append(prompt) or approved)
+            globals()["execute_action"] = (
+                lambda name, **kwargs: _f5_executed.append(name) or True)
+            engine = TaskEngine()
+            engine.state = TaskState(command="f5 focused-control test")
+            return engine._execute_action(action)
+
+        _f5_reports = []
+        for _f5_focus in (_f5_safe_focus, _f5_password_focus,
+                          _f5_unknown_focus):
+            _uia_fake.focused = _f5_focus
+            _f5_reports.append(_uia.inspect_focused_control())
+        check("F5 focused-control inspection distinguishes SAFE, PASSWORD "
+              "and UNKNOWN",
+              [item.get("status") for item in _f5_reports]
+              == ["SAFE", "PASSWORD", "UNKNOWN"])
+        check("F5 focused-control inspection never returns a password value",
+              _f5_secret not in str(_f5_reports[1])
+              and _f5_reports[1].get("status") == "PASSWORD")
+
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("TYPE", {"TEXT": "hello"}), _f5_safe_focus)
+        check("F5 typing into a verified ordinary text field works",
+              _f5_ok is True and _f5_executed == ["TYPE"]
+              and not _f5_prompts,
+              f"{_f5_ok} {_f5_prompts} {_f5_executed}")
+
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("PASTE", {}), _f5_safe_focus)
+        check("F5 pasting into a verified ordinary text field works",
+              _f5_ok is True and _f5_executed == ["PASTE"]
+              and not _f5_prompts,
+              f"{_f5_ok} {_f5_prompts} {_f5_executed}")
+
+        _f5_logs.clear()
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("TYPE", {"TEXT": _f5_secret}), _f5_password_focus)
+        _f5_type_error = _f5_error
+        _f5_type_logs = list(_f5_logs)
+        check("F5 typing into a known password field is refused",
+              _f5_ok is False and "password" in _f5_type_error.lower()
+              and not _f5_executed,
+              f"{_f5_ok} {_f5_type_error} {_f5_executed}")
+
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("PASTE", {}), _f5_password_focus)
+        check("F5 pasting into a known password field is refused",
+              _f5_ok is False and "password" in _f5_error.lower()
+              and not _f5_executed,
+              f"{_f5_ok} {_f5_error} {_f5_executed}")
+
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("TYPE", {"TEXT": "hello"}), _f5_unknown_focus)
+        check("F5 an unknown focused control is not treated as safe",
+              _f5_ok is False and "cancelled" in _f5_error
+              and bool(_f5_prompts) and not _f5_executed,
+              f"{_f5_ok} {_f5_error} {_f5_prompts}")
+
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("TYPE", {"TEXT": "hello"}), _f5_unknown_focus,
+            approved=True)
+        check("F5 an explicitly approved unknown focused control may proceed",
+              _f5_ok is True and len(_f5_prompts) == 1
+              and _f5_executed == ["TYPE"],
+              f"{_f5_ok} {_f5_error} {_f5_executed}")
+
+        globals()["SKIP_CONFIRMATION"] = True
+        _f5_ok, _f5_error, _ = _f5_run(
+            Action("TYPE", {"TEXT": "hello"}), _f5_unknown_focus)
+        check("F5 skip-confirmation refuses an unknown focused control",
+              _f5_ok is False
+              and "password status" in _f5_error.lower()
+              and not _f5_executed,
+              f"{_f5_ok} {_f5_error} {_f5_executed}")
+        globals()["SKIP_CONFIRMATION"] = False
+
+        # Focus can move while a prompt is open. Start UNKNOWN so the prompt
+        # appears, approve it, but switch focus to a password field while the
+        # user is answering. The final recheck must refuse.
+        _f5_prompts.clear()
+        _f5_executed.clear()
+        _f5_focus_engine = TaskEngine()
+        _f5_focus_engine.state = TaskState(command="f5 focus change")
+        _uia_fake.focused = _f5_unknown_focus
+
+        def _f5_focus_switch(prompt, event=None):
+            _f5_prompts.append(prompt)
+            _uia_fake.focused = _f5_password_focus
+            return True
+
+        globals()["wait_for_confirmation"] = _f5_focus_switch
+        globals()["execute_action"] = (
+            lambda name, **kwargs: _f5_executed.append(name) or True)
+        _f5_ok, _f5_error, _ = _f5_focus_engine._execute_action(
+            Action("TYPE", {"TEXT": "hello"}))
+        check("F5 focus moved to a password field during approval is refused",
+              _f5_ok is False and "password" in _f5_error.lower()
+              and not _f5_executed,
+              f"{_f5_ok} {_f5_error} {_f5_executed}")
+
+        _f5_action = Action("TYPE", {"TEXT": _f5_secret})
+        check("F5 password contents never appear in captured logs or errors",
+              not any(_f5_secret in line for line in _f5_type_logs)
+              and _f5_secret not in _f5_type_error
+              and _f5_secret not in _f5_action.describe()
+              and _f5_secret not in _f5_action.safe_signature
+              and _f5_secret not in redact_command(f"type {_f5_secret}"),
+              "sensitive payload leaked")
+
+        _p3_windows.input_target_risk = lambda: dict(_p3_terminal_risk)
+        _f5_preview_engine = TaskEngine()
+        _f5_preview_engine.state = TaskState(command="f5 preview")
+        _f5_preview_engine.state.expected_result = (
+            f"The text '{_f5_secret}' should now be visible in the field.")
+        _uia_fake.focused = _f5_safe_focus
+        _f5_prompts.clear()
+        globals()["wait_for_confirmation"] = (
+            lambda prompt, event=None:
+            _f5_prompts.append(prompt) or False)
+        globals()["execute_action"] = (
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("text was entered after a denied preview")))
+        _f5_ok, _f5_error, _ = _f5_preview_engine._execute_action(
+            Action("TYPE", {"TEXT": _f5_secret}))
+        check("F5 sensitive text is not exposed in a confirmation preview",
+              _f5_ok is False and bool(_f5_prompts)
+              and _f5_secret not in _f5_prompts[0]
+              and "<redacted" in _f5_prompts[0],
+              _f5_prompts[0] if _f5_prompts else "no prompt")
+        _p3_windows.input_target_risk = lambda: dict(_p3_safe_risk)
+
+        _uia.clear_last_error()
+        _f5_uia_refused = _uia.uia_set_text(
+            window="Notepad", name="Password", text="newpass")
+        _f5_uia_error = _uia.last_error()
+        _f5_uia_preview = _uia.preview_target(
+            "UIA_SET_TEXT",
+            {"WINDOW": "Notepad", "NAME": "Password", "TEXT": "newpass"})
+        _f5_uia_verify = _uia.verify_set_text(
+            {"WINDOW": "Notepad", "NAME": "Password", "TEXT": "newpass"})
+        check("F5 existing UIA_SET_TEXT password protection remains intact",
+              _f5_uia_refused is False
+              and "password" in _f5_uia_error.lower()
+              and _f5_uia_preview.get("refused") is True
+              and _f5_uia_verify.get("status") == "UNKNOWN"
+              and _uia_password.value == _f5_secret,
+              f"{_f5_uia_refused} {_f5_uia_error}")
+
+        _f5_confirm_engine = TaskEngine()
+        _f5_confirm_engine.state = TaskState(command="f5 confirmation")
+        _f5_confirm_engine.state.expected_result = "delete the test path"
+        _f5_prompts.clear()
+        _f5_executed.clear()
+        globals()["wait_for_confirmation"] = (
+            lambda prompt, event=None: _f5_prompts.append(prompt) or False)
+        globals()["execute_action"] = (
+            lambda name, **kwargs: _f5_executed.append(name) or True)
+        _f5_ok, _f5_error, _ = _f5_confirm_engine._execute_action(
+            Action("DELETE_PATH", {"PATH": "D:/f5-test"}))
+        _f5_denied = (_f5_ok is False
+                      and _f5_error == "cancelled by the user"
+                      and bool(_f5_prompts) and not _f5_executed)
+        globals()["wait_for_confirmation"] = (
+            lambda prompt, event=None: _f5_prompts.append(prompt) or True)
+        _f5_ok, _f5_error, _ = _f5_confirm_engine._execute_action(
+            Action("DELETE_PATH", {"PATH": "D:/f5-test"}))
+        check("F5 existing action confirmation behaviour remains intact",
+              _f5_denied and _f5_ok is True
+              and _f5_executed == ["DELETE_PATH"],
+              f"{_f5_denied} {_f5_ok} {_f5_error} {_f5_executed}")
+    finally:
+        globals()["log_event"] = _f5_saved["log"]
+        globals()["wait_for_confirmation"] = _f5_saved["wait"]
+        globals()["execute_action"] = _f5_saved["exec"]
+        globals()["SKIP_CONFIRMATION"] = _f5_saved["skip"]
+        globals()["CONFIRM_EVERY_ACTION"] = _f5_saved["confirm_all"]
+        _p3_windows.input_target_risk = _f5_saved["risk"]
+        _uia_fake.focused = _f5_saved["focused"]
+        _uia.clear_last_error()
+
+    # ---- confirmation preview and fingerprint pinning ---------------------
+    _uia_save_params = {"WINDOW": "Notepad", "NAME": "Save"}
+    _uia_save_call = {"window": "Notepad", "name": "Save"}
+    _uia_save_preview = _uia.preview_target(
+        "UIA_CLICK_CONTROL", _uia_save_params)
+    check("an ordinary UIA target previews without a prompt",
+          _uia_save_preview.get("ok") is True
+          and _uia_save_preview.get("requires_confirmation") is False
+          and "Notepad" in _uia_save_preview.get("description", "")
+          and "Save" in _uia_save_preview.get("description", "")
+          and bool(_uia_save_preview.get("fingerprint")))
+
+    _uia_delete_preview = _uia.preview_target(
+        "UIA_CLICK_CONTROL", {"WINDOW": "Notepad", "NAME": "Delete"})
+    check("a destructive-looking UIA control needs confirmation",
+          _uia_delete_preview.get("requires_confirmation") is True
+          and "destructive" in _uia_delete_preview.get("reason", "").lower())
+
+    _uia_terminal_preview = _uia.preview_target(
+        "UIA_CLICK_CONTROL", {"WINDOW": "Command Prompt", "NAME": "Run"})
+    check("a UIA target in a terminal needs confirmation",
+          _uia_terminal_preview.get("requires_confirmation") is True
+          and "terminal" in _uia_terminal_preview.get("reason", "").lower()
+          and "Command Prompt" in _uia_terminal_preview.get(
+              "description", ""))
+
+    _uia_saved_automation_id = _uia_save.automation_id
+    _uia.mark_confirmed(
+        "UIA_CLICK_CONTROL", _uia_save_params,
+        _uia_save_preview.get("fingerprint", ""))
+    _uia_save.automation_id = "saveButtonMoved"
+    _uia.clear_last_error()
+    _uia_moved = _uia.uia_click_control(**_uia_save_call)
+    check("a UIA target changed after approval is refused",
+          _uia_moved is False
+          and "changed after confirmation" in _uia.last_error().lower())
+    check("a changed UIA target is not clicked",
+          _uia_save.value != "clicked")
+    _uia_save.automation_id = _uia_saved_automation_id
+
+    # ---- UIA_SET_TEXT evidence -------------------------------------------
+    _uia.clear_last_error()
+    _uia_editor_write = _uia.uia_set_text(
+        window="Notepad", name="Text editor", text="hello world")
+    check("UIA can set text on an ordinary control",
+          isinstance(_uia_editor_write, str)
+          and _uia_editor.value == "hello world")
+    _uia_success = _uia.verify_set_text(
+        {"WINDOW": "Notepad", "NAME": "Text editor", "TEXT": "hello world"})
+    check("UIA evidence proves the requested text",
+          _uia_success.get("status") == "SUCCESS")
+    _uia_failure = _uia.verify_set_text(
+        {"WINDOW": "Notepad", "NAME": "Text editor", "TEXT": "goodbye"})
+    check("UIA evidence reports a contradicted value as FAILURE",
+          _uia_failure.get("status") == "FAILURE")
+    check("UIA evidence never logs either text value",
+          "hello world" not in _uia_failure.get("reason", "")
+          and "goodbye" not in _uia_failure.get("reason", ""))
+
+    # Real rich-edit controls store CRLF and often omit the final paragraph
+    # mark when reading back. That is not a failed write.
+    _uia_multiline = _uia.ControlInfo(
+        control_type="DocumentControl", name="Multiline",
+        automation_id="multiline", class_name="RichEditD2DPT",
+        enabled=True, offscreen=False,
+        value="line1\r\nline2\r\n", value_available=True)
+    _uia_fake.controls.append(_uia_multiline)
+    _uia_newlines = _uia.verify_set_text(
+        {"WINDOW": "Notepad", "NAME": "Multiline", "TEXT": "line1\nline2"})
+    check("UIA evidence normalizes line endings and a trailing newline",
+          _uia_newlines.get("status") == "SUCCESS")
+    _uia_fake.controls.remove(_uia_multiline)
+
+    _uia_readonly = _uia.ControlInfo(
+        control_type="EditControl", name="Read only",
+        automation_id="readonly", class_name="Edit",
+        enabled=True, offscreen=False, value_available=False)
+    _uia_fake.controls.append(_uia_readonly)
+    _uia_unknown = _uia.verify_set_text(
+        {"WINDOW": "Notepad", "NAME": "Read only", "TEXT": "anything"})
+    check("unreadable UIA evidence is UNKNOWN, not FAILURE",
+          _uia_unknown.get("status") == "UNKNOWN")
+    _uia_fake.controls.remove(_uia_readonly)
+
+    _uia_evidence_success = _evidence.evaluate(
+        "UIA_SET_TEXT",
+        {"WINDOW": "Notepad", "NAME": "Text editor", "TEXT": "hello world"})
+    _uia_evidence_failure = _evidence.evaluate(
+        "UIA_SET_TEXT",
+        {"WINDOW": "Notepad", "NAME": "Text editor", "TEXT": "goodbye"})
+    check("programmatic evidence consumes UIA text proof",
+          _uia_evidence_success.status == "SUCCESS"
+          and _uia_evidence_failure.status == "FAILURE"
+          and _uia_evidence_success.source == "uia")
+
+    # ---- safe results when the worker is unavailable ---------------------
+    _uia_closed_worker = _uia.UiaWorker(
+        backend_factory=lambda: _uia_fake, shutdown_timeout=0.1)
+    _uia_closed_worker.shutdown()
+    _uia.set_worker_for_tests(_uia_closed_worker)
+    _uia.clear_last_error()
+    _uia_unavailable = _uia.uia_list_controls()
+    check("a closed UIA worker returns a safe failure",
+          _uia_unavailable is False
+          and "closed" in _uia.last_error().lower())
+    _uia_unavailable_verify = _uia.verify_set_text(
+        {"WINDOW": "Notepad", "NAME": "Text editor", "TEXT": "hello"})
+    check("a closed UIA worker makes evidence UNKNOWN",
+          _uia_unavailable_verify.get("status") == "UNKNOWN"
+          and "closed" in _uia_unavailable_verify.get("reason", "").lower())
+    _uia.set_worker_for_tests(_uia_fake_worker)
+
+    # ---- worker startup failure ------------------------------------------
+    _uia_startup_calls = []
+
+    def _uia_bad_factory():
+        _uia_startup_calls.append(1)
+        raise RuntimeError("backend exploded")
+
+    _uia_bad_worker = _uia.UiaWorker(
+        backend_factory=_uia_bad_factory, shutdown_timeout=0.2)
+    _uia_bad_result = _uia_bad_worker.call("probe", budget=1.0)
+    check("a UIA backend startup failure is reported safely",
+          _uia_bad_result.ok is False
+          and _uia_bad_result.status == "UNAVAILABLE"
+          and "could not start" in _uia_bad_result.error.lower())
+    _uia_bad_again = _uia_bad_worker.call("probe", budget=1.0)
+    check("a failed UIA backend is not started twice",
+          _uia_bad_again.status == "UNAVAILABLE"
+          and len(_uia_startup_calls) == 1)
+    _uia_bad_worker.shutdown()
+
+    # ---- worker timeout: wedge, never replace -----------------------------
+    _uia_release = threading.Event()
+    _uia_timeout_calls = []
+
+    class _UiaBlockingBackend:
+        def block(self):
+            _uia_release.wait(5.0)
+
+        def close(self):
+            return None
+
+    def _uia_blocking_factory():
+        _uia_timeout_calls.append(1)
+        return _UiaBlockingBackend()
+
+    _uia_timeout_worker = _uia.UiaWorker(
+        backend_factory=_uia_blocking_factory, shutdown_timeout=0.1)
+    _uia_timeout_started = time.time()
+    _uia_timed_out = _uia_timeout_worker.call("block", budget=0.5)
+    _uia_timeout_elapsed = time.time() - _uia_timeout_started
+    check("a UIA call timeout is bounded",
+          _uia_timed_out.ok is False
+          and _uia_timed_out.status == "TIMEOUT"
+          and 0.4 <= _uia_timeout_elapsed < 2.0)
+    check("a timed-out UIA backend is marked wedged",
+          _uia_timeout_worker.wedged is True)
+    _uia_wedged_again = _uia_timeout_worker.call("block", budget=0.5)
+    check("a wedged UIA worker is never replaced",
+          _uia_wedged_again.status == "WEDGED"
+          and len(_uia_timeout_calls) == 1)
+    _uia_shutdown_started = time.time()
+    _uia_timeout_worker.shutdown()
+    _uia_shutdown_elapsed = time.time() - _uia_shutdown_started
+    check("UIA shutdown does not wait indefinitely for a stuck call",
+          _uia_shutdown_elapsed < 1.0)
+    _uia_release.set()
+    time.sleep(0.1)
+
+    _uia.set_worker_for_tests(None)
+    _uia_fake_worker.shutdown()
+    _uia.reset_for_tests()
+    check("the fake UIA backend is closed during cleanup",
+          _uia_fake.closed is True)
+
+    globals()["CONFIRM_EVERY_ACTION"] = _saved_confirm_every
+    globals()["SKIP_CONFIRMATION"] = _saved_skip_confirmation
+
     print("=" * 46)
     if failures:
         print(f"{len(failures)} check(s) failed: {failures}")
@@ -9983,6 +15472,21 @@ def run_self_test() -> int:
 # ============================================================
 # 22. MAIN LOOP
 # ============================================================
+
+def doctor_status_label(ok) -> str:
+    """The tag for one environment check. None means optional/warning."""
+    if ok is None:
+        return "WARN"
+    return "OK  " if ok else "FAIL"
+
+
+def doctor_counts(results):
+    """Count passed, failed and optional checks; None is never a pass."""
+    passed = sum(1 for value in results if value is True)
+    failed = sum(1 for value in results if value is False)
+    warnings = sum(1 for value in results if value is None)
+    return passed, failed, warnings
+
 
 def run_doctor() -> int:
     """
@@ -9997,7 +15501,7 @@ def run_doctor() -> int:
 
     def record(name, ok, detail):
         results.append(ok)
-        print(f"[{'OK  ' if ok else 'FAIL'}] {name}: {detail}", flush=True)
+        print(f"[{doctor_status_label(ok)}] {name}: {detail}", flush=True)
 
     # --- cloud credential ---
     print()
@@ -10256,7 +15760,9 @@ def run_doctor() -> int:
                   "on Lenovo, F4 toggles mic mute)"
                   if _level < 0.0001 else ""))
     except Exception as error:
-        record("microphone capture", True,
+        # This probe is optional: a failure here must not make the whole check
+        # red, but it also must not be printed as [OK]. WARN is the honest tag.
+        record("microphone capture (optional)", None,
                "optional device test failed; capture will use fallback: "
                + redact(error)[:80])
     record("capture engine", True,
@@ -10274,8 +15780,7 @@ def run_doctor() -> int:
                else "SAPI is not available on this machine")
         record("speech enabled", True,
                f"on (rate {TTS_RATE}, volume {TTS_VOLUME}, voice "
-               f"{TTS_VOICE_INDEX})" if TTS_ENABLED else
-               "off by default; set QWEN_AGENT_TTS=1 to let the agent speak")
+               f"{TTS_VOICE_INDEX})" if TTS_ENABLED else TTS_DISABLED_HINT)
     except Exception as error:
         record("speech output", False, f"{type(error).__name__}: "
                                        f"{redact(error)[:70]}")
@@ -10409,6 +15914,39 @@ def run_doctor() -> int:
            f"{len(ACTION_INFO_ACTIONS)} read-only actions report results"
            if not silent else f"orphaned: {', '.join(silent)}")
 
+    record("no unrestricted shell action", "RUN_COMMAND" not in ACTION_SPECS,
+           "the model cannot run arbitrary shell commands"
+           if "RUN_COMMAND" not in ACTION_SPECS
+           else "RUN_COMMAND is still model-visible")
+
+    # --- optional UI Automation ---
+    # UIA is a capability, not a requirement. A missing package hides its
+    # actions and leaves the Phase 1/2 agent exactly as it was, so this is
+    # reported as OK with a reason rather than failing the environment check.
+    print()
+    print("--- UI Automation (optional) ---")
+    try:
+        import agent_uia
+        info = agent_uia.availability_report()
+        record("UIA package", True,
+               (f"uiautomation {info.get('version') or 'unknown version'}; "
+                f"{len(info.get('actions') or [])} actions registered")
+               if info.get("available")
+               else f"optional; unavailable -- "
+                    f"{str(info.get('reason') or '')[:100]}; "
+                    "UIA actions are hidden")
+        if info.get("available"):
+            probe = agent_uia.probe(timeout=2.0)
+            record("UIA COM probe", True,
+                   (str(probe.get("reason") or "root control readable")
+                    if probe.get("ok")
+                    else "optional; COM probe failed -- "
+                         f"{str(probe.get('reason') or '')[:90]}"))
+            agent_uia.shutdown()
+    except Exception as error:
+        record("UIA package", True,
+               f"optional; {type(error).__name__}: {redact(error)[:80]}")
+
     # Logging is how a failed run gets diagnosed, and the directory is only
     # created on demand, so nothing else would notice it is unwritable.
     try:
@@ -10422,23 +15960,76 @@ def run_doctor() -> int:
         record("log directory is writable", False,
                f"{type(error).__name__}: {error}"[:120])
 
-    passed = sum(1 for value in results if value)
+    passed, failed, warnings = doctor_counts(results)
     print()
     print("=" * 46)
-    print(f"{passed} of {len(results)} checks passed.")
-    if passed == len(results):
+    print(f"{passed} of {passed + failed} checks passed.")
+    if warnings:
+        print(f"{warnings} optional check(s) could not run; see WARN above.")
+    if failed == 0:
         print("The agent is ready to run.")
     else:
         print("Fix the failing item above before running the agent.")
     print("=" * 46)
-    return 0 if passed == len(results) else 1
+    return 0 if failed == 0 else 1
+
+
+def _report_unhealthy_listener(health=None) -> None:
+    """Make a dead listener impossible to miss, in the log and out loud."""
+    health = health or listener_health_snapshot()
+    detail = health.get("detail") or "no further detail"
+    message = ("VOICE INPUT IS UNAVAILABLE. The microphone listener stopped "
+               f"after repeated failures ({detail}). The agent is still "
+               "running and global hotkeys still work, but voice commands "
+               "cannot be heard until the agent is restarted.")
+    print("\n" + message)
+    log_event("VOICE", message)
+    try:
+        speak("The microphone is unavailable. Voice commands cannot be heard.")
+    except Exception:
+        pass
+
+
+def wait_while_listener_unhealthy(should_stop=None, sleep=None, report=None,
+                                  interval: float = 0.5):
+    """
+    Keep the command loop alive without pretending the microphone works.
+
+    The command event is deliberately not consumed: a queued utterance must
+    not execute just because the listener died. Only shutdown ends this wait;
+    a restart rebuilds the listener. Returns the latest health snapshot.
+    """
+    should_stop = should_stop or shutdown_event.is_set
+    sleep = sleep or (lambda seconds: shutdown_event.wait(seconds))
+    report = report or _report_unhealthy_listener
+    health = listener_health_snapshot()
+    if health["status"] != "UNHEALTHY":
+        return health
+    report(health)
+    while not should_stop() and listener_is_unhealthy():
+        sleep(max(0.05, float(interval)))
+    return listener_health_snapshot()
+
+
+def _report_task_error(error) -> None:
+    """Log an unexpected task failure and tell a voice-only user it survived."""
+    log_event("TASK", f"Agent error: {redact(error)}")
+    status = listener_health_snapshot()["status"]
+    if status == "UNHEALTHY":
+        speak("Something went wrong. The microphone is unavailable, so voice "
+              "commands cannot be heard.")
+    elif status == "DEGRADED":
+        speak("Something went wrong, but I'm trying to reconnect the "
+              "microphone.")
+    else:
+        speak("Something went wrong, but I'm still listening.")
 
 
 def main() -> int:
     init_logging()
 
     log_banner("QWEN COMPUTER AGENT")
-    print("NEWEST-COMMAND-WINS MODE")
+    print(QUEUE_MODE_BANNER)
     print("GLOBAL WAKE/SLEEP MODE")
     print("Wake: 'Wake up'")
     print("Sleep: 'Go to sleep'")
@@ -10497,6 +16088,13 @@ def main() -> int:
     start_global_hotkeys()
 
     while not shutdown_event.is_set():
+        if listener_is_unhealthy():
+            # A dead listener must not leave a healthy-looking prompt behind.
+            # Keep the process alive for hotkeys, but never read or execute a
+            # command while there is no microphone.
+            wait_while_listener_unhealthy()
+            continue
+
         command = get_latest_command()
 
         if shutdown_event.is_set():
@@ -10507,7 +16105,7 @@ def main() -> int:
             continue
 
         log_banner("STARTING COMMAND")
-        print(command)
+        print(redact_command(command))
 
         try:
             run_qwen_action(command, interruption_event=stop_event)
@@ -10516,10 +16114,14 @@ def main() -> int:
             break
         except Exception as error:
             # The agent must survive any failure and go back to listening.
-            log_event("TASK", f"Agent error: {redact(error)}")
+            _report_task_error(error)
 
         finish_current_task()
-        log_event("TASK", "READY FOR NEXT COMMAND")
+        if listener_is_unhealthy():
+            log_event("TASK", "TASK FINISHED. Voice input is unavailable; "
+                              "see the listener report.")
+        else:
+            log_event("TASK", "READY FOR NEXT COMMAND")
 
     if hotkey_listener is not None:
         try:

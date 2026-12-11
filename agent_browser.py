@@ -221,8 +221,8 @@ def open_search(query, browser=None):
 # ============================================================
 
 def _hotkey(*keys, delay=0.05):
-    import pyautogui
     try:
+        import pyautogui
         pyautogui.hotkey(*keys)
         time.sleep(delay)
         return True
@@ -231,8 +231,8 @@ def _hotkey(*keys, delay=0.05):
 
 
 def _press(key, delay=0.05):
-    import pyautogui
     try:
+        import pyautogui
         pyautogui.press(key)
         time.sleep(delay)
         return True
@@ -240,19 +240,87 @@ def _press(key, delay=0.05):
         return False
 
 
+def _require_browser() -> bool:
+    """Refuse a raw keystroke when the focused window is not a browser."""
+    if is_browser_focused(foreground_title()):
+        return True
+    print("WARNING: no browser window is focused, so the browser keystroke "
+          "was not sent. Use OPEN_URL_IN or ACTIVATE_WINDOW first.")
+    return False
+
+
+def _browser_hotkey(*keys) -> bool:
+    """A shortcut that is only safe inside a browser window."""
+    if not _require_browser():
+        return False
+    return _hotkey(*keys)
+
+
 def focus_address_bar(select_all=True):
     """Put the caret in the address bar of the focused browser."""
-    if not _hotkey("ctrl", "l"):
+    if not _browser_hotkey("ctrl", "l"):
         return False
     return _press("delete") if select_all else True
 
 
 def open_new_tab(url=None):
-    if not _hotkey("ctrl", "t"):
+    if not _browser_hotkey("ctrl", "t"):
         return False
     if url:
         return type_text(str(url)) and _press("enter")
     return True
+
+
+def close_tab():
+    return _browser_hotkey("ctrl", "w")
+
+
+def switch_tab():
+    return _browser_hotkey("ctrl", "tab")
+
+
+def previous_tab():
+    return _browser_hotkey("ctrl", "shift", "tab")
+
+
+def go_back():
+    return _browser_hotkey("alt", "left")
+
+
+def go_forward():
+    return _browser_hotkey("alt", "right")
+
+
+def refresh_page():
+    return _browser_hotkey("f5")
+
+
+def page_top():
+    return _browser_hotkey("ctrl", "home")
+
+
+def page_bottom():
+    return _browser_hotkey("ctrl", "end")
+
+
+def search_in_browser(query, browser=None):
+    """
+    Search from the focused browser, or open a search page in a new one.
+
+    The address-bar path is used only when a browser really has focus. The old
+    core action typed into whatever window happened to be in front, so asking
+    to search while Notepad was open silently typed the query into Notepad.
+    """
+    query = str(query or "").strip()
+    if not query:
+        return False
+    if is_browser_focused(foreground_title()):
+        if not _hotkey("ctrl", "l"):
+            return False
+        if not type_text(query):
+            return False
+        return _press("enter")
+    return open_search(query, browser=browser)
 
 
 def reopen_closed_tab():
@@ -310,6 +378,8 @@ def copy_page_url():
 
 def zoom(delta):
     """Zoom in or out by one step. delta: +1 in, -1 out, 0 reset."""
+    if not _require_browser():
+        return False
     import pyautogui
     try:
         # pyautogui has no 'plus'/'minus' key names; the numeric keypad and
@@ -325,6 +395,18 @@ def zoom(delta):
         return True
     except Exception:
         return False
+
+
+def zoom_in():
+    return zoom(1)
+
+
+def zoom_out():
+    return zoom(-1)
+
+
+def zoom_reset():
+    return zoom(0)
 
 
 def type_text(text):

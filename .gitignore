@@ -4,9 +4,25 @@ logs/
 # The remembered user name and other personal preferences.
 agent_profile.json
 
+# Local configuration and secrets.
+.env
+
 # Python bytecode
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments and build output
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Office lock files and presentation artifacts
+~$*
+*.pptx
 
 # Ad-hoc whole-file copies of the main script. Git history is the real archive;
 # these are local scratch copies that should never be committed.
