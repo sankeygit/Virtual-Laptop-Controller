@@ -42,4 +42,13 @@ jobs:
         env:
           QWEN_AGENT_STDIN: "0"
           QWEN_AGENT_LOG_LEVEL: info
-        run: python agent_step28.py --selftest
+        run: |
+          $output = python agent_step28.py --selftest 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { $_ }
+          # Surface each failed check as an annotation so the failing names
+          # are visible from the check run without downloading the log.
+          $output | Where-Object { $_ -match '^FAIL' } | ForEach-Object {
+            Write-Host "::error::$_"
+          }
+          exit $code
