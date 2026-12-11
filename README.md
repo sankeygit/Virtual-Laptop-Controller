@@ -55,6 +55,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Local
 | `requirements-local.txt` | Local Qwen3-VL fallback (`torch`, `transformers`, `bitsandbytes`) | `pip install -r requirements-local.txt` |
 | `requirements-uia.txt` | Six control-level `UIA_*` actions | `pip install -r requirements-uia.txt` |
 | `requirements-wake.txt` | On-device "hey jarvis" wake word | `pip install -r requirements-wake.txt` |
+| `requirements-vad.txt` | WebRTC voice activity detector (Silero needs `requirements-local.txt`) | `pip install -r requirements-vad.txt` |
 
 None of the extras is required. Nothing breaks without them. `--check` reports
 what is present and what is missing.

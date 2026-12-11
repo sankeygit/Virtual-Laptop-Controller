@@ -25,7 +25,7 @@ Slide 1 sells the talk. Slide 2 states the problem. Everything else supports the
 
 ### Speak a goal. It operates your Windows desktop — and proves each step worked.
 
-**Presenter:** _your name_  ·  **Date:** _add date_
+**Presenter:** Shanky  ·  **Date:** December 2026
 
 <!--
 SPEAKER NOTE (slide 1): Open with the one thing that makes this different — it does

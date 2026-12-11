@@ -1,0 +1,11 @@
+# Optional voice-activity detection extras.
+#
+# The energy gate always works with no dependency. These make the VAD more
+# selective about what counts as speech:
+#
+#   webrtcvad-wheels  Google's GMM detector (fast, good at voice vs machine)
+#   Silero            needs torch, so install requirements-local.txt too
+#
+# Nothing breaks without them: agent_vad falls back to the energy gate and
+# --check reports which engines are available.
+webrtcvad-wheels==2.0.14.post1
