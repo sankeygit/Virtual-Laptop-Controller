@@ -357,13 +357,23 @@ def move_path(source, destination):
         return False
 
 
-def delete_path(path, permanent=True):
+PERMANENT_DELETE = os.environ.get(
+    "QWEN_AGENT_PERMANENT_DELETE", "0").strip().lower() in (
+        "1", "on", "true", "yes")
+
+
+def delete_path(path, permanent=None):
     """
     Delete a file or a whole folder.
 
-    permanent=False moves the item to the Recycle Bin through the shell, which
-    is the safer default for anything the user did not explicitly ask to erase.
+    The default is the Recycle Bin: a spoken command is easy to mishear and a
+    permanent erase cannot be undone. `permanent=None` reads
+    QWEN_AGENT_PERMANENT_DELETE, which is the deliberate unsafe override.
+    A failed Recycle Bin operation is reported as a failure; it is never
+    silently retried as a permanent delete.
     """
+    if permanent is None:
+        permanent = PERMANENT_DELETE
     path = expand_path(path)
     if not path or not os.path.exists(path):
         return False
@@ -598,7 +608,7 @@ def handle_create_folder(path=None, **_):
 
 
 def handle_delete_path(path=None, **_):
-    return delete_path(path, permanent=True)
+    return delete_path(path)
 
 
 def handle_copy_to_folder(source=None, destination=None, new_name=None, **_):
@@ -691,7 +701,8 @@ def register(register_spec, register_handler):
         "name": "DELETE_PATH",
         "params": (("PATH", "path"),), "example": r"PATH: C:\Users\LENOVO\old.txt",
         "sensitive": True,
-        "expect": "{PATH} should no longer exist.",
+        "expect": "{PATH} should no longer exist (it is moved to the Recycle "
+                  "Bin by default, not erased).",
     })
     register_handler("DELETE_PATH", handle_delete_path)
 

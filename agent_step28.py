@@ -571,7 +571,12 @@ _groq_vision_dead: Dict[str, float] = {}
 # Soft budget for one cloud vision call. Mirrors the planner's soft-timeout
 # pattern: the API call itself cannot be cancelled, so the helper thread is
 # joined with this budget and a TimeoutError is raised instead of hanging.
-VISION_TIMEOUT_SECONDS = float(os.environ.get("QWEN_AGENT_VISION_TIMEOUT", "30"))
+VISION_TIMEOUT_SECONDS = float(os.environ.get("QWEN_AGENT_VISION_TIMEOUT", "60"))
+# A single slow answer gets one cheaper retry before the agent drops to the
+# local model. Better a second cloud attempt at a smaller image than a 20+
+# second local generation on the 4 GB card.
+VISION_RETRY_COUNT = max(
+    0, int(os.environ.get("QWEN_AGENT_VISION_RETRY", "1")))
 # Session-wide Groq call meter (planner + vision + whisper share one key and
 # ~1000/day free-tier budget). Observation only; enforcement stays with the
 # planner breaker so this cannot change runtime behaviour.
@@ -1061,7 +1066,19 @@ PLANNER_MAX_BACKOFF_SECONDS = float(
     os.environ.get("QWEN_AGENT_PLANNER_BACKOFF_MAX", "8"))
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(PROJECT_DIR, "logs")
+LOG_DIR = (os.environ.get("QWEN_AGENT_LOG_DIR")
+           or os.path.join(PROJECT_DIR, "logs"))
+
+# Logs must not grow forever. The daily log rotates before a write would take
+# it past the ceiling; task transcripts are pruned by age and by count. Both
+# are configurable because a support session may want more history than a
+# normal run.
+LOG_MAX_BYTES = int(os.environ.get("QWEN_AGENT_LOG_MAX_BYTES", "5000000"))
+LOG_BACKUPS = max(0, int(os.environ.get("QWEN_AGENT_LOG_BACKUPS", "5")))
+TASK_LOG_KEEP_DAYS = max(
+    0, int(os.environ.get("QWEN_AGENT_TASK_LOG_KEEP_DAYS", "14")))
+TASK_LOG_KEEP_COUNT = max(
+    0, int(os.environ.get("QWEN_AGENT_TASK_LOG_KEEP_COUNT", "200")))
 
 
 # ============================================================
@@ -1132,6 +1149,71 @@ def redact_action_payload(text):
         lambda match: f"{match.group(1)}[REDACTED]", str(text))
 
 
+def _open_rotating(path, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUPS):
+    """
+    Open a log path for appending, rotating it first when it is too large.
+
+    Rotation is done by renaming, not by truncating, so the previous content
+    is still available as .1 (and older runs as .2, .3, ...). A failure to
+    rotate must never stop logging, so it is best-effort.
+    """
+    try:
+        if (max_bytes > 0 and backups >= 0
+                and os.path.isfile(path)
+                and os.path.getsize(path) >= max_bytes):
+            if backups == 0:
+                os.remove(path)
+            else:
+                for index in range(backups, 0, -1):
+                    source = path if index == 1 else f"{path}.{index - 1}"
+                    destination = f"{path}.{index}"
+                    if os.path.exists(source):
+                        os.replace(source, destination)
+    except OSError:
+        pass
+    return open(path, "a", encoding="utf-8")
+
+
+def _prune_task_logs():
+    """Delete task transcripts past their age or count budget."""
+    if not os.path.isdir(TASK_LOG_DIR):
+        return
+    cutoff = 0.0
+    if TASK_LOG_KEEP_DAYS > 0:
+        cutoff = time.time() - TASK_LOG_KEEP_DAYS * 86400
+
+    entries = []
+    try:
+        with os.scandir(TASK_LOG_DIR) as scan:
+            for entry in scan:
+                if not entry.is_file() or not entry.name.lower().endswith(".log"):
+                    continue
+                try:
+                    entries.append((entry.stat().st_mtime, entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+    entries.sort()
+    survivors = []
+    for modified, path in entries:
+        if cutoff and modified < cutoff:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        else:
+            survivors.append((modified, path))
+
+    if TASK_LOG_KEEP_COUNT > 0 and len(survivors) > TASK_LOG_KEEP_COUNT:
+        for _, path in survivors[:len(survivors) - TASK_LOG_KEEP_COUNT]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 def init_logging():
     """Open today's log file. Logging to a file is best-effort."""
     global _log_file
@@ -1139,11 +1221,9 @@ def init_logging():
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d")
-        _log_file = open(
-            os.path.join(LOG_DIR, f"agent_{stamp}.log"),
-            "a",
-            encoding="utf-8"
-        )
+        _log_file = _open_rotating(
+            os.path.join(LOG_DIR, f"agent_{stamp}.log"))
+        _prune_task_logs()
     except Exception as error:
         print("File logging disabled:", redact(error))
         _log_file = None
@@ -1196,10 +1276,8 @@ def start_task_log(command):
         slug = re.sub(r"[^A-Za-z0-9]+", "_",
                       redact_command(command))[:40].strip("_") or "task"
         with _log_lock:
-            _task_log_file = open(
-                os.path.join(TASK_LOG_DIR, f"{stamp}_{slug}.log"),
-                "a", encoding="utf-8"
-            )
+            _task_log_file = _open_rotating(
+                os.path.join(TASK_LOG_DIR, f"{stamp}_{slug}.log"))
     except Exception as error:
         print("Task log unavailable:", redact(error))
         _task_log_file = None
@@ -1406,6 +1484,23 @@ def _generate_with_images(image_blocks, prompt, max_new_tokens):
             return answer
         except Exception as error:
             last_error = error
+            if isinstance(error, TimeoutError) and VISION_RETRY_COUNT > 0:
+                # One fair retry with a smaller image. A single slow answer is
+                # often upload size or queueing, not a broken backend, and the
+                # local fallback costs far more than a second cloud call.
+                log_event("VISION",
+                          f"Vision timed out after {VISION_TIMEOUT_SECONDS:.0f}s; "
+                          f"retrying once with a smaller image.")
+                try:
+                    smaller = [image.resize(VERIFY_IMAGE_SIZE)
+                               for image in image_blocks]
+                    answer = _generate_groq_vision(
+                        smaller, prompt, max_new_tokens, model=candidate)
+                    log_event("VISION", "The smaller-image retry answered.")
+                    return answer
+                except Exception as retry_error:
+                    last_error = retry_error
+                    error = retry_error
             text = str(error).lower()
             try:
                 kind = classify_planner_error(error)
@@ -2658,7 +2753,9 @@ def delete_file(path):
     """Delete a file. agent_files owns the implementation so there is one."""
     try:
         import agent_files
-        return agent_files.delete_path(path, permanent=True)
+        # agent_files defaults to the Recycle Bin and honours
+        # QWEN_AGENT_PERMANENT_DELETE as the explicit unsafe override.
+        return agent_files.delete_path(path)
     except Exception as error:
         print("Delete failed:", redact(error))
         return False
@@ -5079,6 +5176,14 @@ stop_event = threading.Event()
 task_active = False
 shutdown_event = threading.Event()
 
+# A typed command is a deliberate user action, not an overheard sentence, so
+# it is accepted even when the microphone is dead. stdin is unavailable under
+# pythonw (the silent launcher), where sys.stdin is None.
+STDIN_ENABLED = os.environ.get(
+    "QWEN_AGENT_STDIN", "1").strip().lower() not in (
+        "0", "off", "false", "no")
+typed_command_event = threading.Event()
+
 # The wake phrase is configurable now, because "wake up" is the default name
 # rather than an English constant. A user can rename the assistant through
 # QWEN_AGENT_WAKE_PHRASE, or add household-friendly aliases through
@@ -6100,6 +6205,59 @@ def submit_latest_command(command):
         _play_ack()
         speak("Okay.")
         command_event.set()
+
+
+def submit_typed_command(text):
+    """
+    Feed a keyboard-entered command into the same routing as speech.
+
+    Reusing submit_latest_command keeps wake/sleep, stop, confirmation
+    answers, dedupe and queueing in one place. The only typed-specific rule
+    is that typing is an explicit action, so it wakes a sleeping agent instead
+    of being discarded as overheard speech.
+    """
+    global agent_awake
+
+    text = (text or "").strip()
+    if not text:
+        return False
+
+    with command_lock:
+        was_asleep = not agent_awake
+        if was_asleep and not is_sleep_command(text):
+            # Typed input is intentional. Wake, then route the same text.
+            agent_awake = True
+    if was_asleep:
+        print("WAKE MODE: AWAKE")
+        log_event("VOICE", "Typed command woke the agent.")
+
+    submit_latest_command(text)
+    with command_lock:
+        has_work = bool(latest_command or pending_commands)
+    if has_work:
+        typed_command_event.set()
+    return True
+
+
+def stdin_listener():
+    """Read typed commands from the console until shutdown or EOF."""
+    if not STDIN_ENABLED:
+        return
+    stream = sys.stdin
+    if stream is None:
+        # pythonw has no console; typed input is simply unavailable.
+        return
+    try:
+        while not shutdown_event.is_set():
+            line = stream.readline()
+            if not line:
+                break
+            text = line.strip()
+            if text:
+                log_event("VOICE", f"Typed command: {redact_command(text)}")
+                submit_typed_command(text)
+    except Exception as error:
+        log_event("VOICE", f"Keyboard input stopped: {redact(error)}")
 
 
 # ---- transcription ---------------------------------------------------------
@@ -11270,6 +11428,23 @@ def run_self_test() -> int:
     globals()["CONFIRM_EVERY_ACTION"] = False
     globals()["SKIP_CONFIRMATION"] = False
 
+    # Keep the suite out of the user's real transcript folder. Some checks run
+    # a task engine, which opens a task log; without this redirect they would
+    # litter logs/tasks with SELFTEST files on every CI run.
+    _saved_log_dir = globals()["LOG_DIR"]
+    _saved_task_log_dir = globals()["TASK_LOG_DIR"]
+    _selftest_log_root = tempfile.mkdtemp(prefix="agent_log_selftest_")
+    globals()["LOG_DIR"] = os.path.join(_selftest_log_root, "logs")
+    globals()["TASK_LOG_DIR"] = os.path.join(globals()["LOG_DIR"], "tasks")
+    stop_task_log()
+    _previous_log_file = globals()["_log_file"]
+    if _previous_log_file is not None:
+        try:
+            _previous_log_file.close()
+        except Exception:
+            pass
+        globals()["_log_file"] = None
+
     # 1. every registered action parses from its own documented example
     for name, spec in ACTION_SPECS.items():
         if spec.control:
@@ -11492,6 +11667,60 @@ def run_self_test() -> int:
           bool(_vision_model_candidates())
           and len(_vision_model_candidates()) == len(set(_vision_model_candidates()))
           and _vision_model_candidates()[0] == GROQ_VISION_MODEL)
+
+    # A timeout gets one smaller retry, then the local fallback. This is the
+    # difference between a slow upload costing a second and costing a task.
+    _saved_vision_mode = globals()["VISION_MODE"]
+    _saved_vision_retry = globals()["VISION_RETRY_COUNT"]
+    _saved_groq_vision = globals()["_generate_groq_vision"]
+    _saved_local_generate = globals()["_generate_local"]
+    try:
+        globals()["VISION_MODE"] = "groq"
+        globals()["_generate_local"] = lambda *args, **kwargs: "LOCAL"
+        _probe_image = [Image.new("RGB", (1152, 648), (255, 255, 255))]
+
+        _retry_sizes = []
+
+        def _slow_once(images, prompt, tokens, model=None):
+            _retry_sizes.append(tuple(images[0].size))
+            if len(_retry_sizes) == 1:
+                raise TimeoutError("vision call did not answer in time")
+            return "ACTION: WAIT"
+
+        globals()["_generate_groq_vision"] = _slow_once
+        globals()["VISION_RETRY_COUNT"] = 1
+        _answer = _generate_with_images(_probe_image, "prompt", 16)
+        check("a timed-out vision call is retried once at a smaller size",
+              _answer == "ACTION: WAIT" and len(_retry_sizes) == 2
+              and _retry_sizes[1] == VERIFY_IMAGE_SIZE, str(_retry_sizes))
+
+        _fail_count = [0]
+
+        def _always_slow(images, prompt, tokens, model=None):
+            _fail_count[0] += 1
+            raise TimeoutError("vision call did not answer in time")
+
+        globals()["_generate_groq_vision"] = _always_slow
+        _answer = _generate_with_images(_probe_image, "prompt", 16)
+        check("a second timeout falls back to the local model",
+              _answer == "LOCAL" and _fail_count[0] == 2)
+
+        _disabled_count = [0]
+
+        def _disabled_slow(images, prompt, tokens, model=None):
+            _disabled_count[0] += 1
+            raise TimeoutError("vision call did not answer in time")
+
+        globals()["_generate_groq_vision"] = _disabled_slow
+        globals()["VISION_RETRY_COUNT"] = 0
+        _answer = _generate_with_images(_probe_image, "prompt", 16)
+        check("the vision retry can be disabled",
+              _answer == "LOCAL" and _disabled_count[0] == 1)
+    finally:
+        globals()["VISION_MODE"] = _saved_vision_mode
+        globals()["VISION_RETRY_COUNT"] = _saved_vision_retry
+        globals()["_generate_groq_vision"] = _saved_groq_vision
+        globals()["_generate_local"] = _saved_local_generate
     check("groq timeout helper exists and planner uses it",
           callable(_groq_call_with_timeout)
           and " _groq_call_with_timeout" in _source_of(_planner_call))
@@ -11750,6 +11979,52 @@ def run_self_test() -> int:
               and rename_file(_core + ".copy", _core + ".renamed") is True
               and move_file(_core + ".renamed", _core + ".moved") is True
               and os.path.isfile(_core + ".moved"))
+
+        # Deletion must be recoverable unless the user opted out. A failed
+        # Recycle Bin call is a failure, never a silent permanent erase.
+        _real_recycle = _files_check._recycle
+        _real_permanent = _files_check.PERMANENT_DELETE
+        try:
+            _recycled = []
+
+            def _fake_recycle(path):
+                _recycled.append(path)
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                return True
+
+            _files_check._recycle = _fake_recycle
+            _files_check.PERMANENT_DELETE = False
+            _delete_one = os.path.join(_file_root, "recycle-me.txt")
+            with open(_delete_one, "w", encoding="utf-8") as _handle:
+                _handle.write("gone")
+            check("delete_path sends files to the Recycle Bin by default",
+                  _files_check.delete_path(_delete_one) is True
+                  and _recycled == [_delete_one]
+                  and not os.path.exists(_delete_one))
+
+            _delete_two = os.path.join(_file_root, "recycle-fails.txt")
+            with open(_delete_two, "w", encoding="utf-8") as _handle:
+                _handle.write("keep")
+            _files_check._recycle = lambda path: False
+            check("a Recycle Bin failure is not retried as a permanent erase",
+                  _files_check.delete_path(_delete_two) is False
+                  and os.path.exists(_delete_two))
+
+            _files_check._recycle = _fake_recycle
+            _files_check.PERMANENT_DELETE = True
+            _delete_three = os.path.join(_file_root, "erase-me.txt")
+            with open(_delete_three, "w", encoding="utf-8") as _handle:
+                _handle.write("gone")
+            check("QWEN_AGENT_PERMANENT_DELETE is the explicit unsafe override",
+                  _files_check.delete_path(_delete_three) is True
+                  and not os.path.exists(_delete_three)
+                  and _recycled == [_delete_one])
+        finally:
+            _files_check._recycle = _real_recycle
+            _files_check.PERMANENT_DELETE = _real_permanent
     finally:
         _shutil_check.rmtree(_file_root, ignore_errors=True)
 
@@ -11939,6 +12214,38 @@ def run_self_test() -> int:
     task_files = os.listdir(TASK_LOG_DIR) if os.path.isdir(TASK_LOG_DIR) else []
     check("task transcript written to disk",
           any("calculator" in name for name in task_files), str(task_files[-3:]))
+
+    # Logs must rotate and prune themselves; otherwise a long-lived install
+    # grows without bound.
+    _rotation_path = os.path.join(LOG_DIR, "rotation-check.log")
+    with open(_rotation_path, "wb") as _handle:
+        _handle.write(b"x" * 64)
+    _open_rotating(_rotation_path, max_bytes=16, backups=2).close()
+    check("an oversized log is rotated, not truncated in place",
+          os.path.isfile(_rotation_path + ".1")
+          and os.path.getsize(_rotation_path) == 0)
+    with open(_rotation_path, "wb") as _handle:
+        _handle.write(b"y" * 64)
+    _open_rotating(_rotation_path, max_bytes=16, backups=2).close()
+    check("older rotations are shifted, not overwritten",
+          os.path.isfile(_rotation_path + ".1")
+          and os.path.isfile(_rotation_path + ".2"))
+
+    _old_task = os.path.join(TASK_LOG_DIR, "old-task.log")
+    with open(_old_task, "w", encoding="utf-8") as _handle:
+        _handle.write("old")
+    _old_stamp = time.time() - 10 * 86400
+    os.utime(_old_task, (_old_stamp, _old_stamp))
+    _saved_keep_days = globals()["TASK_LOG_KEEP_DAYS"]
+    try:
+        globals()["TASK_LOG_KEEP_DAYS"] = 1
+        _prune_task_logs()
+    finally:
+        globals()["TASK_LOG_KEEP_DAYS"] = _saved_keep_days
+    check("task logs older than the retention window are removed",
+          not os.path.exists(_old_task))
+    check("the self test writes to an isolated log root",
+          _selftest_log_root in LOG_DIR)
 
     # 15. the environment check command is wired and self consistent
     import inspect as _inspect2
@@ -14315,6 +14622,60 @@ def run_self_test() -> int:
               and stop_event.is_set())
         stop_event.clear()
         globals()["task_active"] = False
+
+        # ---- typed commands are an explicit fallback for a dead microphone ----
+        typed_command_event.clear()
+        globals()["agent_awake"] = False
+        globals()["task_active"] = False
+        globals()["latest_command"] = None
+        pending_commands.clear()
+        submit_typed_command("open notepad")
+        check("a typed command wakes a sleeping agent",
+              agent_awake is True and latest_command == "open notepad"
+              and typed_command_event.is_set())
+
+        globals()["task_active"] = True
+        globals()["latest_command"] = None
+        pending_commands.append("open paint")
+        stop_event.clear()
+        typed_command_event.clear()
+        submit_typed_command("stop")
+        check("a typed stop cancels the task and its queue",
+              latest_command is None and not pending_commands
+              and stop_event.is_set())
+        stop_event.clear()
+        globals()["task_active"] = False
+
+        globals()["latest_command"] = None
+        pending_commands.clear()
+        pending_commands.append("stale voice command")
+        _drop_stale_voice_commands("test")
+        typed_command_event.clear()
+        submit_typed_command("open calculator")
+        check("stale voice work is dropped but a typed command survives",
+              latest_command == "open calculator"
+              and not pending_commands and typed_command_event.is_set())
+
+        _saved_confirmation_pending = globals()["confirmation_pending"]
+        _saved_confirmation_answer = globals()["confirmation_answer"]
+        try:
+            globals()["confirmation_pending"] = True
+            globals()["confirmation_answer"] = None
+            confirmation_answer_event.clear()
+            globals()["latest_command"] = None
+            typed_command_event.clear()
+            submit_typed_command("yes")
+            check("a typed yes answers a pending confirmation",
+                  confirmation_answer == "yes" and latest_command is None
+                  and not typed_command_event.is_set())
+        finally:
+            globals()["confirmation_pending"] = _saved_confirmation_pending
+            globals()["confirmation_answer"] = _saved_confirmation_answer
+            confirmation_answer_event.clear()
+        typed_command_event.clear()
+        globals()["latest_command"] = None
+        pending_commands.clear()
+        globals()["task_active"] = False
     finally:
         globals()["speak"] = _saved_voice["speak"]
         globals()["_play_ack"] = _saved_voice["_play_ack"]
@@ -14327,6 +14688,7 @@ def run_self_test() -> int:
         globals()["conversation_until"] = _saved_voice["conversation_until"]
         globals()["_active_command_norm"] = _saved_voice["active_norm"]
         globals()["_active_command_at"] = _saved_voice["active_at"]
+        typed_command_event.clear()
 
     # ---- personal answers and the profile ----
     _saved_profile = USER_PROFILE_PATH
@@ -15789,6 +16151,19 @@ def run_self_test() -> int:
     globals()["CONFIRM_EVERY_ACTION"] = _saved_confirm_every
     globals()["SKIP_CONFIRMATION"] = _saved_skip_confirmation
 
+    stop_task_log()
+    _final_log_file = globals()["_log_file"]
+    if _final_log_file is not None:
+        try:
+            _final_log_file.close()
+        except Exception:
+            pass
+        globals()["_log_file"] = None
+    globals()["LOG_DIR"] = _saved_log_dir
+    globals()["TASK_LOG_DIR"] = _saved_task_log_dir
+    import shutil as _shutil_logs
+    _shutil_logs.rmtree(_selftest_log_root, ignore_errors=True)
+
     print("=" * 46)
     if failures:
         print(f"{len(failures)} check(s) failed: {failures}")
@@ -15912,6 +16287,7 @@ def run_doctor() -> int:
             answer = ""
             used_model = ""
             last_vision_error = None
+            _vision_started = time.time()
             for candidate in _vision_model_candidates():
                 try:
                     answer = _generate_groq_vision(
@@ -15922,9 +16298,14 @@ def run_doctor() -> int:
                 except Exception as error:
                     last_vision_error = error
                     continue
+            _vision_elapsed = time.time() - _vision_started
             if answer:
                 record("live cloud vision", True,
                        f"{used_model} answered: {answer[:60]}")
+                record("vision latency", _vision_elapsed < 20.0,
+                       f"{_vision_elapsed:.1f}s for a 320x200 probe "
+                       f"(budget {VISION_TIMEOUT_SECONDS:.0f}s, "
+                       f"{VISION_RETRY_COUNT} retry)")
             elif last_vision_error is not None:
                 raise last_vision_error
             else:
@@ -16347,14 +16728,38 @@ def _report_unhealthy_listener(health=None) -> None:
         pass
 
 
+def _drop_stale_voice_commands(reason) -> None:
+    """
+    Discard commands that were queued while the microphone was dying.
+
+    Executing them after the failure would run something the user may not
+    still intend, and the agent could not ask for confirmation. Typed commands
+    arriving after this point are new and explicit, so they are kept.
+    """
+    global latest_command
+
+    with command_lock:
+        dropped = list(pending_commands)
+        pending_commands.clear()
+        if latest_command:
+            dropped.append(latest_command)
+            latest_command = None
+        command_event.clear()
+    if dropped:
+        log_event("VOICE",
+                  f"Dropped {len(dropped)} queued voice command(s) because "
+                  f"{reason}.")
+
+
 def wait_while_listener_unhealthy(should_stop=None, sleep=None, report=None,
                                   interval: float = 0.5):
     """
     Keep the command loop alive without pretending the microphone works.
 
     The command event is deliberately not consumed: a queued utterance must
-    not execute just because the listener died. Only shutdown ends this wait;
-    a restart rebuilds the listener. Returns the latest health snapshot.
+    not execute just because the listener died. This wait also ends when a
+    typed command arrives, because keyboard input does not need the
+    microphone. Returns the latest health snapshot.
     """
     should_stop = should_stop or shutdown_event.is_set
     sleep = sleep or (lambda seconds: shutdown_event.wait(seconds))
@@ -16364,6 +16769,8 @@ def wait_while_listener_unhealthy(should_stop=None, sleep=None, report=None,
         return health
     report(health)
     while not should_stop() and listener_is_unhealthy():
+        if typed_command_event.is_set():
+            break
         sleep(max(0.05, float(interval)))
     return listener_health_snapshot()
 
@@ -16441,18 +16848,36 @@ def main() -> int:
     )
     listener_thread.start()
 
+    # Typed input is the fallback when the microphone is gone. pythonw has no
+    # stdin, so this is skipped there rather than crashing.
+    if STDIN_ENABLED:
+        stdin_thread = threading.Thread(target=stdin_listener, daemon=True)
+        stdin_thread.start()
+        print("Keyboard input: type a command and press Enter.")
+
     # Real system-wide hotkeys, independent of the microphone.
     start_global_hotkeys()
 
+    unhealthy_queue_cleared = False
     while not shutdown_event.is_set():
         if listener_is_unhealthy():
             # A dead listener must not leave a healthy-looking prompt behind.
-            # Keep the process alive for hotkeys, but never read or execute a
-            # command while there is no microphone.
+            # Keep the process alive for hotkeys and typed input, but never
+            # execute commands that were queued before the microphone died.
+            if not unhealthy_queue_cleared:
+                _drop_stale_voice_commands("the microphone is unavailable")
+                unhealthy_queue_cleared = True
             wait_while_listener_unhealthy()
-            continue
-
-        command = get_latest_command()
+            if shutdown_event.is_set():
+                break
+            typed_command_event.clear()
+            # Non-blocking: the typed line may have been a confirmation
+            # answer or conversation, in which case there is no task to take
+            # and the loop must go back to waiting instead of hanging.
+            command = get_latest_command(timeout=0.0)
+        else:
+            unhealthy_queue_cleared = False
+            command = get_latest_command()
 
         if shutdown_event.is_set():
             break
