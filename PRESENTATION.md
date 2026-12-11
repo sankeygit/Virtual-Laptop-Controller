@@ -69,8 +69,9 @@ VOICE → PLANNER → SCREEN OBSERVER → VISION DECISION
 ## What It Can Do
 
 - **Voice-first:** on-device wake word ("hey jarvis"), queued commands, spoken answers
+- **Typed fallback:** if the microphone dies, type a command in the console — it still runs
 - **Hotkeys:** `F7` mute · `F8` stop · `F9` wake · `Ctrl+F8` shut down
-- **Fast paths that skip the model:** 33 known apps open in ~0.1 s; 10 questions
+- **Fast paths that skip the model:** 75 known apps open in ~0.1 s; 10 questions
   (time, battery, windows, clipboard…) answered in milliseconds
 - **Direct actions from the planner:** "open chrome and play music" → 4 direct steps + 1 visual
 - **Optional UI Automation:** six `UIA_*` actions target controls by name, not by pixel
@@ -86,6 +87,8 @@ VOICE → PLANNER → SCREEN OBSERVER → VISION DECISION
 - **No unrestricted shell.** `RUN_COMMAND` does not exist; terminal input is confirmed
 - **Password fields refused** for `TYPE` / `PASTE`, re-checked just before typing
 - **You choose what leaves the machine:** `cloud` vision or `local` — screenshots never move
+- **Speech privacy by default:** Whisper only; the unencrypted Google fallback is opt-in
+- **Deletion is recoverable:** files go to the Recycle Bin unless you opt out
 
 ---
 

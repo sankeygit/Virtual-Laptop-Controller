@@ -28,7 +28,7 @@ proceeds.
 
 - Windows 11
 - Python 3.12 (tested on 3.12.10, 64-bit)
-- Microphone, if you want voice commands
+- Microphone, if you want voice commands (typed commands work without one)
 
 A GPU is optional. It is only needed for the local vision fallback, which is
 loaded in 4-bit via `bitsandbytes`. With the default cloud vision backend no
@@ -36,24 +36,47 @@ local model is loaded at all, which also makes startup about 22 seconds faster.
 
 ## Install
 
+The core install is small: it can plan, see and speak through Groq without any
+local model, GPU or multi-gigabyte download.
+
 ```powershell
 pip install -r requirements.txt
 ```
 
-Two optional pieces, both of which `--check` will tell you about. Neither is
-required and nothing breaks without them.
+Or run the installer, which creates `.venv`, installs the core, offers the
+extras, stores the key and runs `--check`:
 
 ```powershell
-pip install webrtcvad-wheels      # Google GMM voice activity detector
-pip install "openwakeword==0.6.0" "onnxruntime==1.31.0"   # on-device "hey jarvis"
-pip install "uiautomation==2.0.29" "comtypes==1.4.17"     # control-level UIA actions
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Local
 ```
+
+| Extra file | What it adds | Install with |
+|---|---|---|
+| `requirements-local.txt` | Local Qwen3-VL fallback (`torch`, `transformers`, `bitsandbytes`) | `pip install -r requirements-local.txt` |
+| `requirements-uia.txt` | Six control-level `UIA_*` actions | `pip install -r requirements-uia.txt` |
+| `requirements-wake.txt` | On-device "hey jarvis" wake word | `pip install -r requirements-wake.txt` |
+
+None of the extras is required. Nothing breaks without them. `--check` reports
+what is present and what is missing.
 
 The UIA pair is optional. Without it the six `UIA_*` actions are not registered,
 no COM worker starts, and the rest of the agent is unchanged. `--check` reports
 whether the lane is available.
 
-### 1. Download the local vision model (optional)
+### 1. Configure with `.env`
+
+Copy the template and fill in the key you need:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+`.env` is read automatically before any configuration value. Real environment
+variables always win over `.env`, so a shell export still overrides the file.
+`QWEN_AGENT_ENV_FILE` points at a different file. `.env` is git-ignored; the
+template is committed.
+
+### 2. Download the local vision model (optional)
 
 Only needed as a fallback for when the cloud vision call fails, or if you set
 `QWEN_AGENT_VISION=local`. The agent expects **Qwen3-VL-2B-Instruct** in your
@@ -67,11 +90,13 @@ The resolved path is printed by the environment check:
 python agent_step28.py --check
 ```
 
-If you keep the snapshot somewhere else, set `QWEN_AGENT_MODEL` to its folder.
+The snapshot is found in the Hugging Face cache automatically; `--check` also
+prints whether the path came from the cache or from an explicit override. If you
+keep the snapshot somewhere else, set `QWEN_AGENT_MODEL` to its folder.
 
-### 2. Set the cloud credential
+### 3. Set the cloud credential
 
-Everything cloud runs on **one key**:
+Everything cloud runs on **one key**, in `.env` or the environment:
 
 ```powershell
 $env:GROQ_API_KEY = "gsk_..."
@@ -94,8 +119,9 @@ The key is never printed or written to a log — all output passes through a
 redactor that strips anything key-shaped.
 
 Without it the agent still starts: it falls back to the local Qwen3-VL model for
-vision, a built-in rule-based planner, and `recognize_google()` for speech, and
-prints a warning naming exactly what was lost.
+vision and a built-in rule-based planner. Speech falls back to Whisper only if a
+key is present; without a key the agent prints a warning naming exactly what was
+lost and keeps running (typed commands still work).
 
 ## Run
 
@@ -103,6 +129,24 @@ prints a warning naming exactly what was lost.
 python agent_step28.py            # start the agent (voice loop)
 python agent_step28.py --check    # environment diagnostic, no voice loop
 python agent_step28.py --selftest # offline self test
+```
+
+After `pip install -e .` the same commands are available as `qwen-agent`,
+`qwen-agent --check` and `qwen-agent --selftest`.
+
+Four launchers are included:
+
+| Launcher | What it does |
+|---|---|
+| `run-agent.bat` | Starts the agent in a console, using `.venv` when present. |
+| `run-agent-silent.vbs` | Starts it with no console window (`pythonw`). |
+| `install.ps1` | Creates `.venv`, installs dependencies, writes `.env`, runs `--check`. |
+| `start-at-login.ps1` | Adds a Startup shortcut to the silent launcher; `-Remove` deletes it. |
+
+```powershell
+.\run-agent.bat
+wscript .\run-agent-silent.vbs
+powershell -ExecutionPolicy Bypass -File .\start-at-login.ps1
 ```
 
 `--check` is the one to run first. It answers, in a single command: is the
@@ -115,6 +159,12 @@ plan parser, the verifier, loop detection, the timeouts, the log sinks, the
 direct fast path and the instant answers. It touches no UI and is the fastest
 way to confirm a change did not break anything. Run it after every change.
 
+**Typed commands.** The agent reads commands from the console as well as the
+microphone. Type a line and press Enter. Typing is an explicit action, so it
+wakes a sleeping agent, works when the microphone is dead, and is never dropped
+as stale audio. Set `QWEN_AGENT_STDIN=0` to disable it. Under `pythonw` /
+`run-agent-silent.vbs` there is no console, so this lane is absent by design.
+
 ## Speed: what does not need a model
 
 Two paths deliberately bypass the planner, the vision model and the screen
@@ -124,7 +174,7 @@ and asking a model is both slower and less reliable.
 **`agent_apps.py` — the direct app fast path.** "Open calculator" used to cost a
 planner call, a vision call to decide `OPEN_APP`, and a vision call to confirm a
 calculator icon appeared: roughly 7-12 seconds wrapped around a launch that
-takes 50 ms. It now resolves the name against a registry of 33 applications and
+takes 50 ms. It now resolves the name against a registry of 75 applications and
 confirms the result by asking Windows for a window titled `Calculator`, which
 takes milliseconds and cannot be fooled by a similar-looking icon.
 
@@ -233,9 +283,10 @@ be told apart from a gate set too high or a device that delivered nothing.
 failure, not as silence. The listener reopens the device with capped backoff.
 If every retry fails, it publishes `UNHEALTHY`, prints a clear
 `VOICE INPUT IS UNAVAILABLE` message and says so aloud; the agent keeps running
-for hotkeys and shutdown, but it stops claiming to listen and will not execute
-commands that were queued before the failure. A recovered stream returns the
-state to `LISTENING` automatically.
+for hotkeys, typed input and shutdown, but it stops claiming to listen and will
+not execute commands that were queued before the failure. Typing a command in
+the console is still accepted, because it does not depend on the microphone.
+A recovered stream returns the state to `LISTENING` automatically.
 
 **Global hotkeys.** These work whether or not the agent is awake, and are
 registered through the Win32 `RegisterHotKey` API — no pip package, no
@@ -257,7 +308,8 @@ audio is captured, so no other route can bypass it.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GROQ_API_KEY` | — | The one cloud key: planning, vision and speech. Set `QWEN_AGENT_VISION=local` to keep screenshots on this machine. Without the key everything falls back to local. |
+| `GROQ_API_KEY` | — | The one cloud key: planning, vision and speech. Put it in `.env` or the environment. Set `QWEN_AGENT_VISION=local` to keep screenshots on this machine. Without the key everything falls back to local, and speech is unavailable. |
+| `QWEN_AGENT_ENV_FILE` | `.env` | Path to the configuration file read at startup. Real environment variables always override it. |
 | `QWEN_AGENT_TTS` | `on` | `on` lets the agent speak its answers through Windows SAPI. Offline, no key. Set `0` for silent operation. |
 | `QWEN_AGENT_TTS_RATE` | `175` | Speech rate, in the SAPI scale. |
 | `QWEN_AGENT_TTS_VOLUME` | `100` | Speech volume, 0-100. |
@@ -323,7 +375,9 @@ engine here, but it is never what decides silence.
 | `QWEN_AGENT_CONFIRM_TIMEOUT` | `15` | Seconds a spoken confirmation waits before **cancelling**. Silence means no. The clock starts after the prompt finishes, so a long prompt does not consume the answer window. |
 | `QWEN_AGENT_CONFIRM_PROMPT_WAIT` | `30` | Maximum seconds to wait for the spoken prompt to finish before starting the answer clock. Bounded so a stalled TTS device cannot hang the confirmation. |
 | `QWEN_AGENT_VISION` | `cloud` | `cloud` sends screenshots to Groq; `local` uses the bundled Qwen3-VL-2B. See the privacy note below. |
-| `QWEN_AGENT_VISION_MODEL` | `qwen/qwen3.8-27b` | Vision model. `meta-llama/llama-4-scout-17b-16e-instruct` was retired 2026-07-17. |
+| `QWEN_AGENT_VISION_MODEL` | `qwen/qwen3.8-27b` | Vision model. The fallback chain is tried when a name is retired or unavailable. |
+| `QWEN_AGENT_VISION_TIMEOUT` | `60` | Seconds allowed for one cloud vision call. |
+| `QWEN_AGENT_VISION_RETRY` | `1` | After a vision timeout, retry once at a smaller image before using the local fallback. Set `0` to skip the retry. |
 | `QWEN_AGENT_PLANNER_MODEL` | `qwen/qwen3.8-27b` | Planner model. Uses no reasoning tokens, so it answers in ~0.2s. |
 | `QWEN_AGENT_WHISPER_MODEL` | `whisper-large-v3` | Speech model. `whisper-large-v3-turbo` is faster and cheaper but less accurate. |
 | `QWEN_AGENT_MODEL` | this machine's HF cache | Folder holding the Qwen3-VL snapshot. |
@@ -333,6 +387,14 @@ engine here, but it is never what decides silence.
 | `QWEN_AGENT_MAX_RECOVERY` | `3` | Recovery attempts after a failed step. |
 | `QWEN_AGENT_TASK_TIMEOUT` | `600` | Wall-clock seconds for one whole task. |
 | `QWEN_AGENT_LOG_LEVEL` | `info` | Set `debug` for per-step detail. |
+| `QWEN_AGENT_LOG_DIR` | `logs` | Where the daily log and task transcripts are written. |
+| `QWEN_AGENT_LOG_MAX_BYTES` | `5000000` | Rotate the daily log before a write would take it past this size. `0` disables rotation. |
+| `QWEN_AGENT_LOG_BACKUPS` | `5` | Rotated daily-log files kept (`.1` … `.N`). |
+| `QWEN_AGENT_TASK_LOG_KEEP_DAYS` | `14` | Delete task transcripts older than this. `0` disables age pruning. |
+| `QWEN_AGENT_TASK_LOG_KEEP_COUNT` | `200` | Keep at most this many task transcripts. `0` disables count pruning. |
+| `QWEN_AGENT_STDIN` | `1` | Read typed commands from the console as a fallback for a dead microphone. `0` disables it. |
+| `QWEN_AGENT_PERMANENT_DELETE` | `0` | **Unsafe override.** `DELETE_FILE` / `DELETE_PATH` move items to the Recycle Bin by default; set `1` to erase permanently. |
+| `QWEN_AGENT_GOOGLE_FALLBACK` | `0` | **Opt-in.** Allow the unofficial, unencrypted Google speech endpoint when Whisper fails. Off by default. |
 | `QWEN_AGENT_CONFIRM_ALL` | off | Ask before *every* action, not just sensitive ones. This includes the local fast paths (open/close/focus an app, open a URL, web search). |
 | `QWEN_AGENT_SKIP_CONFIRMATION` | off | **Unsafe testing override.** Disable all confirmation prompts, including sensitive actions and terminal/Run-dialog input. Takes precedence over `QWEN_AGENT_CONFIRM_ALL` if both are set. |
 
@@ -370,15 +432,13 @@ Audio is handled separately from pixels, and by default it is *not* local.
 | What | Where it goes |
 |---|---|
 | The recording of every utterance you speak | `https://api.groq.com/openai/v1/audio/transcriptions` (Whisper), sent on every command |
-| The recording, again, on fallback | `http://www.google.com/speech-api/v2/recognize` — **plain HTTP**, using a key hardcoded inside SpeechRecognition, on every Groq failure and every 429 |
+| The recording, again, on fallback — **only if you opt in** | `http://www.google.com/speech-api/v2/recognize` — **plain HTTP**, using a key hardcoded inside SpeechRecognition |
 | The Silero model, once | `https://github.com/snakers4/silero-vad` — fetched by `torch.hub` and executed with `trust_repo=True` |
 
-The second row is the one worth deciding about. It is not your key, not your
-quota, and not encrypted on the wire. It fires exactly when Groq is throttled,
-which is exactly when you are talking fastest. Setting
-`QWEN_AGENT_VAD_ENGINE=off` does not change this — it only turns off voice
-activity detection. Removing the Google fallback is a separate change; say the
-word and it is a small commit.
+The Google fallback is **off by default**. When Whisper fails, the agent reports
+that speech is unavailable rather than silently sending your audio to an
+unencrypted endpoint with someone else's key. Set `QWEN_AGENT_GOOGLE_FALLBACK=1`
+only if you accept that trade-off. `--check` states which mode is active.
 
 Voice activity detection itself is entirely local — no audio leaves the machine
 to decide whether you are speaking.
@@ -509,12 +569,37 @@ The agent drives your real desktop, so it is deliberately conservative:
 - The agent never auto-elevates. It runs at the permissions it was started with;
   Windows still controls any UAC prompt.
 
+## Known limitations
+
+- **Windows 11 and Python 3.12 only.** The Win32 layer, DPI handling, SAPI
+  speech and the launchers are Windows-specific.
+- **Cloud vision sends pixels.** That is the default because it is far more
+  accurate; use `QWEN_AGENT_VISION=local` to keep screenshots on the machine.
+- **Coordinates are estimates.** The model reads a downscaled screenshot; the
+  executor scales and offsets it to the real virtual desktop, but a very small
+  target on a very large multi-monitor span can still be missed. UIA actions
+  avoid this where an application exposes controls.
+- **Mixed-DPI multi-monitor is best-effort.** Windows reports the virtual
+  desktop in physical pixels once the process is per-monitor DPI aware; a
+  monitor with unusual scaling can still shift a click by a few pixels.
+- **UIA coverage varies.** Some apps expose few controls, and browser pages are
+  not driven through DOM/CDP. Missing controls fall back to vision.
+- **No general shell.** This is deliberate. Terminal and Run-dialog input is
+  confirmed, and there is no model-visible `RUN_COMMAND`.
+- **Speech needs a key** unless the Google fallback is explicitly enabled. The
+  local wake word is optional; without it, waking costs a transcription.
+
 ## Logs
 
 | File | Contents |
 |---|---|
 | `logs/agent_<timestamp>.log` | Session-wide events. |
 | `logs/tasks/<timestamp>_<goal>.log` | One full transcript per task. |
+
+Both live under `QWEN_AGENT_LOG_DIR`. The daily log rotates at
+`QWEN_AGENT_LOG_MAX_BYTES` and keeps `QWEN_AGENT_LOG_BACKUPS` older files; task
+transcripts are pruned after `QWEN_AGENT_TASK_LOG_KEEP_DAYS` days or
+`QWEN_AGENT_TASK_LOG_KEEP_COUNT` files. Neither can grow without bound.
 
 Secrets are redacted before anything is written. Dictated text payloads such as
 `type ...` and `paste ...` are replaced with a length marker in command logs,
@@ -534,12 +619,23 @@ logged, and a `TYPE` failure reports the action without quoting the text.
 | `agent_files.py` | File operations — list, glob and content search, newest/oldest, create, copy, move, delete. |
 | `agent_browser.py` | Browser control — detect browsers, open URL/search/private window, navigation and page shortcuts. |
 | `agent_hotkeys.py` | `GlobalHotkeys`, a thread-based `RegisterHotKey` wrapper. |
-| `agent_apps.py` | The direct app fast path: a registry of launchable applications, and window/process confirmation. Contributes no action of its own — it reuses `OPEN_APP`. |
+| `agent_vad.py` | Voice activity detection: the energy gate plus WebRTC and Silero when available, with vote/priority fusion. |
+| `agent_wakeword.py` | On-device openWakeWord lane, 16 kHz conversion, and graceful fallback to the text wake phrase. |
+| `agent_apps.py` | The direct app fast path: a registry of 75 launchable applications and window/process confirmation. Contributes no action of its own — it reuses `OPEN_APP`. |
 | `agent_assistant.py` | Instant answers answered from the machine, with no model call. |
 | `agent_speech.py` | Speech output via Windows SAPI: a background queue, barge-in, and the lock that stops the agent hearing itself. |
-| `backups/` | Pre-Phase-1 snapshot, kept as a reference. |
 
-Each of the four capability modules publishes its own actions when imported, so
-adding a capability does not mean editing the main file's action table. Every
-action — core or module — dispatches through one registry, so a rename cannot
-leave an action registered but unreachable.
+Packaging and delivery live alongside the code: `pyproject.toml` (package
+metadata and the `qwen-agent` entry point), `install.ps1`, `start-at-login.ps1`,
+`run-agent.bat`, `run-agent-silent.vbs`, `.env.example`, the split
+`requirements*.txt` files, the offline suite behind `--selftest`, and a Windows
+GitHub Actions workflow in `.github/workflows/ci.yml`.
+
+Each capability module publishes its own actions when imported, so adding a
+capability does not mean editing the main file's action table. Every action —
+core or module — dispatches through one registry, so a rename cannot leave an
+action registered but unreachable.
+
+## License
+
+MIT. See `LICENSE`.
