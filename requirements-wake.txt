@@ -1,0 +1,7 @@
+# Optional on-device wake word ("hey jarvis").
+#
+# Everything runs without these: the local lane simply does not start and the
+# text wake phrase keeps working. CPU onnxruntime is deliberate; the wake model
+# is about 1 MB and onnxruntime-gpu would add a second CUDA stack for no gain.
+openwakeword==0.6.0
+onnxruntime==1.31.0

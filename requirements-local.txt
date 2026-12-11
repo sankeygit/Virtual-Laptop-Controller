@@ -1,0 +1,18 @@
+# Optional local vision fallback: Qwen3-VL on this machine.
+#
+# Not needed for the default cloud mode. Install when you want the agent to
+# keep working during a Groq outage, or when QWEN_AGENT_VISION=local.
+#
+# The verified build is the CUDA 12.6 wheel (2.14.0+cu126); a plain ==2.14.0
+# resolves the default PyPI wheel instead.
+torch==2.14.0
+
+# Qwen3VLForConditionalGeneration. Needs a recent major version for Qwen3-VL.
+transformers==5.17.0
+
+# Finds the locally cached Qwen3-VL snapshot without a machine-specific path.
+huggingface-hub==1.31.0
+
+# 4-bit quantised loading of the vision model. Without it the model loads in
+# full precision and needs far more VRAM.
+bitsandbytes==0.50.2

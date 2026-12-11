@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-computer-agent"
+version = "1.0.0"
+description = "A Windows desktop agent driven by voice: Groq planning, Qwen vision and verified actions."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+authors = [{ name = "Shanky" }]
+keywords = ["windows", "desktop-automation", "voice", "qwen", "groq"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Win32 (MS Windows)",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows :: Windows 11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Desktop Environment",
+]
+
+dependencies = [
+  "pyautogui==0.9.54",
+  "SpeechRecognition==3.17.0",
+  "Pillow==12.3.0",
+  "groq==1.7.0",
+  "pywin32==312",
+  "numpy==2.5.3",
+  "pyaudio==0.2.14",
+]
+
+[project.optional-dependencies]
+local = [
+  "torch==2.14.0",
+  "transformers==5.17.0",
+  "huggingface-hub==1.31.0",
+  "bitsandbytes==0.50.2",
+]
+uia = ["uiautomation==2.0.29", "comtypes==1.4.17"]
+wake = ["openwakeword==0.6.0", "onnxruntime==1.31.0"]
+
+[project.scripts]
+qwen-agent = "agent_step28:cli"
+
+[tool.setuptools]
+py-modules = [
+  "agent_step28",
+  "agent_apps",
+  "agent_assistant",
+  "agent_browser",
+  "agent_evidence",
+  "agent_files",
+  "agent_hotkeys",
+  "agent_speech",
+  "agent_state",
+  "agent_uia",
+  "agent_vad",
+  "agent_wakeword",
+  "agent_windows",
+]

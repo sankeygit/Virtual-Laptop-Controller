@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-selftest:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-test.txt
+
+      - name: Compile every module
+        run: >
+          python -m py_compile
+          agent_step28.py
+          agent_apps.py
+          agent_assistant.py
+          agent_browser.py
+          agent_evidence.py
+          agent_files.py
+          agent_hotkeys.py
+          agent_speech.py
+          agent_state.py
+          agent_uia.py
+          agent_vad.py
+          agent_wakeword.py
+          agent_windows.py
+
+      - name: Run the deterministic self test
+        env:
+          QWEN_AGENT_STDIN: "0"
+          QWEN_AGENT_LOG_LEVEL: info
+        run: python agent_step28.py --selftest

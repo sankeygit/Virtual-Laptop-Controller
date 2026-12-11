@@ -1,0 +1,7 @@
+# Optional Windows UI Automation adapter.
+#
+# With these installed, the model can address controls by name or automation
+# id instead of guessing coordinates. Without them the six UIA actions are not
+# registered and the rest of the agent is unchanged.
+uiautomation==2.0.29
+comtypes==1.4.17

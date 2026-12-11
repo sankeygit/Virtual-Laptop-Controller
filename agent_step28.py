@@ -12,7 +12,7 @@ PHASE 1 implemented in this file
 --------------------------------
 * Explicit task state machine (IDLE/PLANNING/EXECUTING/VERIFYING/RECOVERING/
   WAITING/COMPLETED/FAILED/INTERRUPTED).
-* Explicit subgoal tracking driven by the Gemini plan.
+* Explicit subgoal tracking driven by the Groq planner's plan.
 * Mandatory verification after every screen-changing action.
 * Expected-result bookkeeping for every action.
 * Bounded retries with an explicit recovery attempt.
@@ -66,13 +66,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pyautogui
 import speech_recognition as sr
-import torch
 from PIL import Image, ImageChops, ImageGrab, ImageStat
-from transformers import (
-    AutoProcessor,
-    BitsAndBytesConfig,
-    Qwen3VLForConditionalGeneration
-)
+
+# torch, transformers and bitsandbytes are imported only when the local vision
+# model is actually needed. A cloud-only install would otherwise download and
+# import several GB of CUDA packages just to show the microphone prompt.
+_torch = None
+_AutoProcessor = None
+_BitsAndBytesConfig = None
+_Qwen3VLForConditionalGeneration = None
+_local_vision_import_error = ""
 
 pyautogui.FAILSAFE = True
 
@@ -102,6 +105,49 @@ def make_process_dpi_aware() -> None:
 
 
 make_process_dpi_aware()
+
+
+# ============================================================
+# 0. LOCAL CONFIGURATION (.env)
+# ============================================================
+# Everything used to be environment-only, which meant re-exporting the API key
+# in every new shell. A plain .env next to this file is read before the first
+# configuration value, and real environment variables always win.
+
+def parse_dotenv(text: str) -> Dict[str, str]:
+    """Parse the small KEY=VALUE subset a .env file needs."""
+    values: Dict[str, str] = {}
+    for raw_line in str(text).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def load_dotenv(path: Optional[str] = None) -> None:
+    """Load .env if present. Existing environment variables are never replaced."""
+    path = (path or os.environ.get("QWEN_AGENT_ENV_FILE")
+            or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            values = parse_dotenv(handle.read())
+    except OSError:
+        return
+    for key, value in values.items():
+        os.environ.setdefault(key, value)
+
+
+load_dotenv()
 
 
 # ============================================================
@@ -1304,6 +1350,35 @@ model = None
 _model_lock = threading.Lock()
 
 
+def ensure_local_vision_imports():
+    """Import the local vision stack on first use, with a useful error."""
+    global _torch, _AutoProcessor, _BitsAndBytesConfig
+    global _Qwen3VLForConditionalGeneration, _local_vision_import_error
+
+    if _torch is not None:
+        return
+    try:
+        import torch as torch_module
+        from transformers import (
+            AutoProcessor,
+            BitsAndBytesConfig,
+            Qwen3VLForConditionalGeneration,
+        )
+    except Exception as error:
+        _local_vision_import_error = redact(error)
+        raise RuntimeError(
+            "the local vision model needs torch, transformers and "
+            "bitsandbytes. Install them with: "
+            "pip install -r requirements-local.txt "
+            f"({_local_vision_import_error[:120]})") from error
+
+    _torch = torch_module
+    _AutoProcessor = AutoProcessor
+    _BitsAndBytesConfig = BitsAndBytesConfig
+    _Qwen3VLForConditionalGeneration = Qwen3VLForConditionalGeneration
+    _local_vision_import_error = ""
+
+
 def load_vision_model():
     """Load Qwen3-VL exactly once and reuse it for every task."""
     global processor, model
@@ -1312,21 +1387,22 @@ def load_vision_model():
         if model is not None:
             return
 
+        ensure_local_vision_imports()
         print("Loading Qwen...")
-        processor = AutoProcessor.from_pretrained(MODEL)
+        processor = _AutoProcessor.from_pretrained(MODEL)
 
-        quant_config = BitsAndBytesConfig(
+        quant_config = _BitsAndBytesConfig(
             load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_compute_dtype=_torch.float16,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
         )
 
-        model = Qwen3VLForConditionalGeneration.from_pretrained(
+        model = _Qwen3VLForConditionalGeneration.from_pretrained(
             MODEL,
             device_map="auto",
             quantization_config=quant_config,
-            torch_dtype=torch.float16,
+            torch_dtype=_torch.float16,
         )
 
         model.eval()
@@ -1354,7 +1430,7 @@ def _generate(messages, max_new_tokens):
         for key, value in inputs.items()
     }
 
-    with torch.no_grad():
+    with _torch.no_grad():
         output_ids = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -1381,11 +1457,11 @@ def _generate_local(image_blocks, prompt, max_new_tokens):
 
     try:
         return _generate(messages, max_new_tokens)
-    except torch.cuda.OutOfMemoryError:
+    except _torch.cuda.OutOfMemoryError:
         # 4 GB VRAM: shed the extra image and the cache, then retry once
         # with a single smaller image so a task never dies on VRAM.
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
         log_event("QWEN", "Out of VRAM. Retrying with one smaller image.")
         small = [image.resize(VERIFY_IMAGE_SIZE) for image in image_blocks[:1]]
         small_content = [{"type": "image", "image": image} for image in small]
@@ -4186,9 +4262,11 @@ def screen_progress_note(state: "TaskState", signature: str) -> str:
 def release_gpu_memory() -> None:
     """Return cached GPU memory. The 4 GB card is tight, so this is called
     after heavy work rather than leaving the allocator holding on to it."""
+    if _torch is None:
+        return
     try:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
     except Exception:
         pass
 
@@ -7287,7 +7365,7 @@ def success_headline(state) -> str:
     """
     The words a finished task is reported under. Pure, so it can be tested.
 
-    A task that ran without a plan from Gemini is never reported as a plain
+    A task that ran without a plan from the planner is never reported as a plain
     COMPLETED. The actions may well have been carried out -- the executor does
     not care where the plan came from -- but the result is unverified by
     construction, because there was no plan to verify each step against.
@@ -7300,7 +7378,7 @@ def success_headline(state) -> str:
 # Language that marks a plan step as asking the agent to LOOK rather than to
 # change something. Deliberately narrow: "Open Notepad" must never be
 # satisfied by reading a window list, while "Verify that Notepad is open" is an
-# observation. Both an instruction and an expected result count, because Gemini
+# observation. Both an instruction and an expected result count, because the planner
 # puts the wording in either.
 OBSERVATION_PHRASES = (
     "verify", "verified", "verifying",
@@ -8001,7 +8079,7 @@ class TaskEngine:
         apply_wait_honesty(result, action)
 
         # Stage 5b: a step that only asks to LOOK can be answered by
-        # looking. Gemini routinely ends a plan with something like "verify
+        # looking. The planner routinely ends a plan with something like "verify
         # that the Notepad window is visible", and until now no read-only
         # result could count as proof, so the engine had to answer a
         # question with an action. Observed cost of that: the plan's final
@@ -12246,6 +12324,32 @@ def run_self_test() -> int:
           not os.path.exists(_old_task))
     check("the self test writes to an isolated log root",
           _selftest_log_root in LOG_DIR)
+
+    # .env parsing is deliberately small, but it must handle comments, quotes,
+    # an export prefix and a value that itself contains '='.
+    _dotenv = parse_dotenv(
+        "# comment\n"
+        "PLAIN=value\n"
+        "export SPACED = \"quoted value\"\n"
+        "SINGLE='one two'\n"
+        "EQUALS=a=b=c\n"
+        "IGNORED\n")
+    check("parse_dotenv reads keys, quotes and export",
+          _dotenv == {"PLAIN": "value", "SPACED": "quoted value",
+                      "SINGLE": "one two", "EQUALS": "a=b=c"}, str(_dotenv))
+
+    _dotenv_path = os.path.join(_selftest_log_root, ".env.test")
+    with open(_dotenv_path, "w", encoding="utf-8") as _handle:
+        _handle.write("QWEN_AGENT_SELFTEST_DOTENV=from-file\n")
+    os.environ.pop("QWEN_AGENT_SELFTEST_DOTENV", None)
+    load_dotenv(_dotenv_path)
+    check("load_dotenv fills an unset variable",
+          os.environ.get("QWEN_AGENT_SELFTEST_DOTENV") == "from-file")
+    os.environ["QWEN_AGENT_SELFTEST_DOTENV"] = "from-shell"
+    load_dotenv(_dotenv_path)
+    check("load_dotenv never overrides a real environment variable",
+          os.environ.get("QWEN_AGENT_SELFTEST_DOTENV") == "from-shell")
+    os.environ.pop("QWEN_AGENT_SELFTEST_DOTENV", None)
 
     # 15. the environment check command is wired and self consistent
     import inspect as _inspect2
@@ -16532,11 +16636,17 @@ def run_doctor() -> int:
             else f"missing (source: {MODEL_SOURCE}); run "
                  "huggingface-cli download Qwen/Qwen3-VL-2B-Instruct "
                  "or set QWEN_AGENT_MODEL"))
-    try:
-        import bitsandbytes  # noqa: F401
-        record("bitsandbytes", True, "available for 4-bit loading")
-    except Exception as error:
-        record("bitsandbytes", False, str(error)[:80])
+    import importlib.util as _importlib_util
+    _missing_local = [name for name in ("torch", "transformers", "bitsandbytes")
+                      if _importlib_util.find_spec(name) is None]
+    record("local vision packages", not _missing_local,
+           ("torch, transformers and bitsandbytes are importable"
+            if not _missing_local
+            else "missing: " + ", ".join(_missing_local)
+                 + "; install with: pip install -r requirements-local.txt"))
+    if VISION_MODE == "local" and _missing_local:
+        record("local vision configuration", False,
+               "QWEN_AGENT_VISION=local requires the packages above")
 
     # --- hotkeys ---
     print()
@@ -16915,16 +17025,19 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-
-    if "--selftest" in sys.argv:
-        sys.exit(run_self_test())
-
-    if "--check" in sys.argv or "--doctor" in sys.argv:
-        sys.exit(run_doctor())
-
+def cli(argv=None) -> int:
+    """Entry point for `python agent_step28.py` and the qwen-agent script."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--selftest" in args:
+        return run_self_test()
+    if "--check" in args or "--doctor" in args:
+        return run_doctor()
     try:
-        sys.exit(main())
+        return main()
     except KeyboardInterrupt:
         print("\nAgent stopped by keyboard.")
-        sys.exit(0)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

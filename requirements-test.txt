@@ -1,0 +1,9 @@
+# Dependencies needed to run the deterministic self test in CI.
+#
+# No torch, transformers, bitsandbytes, UIA, wake word or microphone stack is
+# required: the suite stubs those subsystems. Keeping this list small keeps the
+# Windows runner fast and proves the cloud-only install still starts.
+pyautogui==0.9.54
+SpeechRecognition==3.17.0
+Pillow==12.3.0
+numpy==2.5.3
