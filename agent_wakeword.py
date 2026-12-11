@@ -478,12 +478,9 @@ class WakeListener:
             return 0.0
 
     def _run(self):
-        try:
-            import pyaudio
-        except Exception:
-            self._started = False
-            return
-
+        # PyAudio is needed only for real microphone capture. A frame provider
+        # (the test seam, or an externally-fed stream) must run without the
+        # microphone stack, so the import lives inside the capture branch.
         pa = None
         stream = None
         try:
@@ -491,6 +488,11 @@ class WakeListener:
                 1, int(self.sample_rate * self.frame_ms / 1000.0))
 
             if self._frame_provider is None:
+                try:
+                    import pyaudio
+                except Exception:
+                    self._started = False
+                    return
                 pa = pyaudio.PyAudio()
                 stream = pa.open(
                     format=pyaudio.paInt16,
@@ -500,9 +502,6 @@ class WakeListener:
                     frames_per_buffer=frames_per_buffer,
                     input_device_index=self.device_index,
                 )
-            else:
-                pa = None
-                stream = None
 
             while not self._stop.is_set():
                 if self.muted_ref():
