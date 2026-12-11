@@ -19,6 +19,11 @@ Pillow==12.3.0
 # Qwen3VLForConditionalGeneration. Needs a recent major version for Qwen3-VL.
 transformers==5.17.0
 
+# Finds the locally cached Qwen3-VL snapshot without a machine-specific path.
+# transformers depends on it, but it is listed explicitly because the model
+# resolver imports it directly.
+huggingface-hub==1.31.0
+
 # 4-bit quantised loading of the vision model. Optional but strongly
 # recommended: without it the model loads in full precision and needs far
 # more VRAM. run_doctor() reports whether this is available.
@@ -66,7 +71,7 @@ onnxruntime==1.31.0
 # it and --check says so.
 # webrtcvad-wheels==2.0.14.post1
 
-# Microphone access for the VAD-driven capture path. SpeechRecognition already
-# pulls it in; listed here so the optional capture engine is not a mystery when
-# it is missing.
-# pyaudio==0.2.14
+# Microphone access. SpeechRecognition does NOT install this for you: its only
+# required dependency is typing-extensions. Without PyAudio the agent still
+# starts, but it has no microphone and the voice loop cannot run.
+pyaudio==0.2.14

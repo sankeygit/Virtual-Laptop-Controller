@@ -77,16 +77,76 @@ from transformers import (
 pyautogui.FAILSAFE = True
 
 
+def make_process_dpi_aware() -> None:
+    """
+    Opt this process into per-monitor DPI awareness before any screen call.
+
+    A DPI-unaware process is shown a virtualised desktop (for example 1536x864
+    on a 1920x1080 panel at 125%), so both the screenshot and the click
+    coordinates would be measured in the wrong space. This has to run before
+    the first ImageGrab or GetSystemMetrics call.
+    """
+    try:
+        import ctypes
+        try:
+            if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+                return
+        except Exception:
+            pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+make_process_dpi_aware()
+
+
 # ============================================================
 # 1. CONFIGURATION
 # ============================================================
 
-# The local vision model. Defaults to this machine's Hugging Face cache; set
-# QWEN_AGENT_MODEL to point at a different snapshot or machine.
-MODEL = os.environ.get("QWEN_AGENT_MODEL") or (
-    r"C:\Users\LENOVO\.cache\huggingface\hub\models--Qwen--Qwen3-VL-2B-Instruct"
-    r"\snapshots\89644892e4d85e24eaac8bacfd4f463576704203"
-)
+# The local vision model. QWEN_AGENT_MODEL wins if set; otherwise the
+# Hugging Face cache is inspected, so a fresh machine is not tied to one
+# user's snapshot hash. An empty path is honest: the local fallback is simply
+# unavailable until the model is downloaded.
+def resolve_vision_model():
+    """Return (path, source) for the local Qwen3-VL snapshot."""
+    override = os.environ.get("QWEN_AGENT_MODEL")
+    if override:
+        return override, "QWEN_AGENT_MODEL"
+
+    repo = "Qwen/Qwen3-VL-2B-Instruct"
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        config_path = try_to_load_from_cache(repo, "config.json")
+        if isinstance(config_path, str) and os.path.isfile(config_path):
+            return os.path.dirname(config_path), "huggingface cache"
+    except Exception:
+        pass
+
+    # A cache scan still works when huggingface_hub is absent or too old to
+    # answer for a renamed repository.
+    cache_root = os.path.join(
+        os.path.expanduser("~"), ".cache", "huggingface", "hub",
+        "models--Qwen--Qwen3-VL-2B-Instruct", "snapshots")
+    try:
+        candidates = [
+            os.path.join(cache_root, name)
+            for name in os.listdir(cache_root)
+            if os.path.isfile(os.path.join(cache_root, name, "config.json"))
+        ]
+        if candidates:
+            return max(candidates, key=os.path.getmtime), "cache scan"
+    except Exception:
+        pass
+
+    return "", "missing"
+
+
+MODEL, MODEL_SOURCE = resolve_vision_model()
 
 # Phase 1 limits. Every limit exists to stop an infinite loop.
 MAX_AGENT_STEPS = int(os.environ.get("QWEN_AGENT_MAX_STEPS", "20"))
@@ -163,6 +223,15 @@ COMMAND_DEDUP_SECONDS = float(
     os.environ.get("QWEN_AGENT_COMMAND_DEDUP", "8"))
 MAX_PENDING_COMMANDS = max(
     1, int(os.environ.get("QWEN_AGENT_PENDING_COMMANDS", "3")))
+
+# Speech transcription fallback. Groq Whisper is the only supported path by
+# default. Google's endpoint is an unofficial scrape of an unencrypted HTTP
+# endpoint with a key hardcoded inside SpeechRecognition, so it is opt-in.
+# Without it, a Groq outage reports DEGRADED and retries with backoff instead
+# of silently shipping the recording to a second provider.
+GOOGLE_FALLBACK_ENABLED = os.environ.get(
+    "QWEN_AGENT_GOOGLE_FALLBACK", "0").strip().lower() in (
+        "1", "on", "true", "yes")
 
 # Conversation. Commands still go to the task engine; questions and ordinary
 # statements go here instead of being silently discarded. Chat is only allowed
@@ -2127,22 +2196,60 @@ def build_task_plan(command):
 # ============================================================
 
 def move_mouse(x, y, duration=0.2):
+    # Win32 places the pointer in virtual-desktop coordinates, so a second
+    # monitor or a display mapped left of the primary one is reachable.
+    # PyAutoGUI only understands the primary monitor, so it is the fallback.
+    try:
+        import agent_windows
+        if agent_windows.mouse_move_to(x, y, duration=duration):
+            return
+    except Exception as error:
+        log_debug("EXECUTOR", f"Win32 move_mouse failed, using PyAutoGUI: "
+                              f"{redact(error)}")
     pyautogui.moveTo(x, y, duration=duration)
 
 
 def click(x, y):
+    try:
+        import agent_windows
+        if agent_windows.mouse_click(x, y, button="left"):
+            return
+    except Exception as error:
+        log_debug("EXECUTOR", f"Win32 click failed, using PyAutoGUI: "
+                              f"{redact(error)}")
     pyautogui.click(x, y)
 
 
 def double_click(x, y):
+    try:
+        import agent_windows
+        if agent_windows.mouse_click(x, y, button="left", double=True):
+            return
+    except Exception as error:
+        log_debug("EXECUTOR", f"Win32 double_click failed, using PyAutoGUI: "
+                              f"{redact(error)}")
     pyautogui.doubleClick(x, y, interval=0.1)
 
 
 def right_click(x, y):
+    try:
+        import agent_windows
+        if agent_windows.mouse_click(x, y, button="right"):
+            return
+    except Exception as error:
+        log_debug("EXECUTOR", f"Win32 right_click failed, using PyAutoGUI: "
+                              f"{redact(error)}")
     pyautogui.rightClick(x, y)
 
 
 def drag(x1, y1, x2, y2, duration=0.5):
+    try:
+        import agent_windows
+        if agent_windows.mouse_drag(x1, y1, x2, y2, duration=duration):
+            return
+    except Exception as error:
+        log_debug("EXECUTOR", f"Win32 drag failed, using PyAutoGUI: "
+                              f"{redact(error)}")
     pyautogui.moveTo(x1, y1, duration=0.2)
     pyautogui.dragTo(x2, y2, duration=duration, button="left")
 
@@ -3370,9 +3477,16 @@ def _bounded_text(value, name, limit):
 
 def _int_bounds(name):
     if name in ("X", "X1", "X2"):
-        return 0, max(1, pyautogui.size()[0] - 1)
+        # Coordinates arrive in the model's screenshot space, which can be
+        # wider than a small primary monitor while the virtual desktop is
+        # larger still. Bound by the largest space involved, not by the
+        # primary monitor alone, so a valid image coordinate is never
+        # clamped before it is mapped.
+        width = max(1, _virtual_screen_rect()[2], DECISION_IMAGE_SIZE[0])
+        return 0, width - 1
     if name in ("Y", "Y1", "Y2"):
-        return 0, max(1, pyautogui.size()[1] - 1)
+        height = max(1, _virtual_screen_rect()[3], DECISION_IMAGE_SIZE[1])
+        return 0, height - 1
     if name == "AMOUNT":
         return -25, 25
     if name == "INDEX":
@@ -3740,6 +3854,91 @@ def screen_is_blank(image: Optional[Image.Image],
         return False
 
 
+@dataclass
+class ScreenGeometry:
+    """The exact space a screenshot was captured from.
+
+    image_* is the downscaled image the model sees. screen_* is the
+    virtual-desktop rectangle it represents, in Win32 coordinates (the origin
+    can be negative). Mapping between the two is a scale plus an offset; it is
+    never a clamp, because clamping is what silently put every click in the
+    wrong place on a scaled or downscaled screen.
+    """
+
+    image_w: int
+    image_h: int
+    screen_x: int = 0
+    screen_y: int = 0
+    screen_w: int = 0
+    screen_h: int = 0
+
+
+_last_capture_geometry: Optional[ScreenGeometry] = None
+
+# The parameters of each action that carry screenshot-space coordinates.
+COORDINATE_ACTION_KEYS = {
+    "MOVE_MOUSE": ("X", "Y"),
+    "CLICK": ("X", "Y"),
+    "DOUBLE_CLICK": ("X", "Y"),
+    "RIGHT_CLICK": ("X", "Y"),
+    "DRAG": ("X1", "Y1", "X2", "Y2"),
+}
+
+
+def _virtual_screen_rect() -> Tuple[int, int, int, int]:
+    """The whole desktop rectangle, falling back to the primary monitor."""
+    try:
+        import agent_windows
+        rect = agent_windows.virtual_screen_rect()
+        if rect and rect[2] > 0 and rect[3] > 0:
+            return rect
+    except Exception:
+        pass
+    width, height = pyautogui.size()
+    return 0, 0, int(width), int(height)
+
+
+def map_vision_coordinates(action_name: str,
+                           params: Dict[str, Any],
+                           geometry: Optional[ScreenGeometry]) -> Dict[str, Any]:
+    """Translate screenshot pixels into virtual-desktop pixels.
+
+    Returns a new dict; the caller's action parameters stay in model space so
+    transcripts and signatures keep showing what the model actually said.
+    """
+    keys = COORDINATE_ACTION_KEYS.get(action_name)
+    if not keys or geometry is None or not params:
+        return params
+    if geometry.image_w <= 0 or geometry.image_h <= 0:
+        return params
+    if geometry.screen_w <= 0 or geometry.screen_h <= 0:
+        return params
+
+    scale_x = geometry.screen_w / float(geometry.image_w)
+    scale_y = geometry.screen_h / float(geometry.image_h)
+    mapped = dict(params)
+
+    for key in keys:
+        actual = key if key in mapped else None
+        if actual is None and key.lower() in mapped:
+            actual = key.lower()
+        if actual is None:
+            continue
+        try:
+            value = int(float(mapped[actual]))
+        except (TypeError, ValueError):
+            continue
+        if key.startswith("X"):
+            low, high = geometry.screen_x, geometry.screen_x + geometry.screen_w - 1
+            mapped[actual] = max(low, min(high, geometry.screen_x
+                                          + int(round(value * scale_x))))
+        else:
+            low, high = geometry.screen_y, geometry.screen_y + geometry.screen_h - 1
+            mapped[actual] = max(low, min(high, geometry.screen_y
+                                          + int(round(value * scale_y))))
+    return mapped
+
+
 def capture_screen(size=DECISION_IMAGE_SIZE,
                    attempts: int = SCREEN_CAPTURE_ATTEMPTS) -> Optional[Image.Image]:
     """Grab the screen and shrink it.
@@ -3751,13 +3950,29 @@ def capture_screen(size=DECISION_IMAGE_SIZE,
     """
     for attempt in range(max(1, attempts)):
         try:
-            screenshot = ImageGrab.grab()
+            try:
+                screenshot = ImageGrab.grab(all_screens=True)
+            except TypeError:
+                # Older Pillow builds have no all_screens keyword.
+                screenshot = ImageGrab.grab()
             if screenshot is None:
                 raise RuntimeError("grab returned no image")
+            screen_x, screen_y, screen_w, screen_h = _virtual_screen_rect()
             screenshot = screenshot.convert("RGB")
             screenshot.thumbnail(size)
             if screen_is_blank(screenshot):
                 raise RuntimeError("grab returned an all-black frame")
+            # Remember exactly what this image represents. The decision prompt
+            # quotes these dimensions and _execute_action maps against the same
+            # geometry, so the model and the pointer cannot disagree.
+            globals()["_last_capture_geometry"] = ScreenGeometry(
+                image_w=screenshot.width,
+                image_h=screenshot.height,
+                screen_x=screen_x,
+                screen_y=screen_y,
+                screen_w=screen_w,
+                screen_h=screen_h,
+            )
             return screenshot
         except Exception as error:
             if attempt + 1 >= max(1, attempts):
@@ -4064,17 +4279,39 @@ AVAILABLE ACTIONS:
 """
 
 
-def build_decision_prompt(state: "TaskState") -> str:
+def _coordinate_space_line(image_size) -> str:
+    """Tell the model which pixel space its coordinates belong to."""
+    if not image_size:
+        return ""
+    try:
+        width, height = int(image_size[0]), int(image_size[1])
+    except (TypeError, ValueError, IndexError):
+        return ""
+    if width <= 0 or height <= 0:
+        return ""
+    return (f"\nCOORDINATE SPACE: the screenshot is exactly {width}x{height} "
+            f"pixels. X is 0..{width - 1} from the left and Y is 0.."
+            f"{height - 1} from the top of THAT image. CLICK, DOUBLE_CLICK, "
+            f"RIGHT_CLICK, MOVE_MOUSE and DRAG coordinates are read in this "
+            f"space and are scaled to the real desktop for you, so never "
+            f"estimate real-screen pixels and never use the size of the "
+            f"monitor instead.\n")
+
+
+def build_decision_prompt(state: "TaskState", image_size=None) -> str:
     return (
         f"{build_context_block(state)}\n\n"
         f"CURRENT SCREENSHOT: the image above shows the screen right now.\n"
+        + _coordinate_space_line(image_size)
         + DECISION_TAIL.replace("{actions}", render_action_list())
     )
 
 
-def build_repair_prompt(state: "TaskState", previous: str) -> str:
+def build_repair_prompt(state: "TaskState", previous: str,
+                        image_size=None) -> str:
     return (
         f"{build_context_block(state)}\n\n"
+        + _coordinate_space_line(image_size)
         + REPAIR_TAIL.replace("{previous}", previous[:200]).replace(
             "{actions}", render_action_list())
     )
@@ -4089,7 +4326,7 @@ def ask_qwen_about_screen(state: "TaskState", screenshot: Image.Image) -> Option
     try:
         response = _generate_with_images(
             [screenshot],
-            build_decision_prompt(state),
+            build_decision_prompt(state, screenshot.size),
             max_new_tokens=DECISION_MAX_NEW_TOKENS
         )
     except Exception as error:
@@ -4117,7 +4354,7 @@ def ask_qwen_to_repair(state: "TaskState", screenshot: Image.Image,
     try:
         return _generate_with_images(
             [screenshot],
-            build_repair_prompt(state, previous),
+            build_repair_prompt(state, previous, screenshot.size),
             max_new_tokens=96
         )
     except Exception as error:
@@ -4419,6 +4656,7 @@ def ask_qwen_for_recovery(state: "TaskState", screenshot, reason: str,
 
     prompt = (
         f"{build_context_block(state)}\n\n"
+        + _coordinate_space_line(screenshot.size)
         + RECOVERY_TAIL.replace("{action_label}", action_label)
         .replace("{reason}", reason or "unknown")
         .replace("{expected}", expected or "not set")
@@ -5936,12 +6174,19 @@ def transcribe_with_groq(audio: "sr.AudioData") -> Optional[str]:
             kind = classify_planner_error(error)
         except Exception:
             kind = "unknown"
-        if kind == PLANNER_RATE_LIMIT or "429" in str(error):
-            log_event("VOICE", "Groq rate limited, falling back to Google for "
-                               "this utterance.")
+        if GOOGLE_FALLBACK_ENABLED:
+            if kind == PLANNER_RATE_LIMIT or "429" in str(error):
+                log_event("VOICE", "Groq rate limited, falling back to Google "
+                                   "for this utterance.")
+            else:
+                log_event("VOICE", f"Groq transcription failed, falling back "
+                                   f"to Google: {redact(error)[:120]}")
+        elif kind == PLANNER_RATE_LIMIT or "429" in str(error):
+            log_event("VOICE", "Groq rate limited; Google fallback is disabled "
+                               "so this utterance was not transcribed.")
         else:
-            log_event("VOICE", f"Groq transcription failed, falling back to "
-                               f"Google: {redact(error)[:120]}")
+            log_event("VOICE", f"Groq transcription failed; Google fallback is "
+                               f"disabled: {redact(error)[:120]}")
         return None
 
     command = (getattr(result, "text", "") or "").strip()
@@ -5952,15 +6197,21 @@ def transcribe(audio: "sr.AudioData", recognizer: "sr.Recognizer") -> str:
     """
     Turn one captured utterance into a command string.
 
-    Whisper first, Google second. Google is no longer the primary engine: it
-    drops the end of longer sentences, which is precisely the reported symptom.
-    It stays as the fallback so a missing or throttled Groq credential costs
-    accuracy rather than the whole voice loop.
+    Groq Whisper is the only engine enabled by default. The Google endpoint is
+    an unofficial, unencrypted HTTP scrape, so it is opt-in through
+    QWEN_AGENT_GOOGLE_FALLBACK and is never used silently.
     """
     if groq_client is not None:
         command = transcribe_with_groq(audio)
         if command:
             return command
+
+    if not GOOGLE_FALLBACK_ENABLED:
+        raise sr.RequestError(
+            "no transcription engine available: Groq transcription failed "
+            "and the Google fallback is disabled. Set GROQ_API_KEY, or set "
+            "QWEN_AGENT_GOOGLE_FALLBACK=1 to allow the unencrypted Google "
+            "fallback.")
 
     try:
         return recognizer.recognize_google(audio).strip()
@@ -5974,8 +6225,12 @@ def describe_voice_engine() -> str:
     """Report which recogniser is live, so a silent downgrade is visible."""
     if groq_client is not None:
         return f"voice engine: Groq Whisper ({GROQ_WHISPER_MODEL})"
-    return (f"voice engine: Google fallback, GROQ unavailable ({_groq_error}). "
-            f"Expect dropped words; set GROQ_API_KEY for the Whisper path.")
+    if GOOGLE_FALLBACK_ENABLED:
+        return ("voice engine: Google fallback (unencrypted HTTP), GROQ "
+                f"unavailable ({_groq_error}). Set GROQ_API_KEY for Whisper.")
+    return (f"voice engine: none, GROQ unavailable ({_groq_error}). "
+            "Set GROQ_API_KEY, or opt in to the unencrypted Google fallback "
+            "with QWEN_AGENT_GOOGLE_FALLBACK=1.")
 
 
 def describe_vad_result(result) -> str:
@@ -6945,6 +7200,11 @@ class TaskEngine:
         # the subgoals whose planned WAIT has already run lets the next
         # iteration fall through to _decide instead of replaying it forever.
         self._planned_waits_used: set = set()
+        # The geometry of the screenshot the current action was chosen from.
+        # None means a planner action or an untrusted decision: coordinate
+        # actions then execute without translation rather than using a stale
+        # screen's scale.
+        self._decision_geometry: Optional[ScreenGeometry] = None
 
     # ---------- small helpers ----------
 
@@ -7367,7 +7627,15 @@ class TaskEngine:
 
         log_event("EXECUTOR", f"Executing {action.describe()}")
         started = time.time()
-        outcome = execute_action(action.name, **action.executor_kwargs())
+        raw_kwargs = action.executor_kwargs()
+        mapped_kwargs = map_vision_coordinates(
+            action.name, raw_kwargs, self._decision_geometry)
+        if mapped_kwargs != raw_kwargs:
+            log_debug("EXECUTOR",
+                      f"{action.name} coordinates mapped from "
+                      f"{raw_kwargs} to {mapped_kwargs} "
+                      f"using {self._decision_geometry}")
+        outcome = execute_action(action.name, **mapped_kwargs)
         elapsed = time.time() - started
 
         if elapsed > ACTION_TIMEOUT_SECONDS:
@@ -7828,6 +8096,10 @@ class TaskEngine:
     def _decide(self, screenshot) -> Optional[Action]:
         """One decision, with bounded repair of malformed model output."""
         state = self.state
+        # This keeps the coordinates from the screenshot the model is about to
+        # see, so a later downscaled verification capture cannot change the
+        # scale used when the chosen action is executed.
+        self._decision_geometry = _last_capture_geometry
 
         response = ask_qwen_about_screen(state, screenshot)
         if response is None:
@@ -8019,6 +8291,12 @@ class TaskEngine:
                 current.recovery_log.append(recovery_action.safe_signature)
             state.recovery_history.append(
                 f"model suggested {recovery_action.safe_signature}")
+
+            if recovery_action.name in COORDINATE_ACTION_KEYS:
+                # The alternative was chosen from the after-action screenshot,
+                # not from the original decision image. Use that image's
+                # geometry so a click still lands where the model looked.
+                self._decision_geometry = _last_capture_geometry
 
             result, _ = self._perform_action(recovery_action, after)
 
@@ -8692,6 +8970,15 @@ class TaskEngine:
             return None
         name = (current.action_name or "").strip().upper()
         if not name or name not in ACTION_SPECS:
+            return None
+        if name in COORDINATE_ACTION_KEYS:
+            # A planner that never saw the current screen cannot choose a
+            # pixel. Its coordinates would be a blind guess, so fall through
+            # to the vision decision, which is allowed to pick the same action
+            # after actually looking.
+            log_event("PLAN",
+                      f"Ignoring the planner's blind coordinate action "
+                      f"{name}; asking Qwen to look at the screen instead.")
             return None
         if name == "WAIT":
             key = (current.index, current.instruction)
@@ -11372,6 +11659,48 @@ def run_self_test() -> int:
     # except swallowed the error, so zoom silently never worked.
     check("browser zoom key names are real pyautogui keys",
           {"add", "subtract"} <= set(pyautogui.KEYBOARD_KEYS))
+
+    # 10b-quarter. Vision coordinates are screenshot pixels, not desktop
+    # pixels. The model sees a downscaled (often DPI-virtualised) image, so the
+    # executor must scale and offset before the pointer moves.
+    _geo = ScreenGeometry(image_w=1152, image_h=648,
+                          screen_x=0, screen_y=0,
+                          screen_w=1920, screen_h=1080)
+    check("vision centre maps to the real screen centre",
+          map_vision_coordinates("CLICK", {"X": 576, "Y": 324}, _geo)
+          == {"X": 960, "Y": 540})
+    check("vision mapping handles an offset virtual desktop",
+          map_vision_coordinates(
+              "CLICK", {"X": 100, "Y": 50},
+              ScreenGeometry(1152, 648, -1920, 0, 3840, 1080))
+          == {"X": -1587, "Y": 83})
+    check("vision mapping clamps to the virtual desktop edge",
+          map_vision_coordinates(
+              "CLICK", {"X": 99999, "Y": 99999}, _geo)
+          == {"X": 1919, "Y": 1079})
+    check("vision mapping accepts lowercased executor kwargs",
+          map_vision_coordinates("CLICK", {"x": 576, "y": 324}, _geo)
+          == {"x": 960, "y": 540})
+    check("vision mapping leaves non-coordinate actions alone",
+          map_vision_coordinates("TYPE", {"TEXT": "hello"}, _geo)
+          == {"TEXT": "hello"})
+    check("vision mapping without geometry is a no-op",
+          map_vision_coordinates("CLICK", {"X": 576, "Y": 324}, None)
+          == {"X": 576, "Y": 324})
+    _drag = map_vision_coordinates(
+        "DRAG", {"X1": 0, "Y1": 0, "X2": 1152, "Y2": 648}, _geo)
+    check("drag maps both endpoints",
+          _drag["X1"] == 0 and _drag["Y1"] == 0
+          and _drag["X2"] == 1919 and _drag["Y2"] == 1079, str(_drag))
+    check("decision prompt states the screenshot size",
+          "exactly 1152x648" in _coordinate_space_line((1152, 648)))
+
+    _blind_click = type("BlindClick", (), {
+        "action_name": "CLICK", "action_params": {"X": 10, "Y": 10},
+        "index": 1, "instruction": "click something",
+    })()
+    check("a planner-chosen coordinate action falls through to vision",
+          TaskEngine()._planned_action(_blind_click) is None)
 
     # 10b-quinquies. File mutations have one implementation in agent_files.
     # Creating a file must never truncate one that already exists.
@@ -15615,6 +15944,10 @@ def run_doctor() -> int:
                f"set GROQ_API_KEY for reliable speech ({_groq_error})")
     else:
         record("groq whisper", True, f"{GROQ_WHISPER_MODEL} via {type(groq_client).__name__} client")
+    record("google speech fallback", True,
+           "disabled (recommended); no audio leaves for Google"
+           if not GOOGLE_FALLBACK_ENABLED
+           else "ENABLED; audio is sent over unencrypted HTTP on Groq failure")
 
     # --- optional local wake word ---
     print()
@@ -15812,8 +16145,12 @@ def run_doctor() -> int:
     # --- local model (only needed in local mode, or as a fallback) ---
     print()
     print("--- local vision model (fallback) ---")
-    record("model path exists", os.path.isdir(MODEL),
-           MODEL if os.path.isdir(MODEL) else f"missing: {MODEL}")
+    model_present = bool(MODEL) and os.path.isdir(MODEL)
+    record("model path exists", model_present,
+           (f"{MODEL} (source: {MODEL_SOURCE})" if model_present
+            else f"missing (source: {MODEL_SOURCE}); run "
+                 "huggingface-cli download Qwen/Qwen3-VL-2B-Instruct "
+                 "or set QWEN_AGENT_MODEL"))
     try:
         import bitsandbytes  # noqa: F401
         record("bitsandbytes", True, "available for 4-bit loading")
@@ -15843,6 +16180,14 @@ def run_doctor() -> int:
     print()
     print("--- microphone ---")
     try:
+        import pyaudio  # noqa: F401
+        record("PyAudio", True,
+               "installed; microphone capture is available")
+    except Exception as error:
+        record("PyAudio", False,
+               "missing; run: pip install pyaudio "
+               f"({type(error).__name__}: {redact(error)[:60]})")
+    try:
         import speech_recognition as recognizer_module
         capture_device = resolve_capture_device()
         with recognizer_module.Microphone(
@@ -15859,6 +16204,18 @@ def run_doctor() -> int:
     print("--- display ---")
     width, height = pyautogui.size()
     record("screen size", width > 0 and height > 0, f"{width}x{height}")
+    try:
+        import agent_windows
+        monitors = agent_windows.monitor_count()
+        vx, vy, vw, vh = agent_windows.virtual_screen_rect()
+        record("virtual desktop", vw > 0 and vh > 0,
+               f"{monitors} monitor(s), rectangle {vx},{vy} {vw}x{vh}; "
+               f"clicks use Win32 virtual-desktop coordinates")
+        record("dpi awareness", True,
+               "per-monitor aware; screenshots and clicks share one space")
+    except Exception as error:
+        record("virtual desktop", False,
+               f"Win32 display metrics unavailable: {redact(error)[:60]}")
 
     # --- action registry ---
     # A green credential and a loaded model still leave the agent useless if

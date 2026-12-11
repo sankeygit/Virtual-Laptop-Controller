@@ -48,6 +48,26 @@ EWX_FORCE = 0x00000004
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
+# Virtual desktop metrics. A multi-monitor desktop can start at a negative
+# coordinate (a monitor placed left of the primary one), so the virtual screen
+# is a rectangle, not an origin-anchored size.
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+SM_CMONITORS = 80
+
+# mouse_event flags. ABSOLUTE is intentionally not used: SetCursorPos places
+# the pointer in virtual-desktop coordinates first, then a relative click is
+# synthesised at that exact spot. PyAutoGUI's own click path normalises to the
+# primary monitor, which is why it cannot reach a second display.
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+
 # Windows that can turn typed text into a command. The agent must not send
 # keystrokes to one of these without an explicit confirmation.
 TERMINAL_PROCESSES = {
@@ -129,6 +149,11 @@ def _configure_api():
         (user32, "SetWindowPos",
          [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
           ctypes.c_int, wintypes.UINT], wintypes.BOOL),
+        (user32, "SetCursorPos", [ctypes.c_int, ctypes.c_int], wintypes.BOOL),
+        (user32, "GetCursorPos", [ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+        (user32, "mouse_event",
+         [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+          ctypes.c_size_t], None),
     )
 
     for library, name, argtypes, restype in declarations:
@@ -156,6 +181,168 @@ def get_screen_size():
     if not available():
         return (0, 0)
     return (int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1)))
+
+
+def enable_dpi_awareness():
+    """
+    Make this process per-monitor DPI aware.
+
+    Without it Windows lies about the desktop size on a scaled display: a
+    125% monitor reports 1536x864 instead of 1920x1080, so every screenshot
+    and every click is silently off by the scale factor. Per-monitor v2 is
+    tried first; the older system-aware call is the fallback for Windows
+    versions that do not expose shcore.
+    """
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        # 2 == PROCESS_PER_MONITOR_DPI_AWARE
+        if shcore.SetProcessDpiAwareness(2) == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        if user32 is not None and user32.SetProcessDPIAware():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def virtual_screen_rect():
+    """
+    (x, y, width, height) of the whole virtual desktop.
+
+    The origin can be negative when a monitor sits left of or above the
+    primary one, so callers must treat the rectangle as offsets, not as a
+    size measured from (0, 0).
+    """
+    if not available():
+        return (0, 0, 0, 0)
+    try:
+        x = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        y = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        width = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        height = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if width > 0 and height > 0:
+            return (x, y, width, height)
+    except Exception:
+        pass
+    width, height = get_screen_size()
+    return (0, 0, width, height)
+
+
+def monitor_count():
+    """How many monitors the virtual desktop spans; at least 1 when available."""
+    if not available():
+        return 0
+    try:
+        return max(1, int(user32.GetSystemMetrics(SM_CMONITORS)))
+    except Exception:
+        return 1
+
+
+def cursor_position():
+    """Current pointer position in virtual-desktop coordinates."""
+    if not available():
+        return None
+    point = wintypes.POINT()
+    try:
+        if user32.GetCursorPos(ctypes.byref(point)):
+            return (int(point.x), int(point.y))
+    except Exception:
+        pass
+    return None
+
+
+def set_cursor_pos(x, y):
+    """Place the pointer at an exact virtual-desktop coordinate."""
+    if not available():
+        return False
+    try:
+        return bool(user32.SetCursorPos(int(x), int(y)))
+    except Exception:
+        return False
+
+
+def _mouse_event(flags):
+    try:
+        user32.mouse_event(flags, 0, 0, 0, 0)
+        return True
+    except Exception:
+        return False
+
+
+def mouse_move_to(x, y, duration=0.2):
+    """
+    Smoothly move the pointer to (x, y) in virtual-desktop coordinates.
+
+    Steps are computed from the current position so a cross-monitor move does
+    not teleport; the final placement is still an exact SetCursorPos.
+    """
+    target = (int(x), int(y))
+    if duration and duration > 0:
+        start = cursor_position()
+        if start is not None:
+            steps = max(1, min(60, int(float(duration) / 0.015)))
+            for step in range(1, steps + 1):
+                fraction = step / steps
+                px = round(start[0] + (target[0] - start[0]) * fraction)
+                py = round(start[1] + (target[1] - start[1]) * fraction)
+                set_cursor_pos(px, py)
+                time.sleep(0.01)
+    return set_cursor_pos(*target)
+
+
+def mouse_click(x, y, button="left", double=False):
+    """
+    Click at an exact virtual-desktop coordinate.
+
+    Returns False when the Win32 call is unavailable, so the caller can fall
+    back to PyAutoGUI instead of silently doing nothing.
+    """
+    if not available():
+        return False
+    if not set_cursor_pos(x, y):
+        return False
+    if str(button).lower() == "right":
+        down, up = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+    elif str(button).lower() == "middle":
+        down, up = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+    else:
+        down, up = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+    repeats = 2 if double else 1
+    for index in range(repeats):
+        if not _mouse_event(down):
+            return False
+        if not _mouse_event(up):
+            return False
+        if index + 1 < repeats:
+            time.sleep(0.08)
+    return True
+
+
+def mouse_drag(x1, y1, x2, y2, duration=0.5):
+    """Press at the first point and release at the second, across monitors."""
+    if not available():
+        return False
+    if not mouse_move_to(x1, y1, duration=0.15):
+        return False
+    if not _mouse_event(MOUSEEVENTF_LEFTDOWN):
+        return False
+    try:
+        start = (int(x1), int(y1))
+        target = (int(x2), int(y2))
+        steps = max(2, min(80, int(float(duration) / 0.015)))
+        for step in range(1, steps + 1):
+            fraction = step / steps
+            px = round(start[0] + (target[0] - start[0]) * fraction)
+            py = round(start[1] + (target[1] - start[1]) * fraction)
+            set_cursor_pos(px, py)
+            time.sleep(0.01)
+        set_cursor_pos(*target)
+    finally:
+        _mouse_event(MOUSEEVENTF_LEFTUP)
+    return True
 
 
 def get_work_area():
