@@ -11552,9 +11552,16 @@ def run_self_test() -> int:
     check("url without scheme",
           (parse_qwen_action("ACTION: OPEN_URL URL: example.com") or Action("x"))
           .params.get("URL") == "https://example.com")
+    # X is bounded by the larger of the virtual desktop and the decision
+    # image: the model's coordinates are screenshot pixels, and the image can
+    # be wider than a small primary monitor. Assert the documented bound
+    # instead of the primary monitor width.
+    _clamped_x = (parse_qwen_action("ACTION: CLICK X: 999999 Y: 5")
+                  or Action("x")).params.get("X")
     check("coordinates clamped",
-          (parse_qwen_action("ACTION: CLICK X: 999999 Y: 5") or Action("x"))
-          .params.get("X") < pyautogui.size()[0])
+          _clamped_x == max(1, _virtual_screen_rect()[2],
+                            DECISION_IMAGE_SIZE[0]) - 1,
+          str(_clamped_x))
     check("wait clamped",
           (parse_qwen_action("ACTION: WAIT SECONDS: 99") or Action("x"))
           .params.get("SECONDS") <= 10.0)
