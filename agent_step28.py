@@ -1093,7 +1093,7 @@ VOICE_SPELLING_HINT = (
 # ---- Stage 3: planner resilience --------------------------------------------
 # The planner is the one component that can be made unavailable by something
 # outside this program: a daily quota, a rate limit, a network fault or a
-# Gemini outage. Observed in one session: 503 UNAVAILABLE four times, then a
+# Planner outage. Observed in one session: 503 UNAVAILABLE four times, then a
 # hard daily cap of 20 requests, after which every task silently degraded to a
 # single-step direct-mode plan and the agent began typing overheard speech.
 PLANNER_RETRIES = int(os.environ.get("QWEN_AGENT_PLANNER_RETRIES", "3"))
@@ -1602,7 +1602,7 @@ def _generate_with_images(image_blocks, prompt, max_new_tokens):
 
 
 # ============================================================
-# 4. GEMINI - HIGH LEVEL PLANNING LAYER
+# 4. GROQ - HIGH LEVEL PLANNING LAYER
 # ============================================================
 
 
@@ -1741,7 +1741,7 @@ def validate_groq_models(timeout: float = 15.0) -> Dict[str, bool]:
 
 
 def extract_plan_json(text):
-    """Pull a plan object out of a Gemini reply that may contain code fences."""
+    """Pull a plan object out of a planner reply that may contain code fences."""
     if not text:
         return None
 
@@ -2017,7 +2017,7 @@ def extract_retry_delay(error) -> Optional[float]:
     """
     Read the wait the server asked for, in seconds.
 
-    Gemini reports a RetryInfo in the error, both as readable prose ("please
+    The planner reports a RetryInfo in the error, both as readable prose ("please
     retry in 16.7s") and as a detail field ("retryDelay: '16s'"). Honouring it
     matters: the previous code slept one second regardless, and against a
     thirty second server-requested delay that is thirty wasted round trips.
@@ -2126,7 +2126,7 @@ def fallback_plan(command, reason=""):
 # After a quota or credential failure the planner stops being called at all
 # until a cooldown expires, so a hopeless situation costs one request instead
 # of two per command. Without this, an exhausted daily quota cost two wasted
-# Gemini calls on every single command, all day.
+# Planner calls on every single command, all day.
 _planner_state = {
     "cooldown_until": 0.0,
     "kind": "",
@@ -9569,7 +9569,7 @@ def test_actions():
 # ============================================================
 # 21. OFFLINE SELF TEST
 # ============================================================
-# Runs without the model, without Gemini and without the microphone.
+# Runs without the model, without the cloud planner and without the microphone.
 #   python agent_step28.py --selftest
 
 def handler_signature_problems() -> List[str]:
@@ -11735,9 +11735,12 @@ def run_self_test() -> int:
     check("per subgoal limit defaults sanely",
           single._subgoal_limit == MAX_STEPS_PER_SUBGOAL)
 
+    _groq_key = os.environ.get("GROQ_API_KEY", "")
     check("credential message never prints the key",
           "gsk_" not in describe_groq_credential()
-          and os.environ.get("GROQ_API_KEY", "") not in describe_groq_credential())
+          # An unset key is "", which is trivially "in" every string; only
+          # compare when there is an actual secret to leak.
+          and (not _groq_key or _groq_key not in describe_groq_credential()))
     check("redaction strips bare groq keys",
           "gsk_" not in redact("error with gsk_abc123DEF456ghi789 in it")
           and "[REDACTED]" in redact("error with gsk_abc123DEF456ghi789 in it"))
