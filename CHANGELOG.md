@@ -12,6 +12,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   recorded per command, and `--stats` prints p50/p95/max per stage next to its
   budget (`--stats --reset` clears them). Samples are bounded and stored in
   `logs/latency.json`.
+- Spoken file lookup: "does report.pdf exist" (or "kya downloads me
+  report.pdf hai") answers from the disk with the real path, in milliseconds.
+  Bare names are searched in Desktop, Downloads and Documents with a bounded
+  depth, time and result count.
+- File follow-ups after a lookup: "open it" opens the found item, and
+  "delete it" is rewritten to an explicit path so the normal confirmation and
+  Recycle Bin rules still apply. English and Hinglish forms are accepted.
 
 ## [1.0.0] - 2026-12-11
 

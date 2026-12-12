@@ -17,6 +17,7 @@ import fnmatch
 import os
 import re
 import shutil
+import time
 
 SPECIAL_FOLDERS = {
     "desktop": "Desktop",
@@ -504,6 +505,169 @@ def summarize(path):
                 f"modified {entry['modified_text']}")
     return (f"file {path}, {human_size(entry['size'])}, "
             f"modified {entry['modified_text']}")
+
+
+# ============================================================
+# SPOKEN REFERENCES  ("does report.pdf exist", "file downloads me hai kya")
+# ============================================================
+# A voice command names a file loosely: a bare name, a known folder, or a
+# full path with quotes around it. These helpers turn that into either one
+# exact path or a bounded search, never an unbounded walk of the drive.
+
+USER_FOLDERS = (
+    ("desktop", "Desktop"),
+    ("downloads", "Downloads"),
+    ("documents", "Documents"),
+    ("pictures", "Pictures"),
+    ("music", "Music"),
+    ("videos", "Videos"),
+)
+
+
+def user_folder(name):
+    """Absolute path of a known user folder, or "" when it does not exist."""
+    wanted = str(name or "").strip().lower()
+    home = os.path.expanduser("~")
+    for key, folder in USER_FOLDERS:
+        if wanted in (key, folder.lower()):
+            path = os.path.join(home, folder)
+            return path if os.path.isdir(path) else ""
+    return ""
+
+
+def default_search_roots():
+    """The folders a bare file name is looked for in, in priority order."""
+    roots = []
+    for key in ("desktop", "downloads", "documents"):
+        path = user_folder(key)
+        if path:
+            roots.append(path)
+    return roots
+
+
+_REFERENCE_FILLER = re.compile(
+    r"(?i)^\s*(?:the\s+)?(?:file|folder|directory|path)\s+"
+    r"(?:named|called|naam\s+ka)?\s*")
+
+
+def resolve_file_reference(text):
+    """
+    Turn a spoken reference into an exact path or a search request.
+
+    Returns {"path": exact existing path or "", "name": basename to search,
+    "roots": folders to search}. The path is preferred: when the user gave a
+    real path nothing is searched.
+    """
+    raw = str(text or "").strip()
+    raw = raw.strip().strip("\"'")
+    raw = _REFERENCE_FILLER.sub("", raw).strip().strip("\"'")
+    raw = " ".join(raw.split())
+
+    # Spoken questions wrap the name in verbs and question words: "does
+    # report.pdf exist", "find report.pdf", "report.pdf hai kya". Strip them
+    # until the reference stops changing, so the name that is searched for is
+    # the name the user said.
+    for _round in range(4):
+        cleaned = re.sub(
+            r"(?i)^\s*(?:please\s+)?(?:does|do|is|are)\s+(?:there\s+)?"
+            r"(?:a|an|the)?\s*", " ", raw)
+        cleaned = re.sub(
+            r"(?i)^\s*(?:find|locate|search(?:\s+for)?|kya|ye|yeh|is|"
+            r"dhoond\w*|khoj\w*)\s+", " ", cleaned)
+        cleaned = re.sub(
+            r"(?i)\s*\b(?:exist|exists|present|maujood|hai|hain|kya|"
+            r"milta|milega|kahan|kaha)\b\s*[?.!]*\s*$", " ", cleaned)
+        cleaned = _REFERENCE_FILLER.sub("", cleaned).strip().strip("\"'")
+        cleaned = " ".join(cleaned.split())
+        if not cleaned or cleaned == raw:
+            break
+        raw = cleaned
+
+    if not raw:
+        return {"path": "", "name": "", "roots": []}
+
+    roots = []
+    # "downloads me report.pdf" names the folder to search, not the file.
+    for key, _folder in USER_FOLDERS:
+        if re.search(rf"\b{re.escape(key)}\b", raw, re.IGNORECASE):
+            folder = user_folder(key)
+            if folder:
+                roots.append(folder)
+            raw = re.sub(rf"\b{re.escape(key)}\b", " ", raw, count=1,
+                         flags=re.IGNORECASE)
+    raw = " ".join(raw.split()).strip(" \"'")
+    raw = re.sub(r"(?i)^\s*(?:me|mein|in|inside|ke\s+andar)\s+", "", raw)
+    raw = re.sub(r"(?i)\s+(?:me|mein|in|inside|ke\s+andar|par)\s*$", "", raw)
+    raw = raw.strip()
+    if not raw:
+        return {"path": "", "name": "", "roots": roots or default_search_roots()}
+
+    candidate = os.path.expandvars(os.path.expanduser(raw.strip("\"'")))
+    try:
+        if os.path.exists(candidate):
+            return {"path": os.path.abspath(candidate),
+                    "name": os.path.basename(candidate.rstrip("\\/")) or candidate,
+                    "roots": []}
+    except OSError:
+        pass
+
+    name = raw
+    if os.sep in raw or "/" in raw:
+        parent, basename = os.path.split(candidate)
+        name = basename or raw
+        try:
+            if parent and os.path.isdir(os.path.expanduser(parent)):
+                roots.insert(0, os.path.abspath(os.path.expanduser(parent)))
+        except OSError:
+            pass
+
+    return {"path": "", "name": name.strip(),
+            "roots": roots or default_search_roots()}
+
+
+_SKIPPED_SEARCH_DIRS = {"appdata", "node_modules", "__pycache__", ".git",
+                        "windows", "program files", "program files (x86)"}
+
+
+def find_named(name, roots=None, max_results=5, max_seconds=2.0, max_depth=4):
+    """
+    Bounded, case-insensitive search for a file or folder name.
+
+    Bounded on purpose: a path, a time budget, a depth and a result count, so
+    "find report" can never freeze the assistant on a large drive. Exact name
+    matches are returned before partial ones.
+    """
+    needle = str(name or "").strip().strip("\"'").lower()
+    if not needle:
+        return []
+    roots = roots or default_search_roots()
+    deadline = time.monotonic() + max(0.1, float(max_seconds))
+    exact, partial = [], []
+
+    for root in roots:
+        try:
+            root = os.path.abspath(os.path.expanduser(root))
+        except (OSError, TypeError):
+            continue
+        if not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip("\\/").count(os.sep)
+        for current, dirs, files in os.walk(root):
+            if time.monotonic() > deadline:
+                return (exact + partial)[:max_results]
+            if current.count(os.sep) - base_depth >= max_depth:
+                dirs[:] = []
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                       and d.lower() not in _SKIPPED_SEARCH_DIRS]
+            for entry in dirs + files:
+                lowered = entry.lower()
+                if lowered == needle:
+                    exact.append(os.path.join(current, entry))
+                elif needle in lowered:
+                    partial.append(os.path.join(current, entry))
+                if len(exact) + len(partial) >= max_results * 4:
+                    return (exact + partial)[:max_results]
+    return (exact + partial)[:max_results]
 
 
 # ============================================================

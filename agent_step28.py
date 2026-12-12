@@ -6207,6 +6207,38 @@ def _local_wake_fired() -> None:
         log_event("WAKE", "Local wake word detected.")
 
 
+def expand_file_followup(command):
+    """
+    Turn "delete it" into an explicit path after a file lookup found one.
+
+    Opening is handled by the direct fast path; deleting is not, because a
+    delete is sensitive and must go through the engine's confirmation. The
+    rewrite only fires on a pronoun, so an unrelated command is untouched.
+    """
+    lowered = " ".join(str(command or "").lower().split()).strip(" .!?")
+    if not lowered:
+        return command
+    try:
+        import agent_assistant
+        path = agent_assistant.last_found()
+    except Exception:
+        return command
+    if not path or not os.path.exists(path):
+        return command
+
+    delete_shapes = {
+        "delete it", "delete that", "delete this",
+        "remove it", "remove that", "erase it",
+        "ise delete karo", "isko delete karo", "is file ko delete karo",
+        "hata do", "delete kar do", "mita do",
+    }
+    if lowered in delete_shapes:
+        log_event("DIRECT",
+                  f"Resolved a follow-up to the last found item: {path}")
+        return f'delete the path "{path}"'
+    return command
+
+
 def submit_latest_command(command):
     """
     Handle wake/sleep mode and route the utterance.
@@ -6226,6 +6258,11 @@ def submit_latest_command(command):
     command = command.strip()
     if not command:
         return
+
+    # "delete it" after a lookup means the item that was just found.
+    # Rewriting it to an explicit path sends it through the engine's normal
+    # confirmation instead of acting on a vague pronoun.
+    command = expand_file_followup(command)
 
     woke_up, command_after_wake = extract_wake_command(command)
     woke_now = False
@@ -8948,6 +8985,40 @@ class TaskEngine:
     # language system. Anything it does not recognise falls through to the
     # normal loop untouched, so widening it later cannot break existing work.
 
+    def _try_file_followup(self, command: str) -> bool:
+        """
+        Open the file or folder the last lookup found ("open it", "khol do").
+
+        Only a pronoun is accepted, and only when a lookup remembered an item
+        that still exists. Anything else falls through to the normal loop.
+        """
+        text = " ".join(str(command or "").lower().split()).strip(" .!?")
+        if text not in ("open it", "open that", "open this",
+                        "kholo", "khol do", "ise kholo", "isko kholo",
+                        "is file ko kholo", "file kholo"):
+            return False
+        try:
+            import agent_assistant
+            path = agent_assistant.last_found()
+        except Exception:
+            return False
+        if not path or not os.path.exists(path):
+            return False
+
+        self._direct_begin(f"Open {path}", f"OPEN_PATH: {path}")
+        try:
+            ok = open_folder(path) if os.path.isdir(path) else open_file(path)
+        except Exception as error:
+            log_event("DIRECT", f"could not open {path}: {redact(error)}")
+            ok = False
+        if not ok:
+            log_event("DIRECT", f"Windows refused to open {path!r}.")
+            self.state.total_actions -= 1
+            return False
+
+        self._direct_finish(f"Opened {path}.")
+        return True
+
     def _try_direct(self, command: str) -> bool:
         """
         Handle the command here if it is a simple, known request.
@@ -8961,6 +9032,12 @@ class TaskEngine:
         # attribute would turn a routine call into a crash.
         if self.state is None:
             self.state = TaskState(command=command)
+
+        # A pronoun follow-up ("open it") has a concrete target only after a
+        # file lookup. It is handled here, before intent parsing, and falls
+        # through untouched when there is no remembered item.
+        if self._try_file_followup(command):
+            return True
 
         try:
             intent = parse_direct_intent(command)
@@ -12240,6 +12317,70 @@ def run_self_test() -> int:
         finally:
             _files_check._recycle = _real_recycle
             _files_check.PERMANENT_DELETE = _real_permanent
+
+        # Spoken file references: an exact path wins, a folder word narrows the
+        # search, and a bare name searches the usual folders -- all bounded.
+        _loose = os.path.join(_file_root, "loose_dir")
+        os.makedirs(os.path.join(_loose, "deep", "deeper"), exist_ok=True)
+        _target = os.path.join(_loose, "report.pdf")
+        with open(_target, "w", encoding="utf-8") as _handle:
+            _handle.write("pdf")
+
+        _ref = _files_check.resolve_file_reference(f'does "{_target}" exist')
+        check("a quoted exact path resolves without a search",
+              _ref["path"] == os.path.abspath(_target) and not _ref["roots"],
+              str(_ref))
+
+        _ref = _files_check.resolve_file_reference(
+            f"find {_loose}\\missing.txt hai kya")
+        check("a path-shaped reference searches its own folder",
+              _ref["path"] == "" and _ref["name"] == "missing.txt"
+              and _ref["roots"][0] == os.path.abspath(_loose), str(_ref))
+
+        check("find_named returns an exact match first",
+              _files_check.find_named("report.pdf", [_loose])[:1] == [_target])
+        check("find_named is depth-bounded",
+              _files_check.find_named(
+                  "report.pdf", [os.path.join(_loose, "deep")], max_depth=0)
+              == [])
+
+        import agent_assistant as _assistant_check
+        _assistant_check.remember_found("")
+        _spoken = _assistant_check.handle_file_lookup(
+            f'does "{_target}" exist')
+        check("the spoken lookup reports the real path",
+              _target in _spoken and _spoken.lower().startswith("yes")
+              and _assistant_check.last_found() == os.path.abspath(_target),
+              _spoken)
+
+        _missing = _assistant_check.handle_file_lookup(
+            f"find {_loose}\\nothing_here.txt")
+        check("a missing file is answered honestly",
+              _missing.lower().startswith("no")
+              and "nothing_here.txt" in _missing, _missing)
+
+        _assistant_check.remember_found(_target)
+        _rewritten = expand_file_followup("delete it")
+        check("a delete follow-up becomes an explicit confirmed path",
+              _rewritten == f'delete the path "{_target}"', _rewritten)
+        check("an unrelated command is not rewritten",
+              expand_file_followup("open notepad") == "open notepad")
+
+        _saved_open_file = globals()["open_file"]
+        _saved_speak = globals()["speak"]
+        _opened = []
+        globals()["open_file"] = lambda path: _opened.append(path) or True
+        globals()["speak"] = lambda text: None
+        try:
+            _follow_engine = TaskEngine()
+            _follow_engine.state = TaskState(command="open it")
+            check("an open follow-up opens the found item",
+                  _follow_engine._try_direct("open it") is True
+                  and _opened == [_target], str(_opened))
+        finally:
+            globals()["open_file"] = _saved_open_file
+            globals()["speak"] = _saved_speak
+        _assistant_check.remember_found("")
     finally:
         _shutil_check.rmtree(_file_root, ignore_errors=True)
 

@@ -31,6 +31,7 @@ Adding a question is one decorated function. The router above never changes.
 """
 
 import datetime
+import os
 import re
 import subprocess
 from typing import Any, Callable, Dict, List, Optional
@@ -247,6 +248,65 @@ def handle_volume(_text: str = "") -> Optional[str]:
     return "I can change the volume, but I cannot read the current level."
 
 
+# ---- files and folders ------------------------------------------------------
+#
+# "does report.pdf exist" is answerable from the disk in milliseconds, and the
+# useful answer is the path, not a bare yes. The search behind it is bounded,
+# so a vague name can never freeze the assistant.
+
+_last_found_path = ""
+
+
+def remember_found(path) -> None:
+    """Keep the last item a lookup found, so "open it" has a target."""
+    global _last_found_path
+    _last_found_path = str(path or "")
+
+
+def last_found() -> str:
+    return _last_found_path
+
+
+def _describe_found(path) -> str:
+    try:
+        if os.path.isdir(path):
+            return f"the folder {path}"
+        import agent_files
+        return (f"the file {path}, "
+                f"{agent_files.human_size(os.path.getsize(path))}")
+    except (OSError, ImportError):
+        return f"{path}"
+
+
+def handle_file_lookup(text):
+    """Answer "does X exist" / "find X" with the path, from the real disk."""
+    try:
+        import agent_files
+    except Exception:
+        return "File search is unavailable right now."
+
+    reference = agent_files.resolve_file_reference(text)
+    if reference["path"]:
+        remember_found(reference["path"])
+        return f"Yes, {_describe_found(reference['path'])} exists."
+
+    name = reference["name"]
+    if not name:
+        return None
+
+    matches = agent_files.find_named(name, reference["roots"])
+    if matches:
+        remember_found(matches[0])
+        if len(matches) == 1:
+            return f"Yes, I found {_describe_found(matches[0])}."
+        first = "; ".join(_describe_found(item) for item in matches[:3])
+        return f"I found {len(matches)} matches. The first is {first}."
+
+    where = ", ".join(os.path.basename(root) for root in reference["roots"])
+    return (f"No, I could not find anything named {name} in "
+            f"{where or 'the usual folders'}.")
+
+
 # ---- registration ----------------------------------------------------------
 #
 # Order matters only in that the first match wins, and these patterns are
@@ -311,6 +371,26 @@ register_query([r"\b(\d+(?:\.\d+)?)\s*(?:plus|add|minus|times|multiplied by|"
                 r"\bwhat(?:'s| is)\s+\d+\s*(?:plus|minus|times|divided by|"
                 r"\+|-|\*|/)"],
                handle_math, "what is 12 times 4")
+
+# File and folder questions. The patterns only claim utterances that mention a
+# file-ish word, a path, or a search verb, so "where is the window" is not read
+# as a file lookup.
+_FILE_HINT = (r"(?:file|folder|directory|path|exe|pdf|docx?|txt|csv|xlsx?|"
+              r"pptx?|json|zip|png|jpe?g|mp[34])")
+_FILE_WORD = r"(?:file|folder|directory)"
+
+register_query([
+    r"\b(?:does|do)\b.*" + _FILE_HINT + r".*\b(?:exist|exists)\b",
+    r"\bexist(?:s)?\b.*(?:[\\/]|\.[a-z0-9]{1,5}\b)",
+    r"\b(?:is there|are there)\b.*" + _FILE_HINT,
+    r"\b(?:find|locate)\b.*" + _FILE_HINT,
+    r"\bwhere (?:is|are)\b.*" + _FILE_WORD,
+    r"\bwhere(?:'s| is)\b.*[\\/]",
+    # Hinglish / Hindi written in Latin script.
+    r"\b" + _FILE_WORD + r"\b.*\b(?:hai kya|exists kya|maujood|hai|hain|"
+    r"kahan|kaha|mila|milega)\b",
+    r"\b(?:dhoond|dhundo|dhunde|dhoondo|khoj|khojo)\b",
+], handle_file_lookup, "does report.pdf exist")
 
 
 def match_query(text: str):

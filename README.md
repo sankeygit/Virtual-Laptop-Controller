@@ -167,6 +167,26 @@ wakes a sleeping agent, works when the microphone is dead, and is never dropped
 as stale audio. Set `QWEN_AGENT_STDIN=0` to disable it. Under `pythonw` /
 `run-agent-silent.vbs` there is no console, so this lane is absent by design.
 
+**Files by voice.** Ask about a file and the answer comes from the disk, with
+the real path, in milliseconds:
+
+```
+"does report.pdf exist"            -> Yes, the file C:\Users\...\report.pdf, 12 KB exists.
+"kya downloads me report.pdf hai"  -> searches Downloads and speaks the path
+"find invoice 2026"                -> top matches, exact names first
+```
+
+A bare name is searched in Desktop, Downloads and Documents (bounded by depth,
+time and result count), or in the folder you named. After a lookup:
+
+```
+"open it"     -> opens the found file or folder
+"delete it"   -> asks for confirmation first, then moves it to the Recycle Bin
+```
+
+Both work in English and Hinglish (`khol do`, `delete kar do`). The lookup
+itself needs no model and no Groq key.
+
 ## Speed: what does not need a model
 
 Two paths deliberately bypass the planner, the vision model and the screen
