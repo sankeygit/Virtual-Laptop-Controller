@@ -19,6 +19,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - File follow-ups after a lookup: "open it" opens the found item, and
   "delete it" is rewritten to an explicit path so the normal confirmation and
   Recycle Bin rules still apply. English and Hinglish forms are accepted.
+- Generic media, volume and app fast paths in English and Hinglish: pause /
+  next / previous, volume up / down / mute, and `kholo` / `band karo` /
+  `switch karo` for any app. Media keys are app-agnostic. "Play X" opens a
+  YouTube search for X.
 
 ## [1.0.0] - 2026-12-11
 

@@ -187,6 +187,18 @@ time and result count), or in the folder you named. After a lookup:
 Both work in English and Hinglish (`khol do`, `delete kar do`). The lookup
 itself needs no model and no Groq key.
 
+**Apps, media and volume.** The same controls in English and Hinglish; the
+media keys drive whichever player is in front (browser, Spotify, VLC):
+
+```
+"open chrome" / "chrome kholo"          launch or focus it
+"close notepad" / "notepad band karo"   close that window
+"switch to calculator" / "calculator pe switch karo"
+"pause" / "gaana chalao" / "agli gaana" / "pichla gaana"
+"volume up" / "awaaz kam karo" / "mute"
+"play arijit singh"                    opens a YouTube search for it
+```
+
 ## Speed: what does not need a model
 
 Two paths deliberately bypass the planner, the vision model and the screen

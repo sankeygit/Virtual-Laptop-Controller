@@ -427,16 +427,59 @@ def listening_lock():
 # "open calculator", "launch calc", "start notepad now", "run paint"
 DIRECT_OPEN_PATTERNS = (
     r"^(?:please\s+)?(?:open|launch|start|run|fire\s+up)\s+(?:the\s+)?(.+?)\s*(?:now|please|for\s+me|app)?$",
+    r"^(?:please\s+)?(.+?)\s+(?:kholo|khol\s+do|khol\s+de|chalu\s+karo)$",
 )
 
 # "close notepad", "quit chrome", "exit explorer"
 DIRECT_CLOSE_PATTERNS = (
     r"^(?:please\s+)?(?:close|quit|exit)\s+(?:the\s+)?(.+?)\s*(?:now|please)?$",
+    r"^(?:please\s+)?(.+?)\s+(?:band\s+karo|band\s+kar\s+do|band\s+kro|bnd\s+karo)$",
 )
 
 # "switch to notepad", "focus calculator", "activate explorer"
 DIRECT_FOCUS_PATTERNS = (
     r"^(?:please\s+)?(?:switch\s+to|focus|activate|go\s+to)\s+(?:the\s+)?(.+?)\s*(?:now|please|window)?$",
+    r"^(?:please\s+)?(.+?)\s+(?:pe\s+jao|par\s+jao|pe\s+switch\s+karo|switch\s+karo|focus\s+karo)$",
+)
+
+# Media and volume use the Windows media keys, which drive whichever player is
+# in front -- a browser tab, Spotify, VLC -- so nothing here names an app.
+# Hinglish forms are included because they are the same controls in another
+# language, not a different feature.
+DIRECT_MEDIA_PATTERNS = (
+    (r"^(?:please\s+)?(?:pause|resume|unpause|play)"
+     r"(?:\s+(?:the\s+)?(?:music|song|media|video|gaana))?$", "play_pause"),
+    (r"^(?:please\s+)?(?:next|skip)"
+     r"(?:\s+(?:the\s+)?(?:song|track|video|gaana))?$", "next"),
+    (r"^(?:please\s+)?(?:previous|prev|last)"
+     r"(?:\s+(?:the\s+)?(?:song|track|video|gaana))?$", "previous"),
+    (r"^(?:gaana|song|music|video)\s+(?:chalao|bajao|chalu\s+karo)$",
+     "play_pause"),
+    (r"^(?:gaana|song|music|video)\s+(?:band\s+karo|roko|rok\s+do|pause\s+karo)$",
+     "play_pause"),
+    (r"^(?:agla|agli|next)\s+(?:gaana|song|track)$", "next"),
+    (r"^(?:pichla|pichhla|previous)\s+(?:gaana|song|track)$", "previous"),
+)
+
+DIRECT_VOLUME_PATTERNS = (
+    (r"^(?:please\s+)?(?:volume|sound|audio)\s+up$", "up"),
+    (r"^(?:please\s+)?(?:volume|sound|audio)\s+down$", "down"),
+    (r"^(?:please\s+)?(?:increase|raise|turn\s+up)\s+(?:the\s+)?"
+     r"(?:volume|sound|audio)$", "up"),
+    (r"^(?:please\s+)?(?:decrease|lower|turn\s+down)\s+(?:the\s+)?"
+     r"(?:volume|sound|audio)$", "down"),
+    (r"^(?:please\s+)?(?:mute|unmute)"
+     r"(?:\s+(?:the\s+)?(?:volume|sound|audio))?$", "mute"),
+    (r"^(?:awaaz|awaz|volume)\s+(?:badhao|badha\s+do)$", "up"),
+    (r"^(?:awaaz|awaz|volume)\s+(?:kam\s+karo|kam\s+kar\s+do)$", "down"),
+    (r"^(?:chup|chup\s+karo|awaaz\s+band\s+karo?)$", "mute"),
+)
+
+# "play X" means find and start X. It becomes a YouTube search (a plain web
+# search, not an app-specific API) and the media keys control the player.
+DIRECT_PLAY_PATTERNS = (
+    r"^(?:please\s+)?play\s+(.+?)$",
+    r"^(?:please\s+)?(.+?)\s+(?:gaana|song|video)\s+(?:chalao|bajao|play\s+karo)$",
 )
 
 # "open youtube.com", "go to https://example.com", "visit www.bbc.co.uk"
@@ -519,6 +562,16 @@ def parse_direct_intent(command: str):
     if not text or len(text) > 120:
         return None
 
+    # Media and volume controls are exact, app-agnostic phrases, so they are
+    # matched before anything that could read them as an app name.
+    for pattern, kind in DIRECT_MEDIA_PATTERNS:
+        if re.match(pattern, text):
+            return ("media", kind)
+
+    for pattern, kind in DIRECT_VOLUME_PATTERNS:
+        if re.match(pattern, text):
+            return ("volume", kind)
+
     # URL and search shapes come first: "open youtube.com" would otherwise be
     # read as an attempt to open an application called "youtube.com". The URL
     # match runs on the original text, because a path can be case-sensitive.
@@ -540,6 +593,15 @@ def parse_direct_intent(command: str):
         query = query.strip(" .,?!")
         if query and len(query) <= 100:
             return ("search_web", (query, engine))
+
+    # "play X" is a media search: the player is whichever one the media keys
+    # reach, so only the query is decided here.
+    for pattern in DIRECT_PLAY_PATTERNS:
+        match = re.match(pattern, text)
+        if match:
+            query = _clean_app_phrase(match.group(1)).strip(" .,?!")
+            if query and len(query) <= 100:
+                return ("search_web", (query, "youtube"))
 
     for pattern in DIRECT_CLOSE_PATTERNS:
         match = re.match(pattern, raw_text, re.IGNORECASE)
@@ -8985,6 +9047,51 @@ class TaskEngine:
     # language system. Anything it does not recognise falls through to the
     # normal loop untouched, so widening it later cannot break existing work.
 
+    def _direct_media(self, kind: str) -> bool:
+        """Drive the app-agnostic media keys (browser, Spotify, VLC, ...)."""
+        controls = {
+            "play_pause": ("MEDIA_PLAY_PAUSE", media_play_pause,
+                           "Toggled playback."),
+            "next": ("MEDIA_NEXT", media_next, "Next track."),
+            "previous": ("MEDIA_PREVIOUS", media_previous, "Previous track."),
+        }
+        control = controls.get(kind)
+        if control is None:
+            return False
+        action, function, message = control
+
+        self._direct_begin(f"Media {kind}", action)
+        try:
+            function()
+        except Exception as error:
+            log_event("DIRECT", f"media control failed: {redact(error)}")
+            self.state.total_actions -= 1
+            return False
+        self._direct_finish(message)
+        return True
+
+    def _direct_volume(self, kind: str) -> bool:
+        """Drive the system volume keys."""
+        controls = {
+            "up": ("VOLUME_UP", volume_up, "Volume up."),
+            "down": ("VOLUME_DOWN", volume_down, "Volume down."),
+            "mute": ("VOLUME_MUTE", volume_mute, "Toggled mute."),
+        }
+        control = controls.get(kind)
+        if control is None:
+            return False
+        action, function, message = control
+
+        self._direct_begin(f"Volume {kind}", action)
+        try:
+            function()
+        except Exception as error:
+            log_event("DIRECT", f"volume control failed: {redact(error)}")
+            self.state.total_actions -= 1
+            return False
+        self._direct_finish(message)
+        return True
+
     def _try_file_followup(self, command: str) -> bool:
         """
         Open the file or folder the last lookup found ("open it", "khol do").
@@ -9055,6 +9162,10 @@ class TaskEngine:
             log_event("SAFETY", f"Direct action cancelled: {kind} {value}")
             return True
 
+        if kind == "media":
+            return self._direct_media(value)
+        if kind == "volume":
+            return self._direct_volume(value)
         if kind == "open_app":
             return self._direct_open_app(value)
         if kind == "close_window":
@@ -14812,6 +14923,37 @@ def run_self_test() -> int:
               engine._try_direct("search for lofi")
               and engine.state.status == TaskStatus.COMPLETED
               and opened[-1] == "https://search.test/lofi")
+
+        # Media and volume are app-agnostic: the intent decides only which
+        # Windows key to press, and the same key drives any player.
+        for _phrase, _expected in (
+            ("pause", ("media", "play_pause")),
+            ("next song", ("media", "next")),
+            ("agli gaana", ("media", "next")),
+            ("pichla gaana", ("media", "previous")),
+            ("volume up", ("volume", "up")),
+            ("awaaz kam karo", ("volume", "down")),
+            ("mute", ("volume", "mute")),
+            ("calculator kholo", ("open_app", "calculator")),
+            ("notepad band karo", ("close_window", "notepad")),
+            ("calculator pe switch karo", ("focus_window", "calculator")),
+            ("play arijit singh", ("search_web", ("arijit singh", "youtube"))),
+        ):
+            check(f"intent {_phrase!r}",
+                  parse_direct_intent(_phrase) == _expected,
+                  str(parse_direct_intent(_phrase)))
+
+        _saved_volume_up = globals()["volume_up"]
+        _volume_calls = []
+        globals()["volume_up"] = lambda: _volume_calls.append("up")
+        try:
+            _volume_engine = TaskEngine()
+            check("a volume intent runs on the fast path",
+                  _volume_engine._try_direct("volume up") is True
+                  and _volume_calls == ["up"]
+                  and _volume_engine.state.status == TaskStatus.COMPLETED)
+        finally:
+            globals()["volume_up"] = _saved_volume_up
     finally:
         globals()["speak"] = _saved_direct["speak"]
         _windows_module.find_window = _saved_direct["find_window"]
