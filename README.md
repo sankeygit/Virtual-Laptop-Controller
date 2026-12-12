@@ -130,10 +130,11 @@ lost and keeps running (typed commands still work).
 python agent_step28.py            # start the agent (voice loop)
 python agent_step28.py --check    # environment diagnostic, no voice loop
 python agent_step28.py --selftest # offline self test
+python agent_step28.py --stats    # latency p50/p95 per stage (add --reset to clear)
 ```
 
 After `pip install -e .` the same commands are available as `qwen-agent`,
-`qwen-agent --check` and `qwen-agent --selftest`.
+`qwen-agent --check`, `qwen-agent --selftest` and `qwen-agent --stats`.
 
 Four launchers are included:
 
@@ -596,6 +597,7 @@ The agent drives your real desktop, so it is deliberately conservative:
 |---|---|
 | `logs/agent_<timestamp>.log` | Session-wide events. |
 | `logs/tasks/<timestamp>_<goal>.log` | One full transcript per task. |
+| `logs/latency.json` | Bounded stage timings behind `--stats`. |
 
 Both live under `QWEN_AGENT_LOG_DIR`. The daily log rotates at
 `QWEN_AGENT_LOG_MAX_BYTES` and keeps `QWEN_AGENT_LOG_BACKUPS` older files; task

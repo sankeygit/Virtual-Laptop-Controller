@@ -1128,6 +1128,129 @@ TASK_LOG_KEEP_COUNT = max(
 
 
 # ============================================================
+# 2a. LATENCY METRICS
+# ============================================================
+# "No delay" is a claim that has to be measurable. Every stage that can make a
+# command feel slow records its duration here, and --stats prints p50/p95 per
+# stage next to the budget it is judged against. This is observation only: it
+# never changes what the agent decides or does.
+
+LATENCY_SAMPLES_KEPT = 500
+LATENCY_FILE = os.path.join(LOG_DIR, "latency.json")
+LATENCY_BUDGETS = {"stt": 0.8, "plan": 1.7, "task": 2.5}
+
+
+def _percentile(values, fraction):
+    """Nearest-rank percentile of a list. Pure, so the selftest can prove it."""
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    rank = max(1, min(len(ordered), int(math.ceil(fraction * len(ordered)))))
+    return ordered[rank - 1]
+
+
+class LatencyStats:
+    """Bounded stage timings, kept in memory and mirrored to one JSON file."""
+
+    def __init__(self, path=None, max_samples=LATENCY_SAMPLES_KEPT):
+        self.path = path or LATENCY_FILE
+        self.max_samples = max(1, int(max_samples))
+        self.samples = {}
+        self._lock = threading.Lock()
+
+    def record(self, stage, seconds):
+        try:
+            value = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            bucket = self.samples.setdefault(str(stage), [])
+            bucket.append(round(value, 4))
+            if len(bucket) > self.max_samples:
+                del bucket[:len(bucket) - self.max_samples]
+
+    def summary(self):
+        result = {}
+        with self._lock:
+            for stage, values in sorted(self.samples.items()):
+                if values:
+                    result[stage] = {
+                        "count": len(values),
+                        "p50": _percentile(values, 0.5),
+                        "p95": _percentile(values, 0.95),
+                        "max": max(values),
+                    }
+        return result
+
+    def load(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return self
+        if isinstance(data, dict):
+            with self._lock:
+                for stage, values in data.items():
+                    if isinstance(values, list):
+                        clean = []
+                        for value in values:
+                            try:
+                                clean.append(float(value))
+                            except (TypeError, ValueError):
+                                continue
+                        self.samples[str(stage)] = clean[-self.max_samples:]
+        return self
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with self._lock:
+                data = {stage: list(values)
+                        for stage, values in self.samples.items()}
+            temp = self.path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+            os.replace(temp, self.path)
+        except OSError:
+            pass
+
+    def clear(self):
+        with self._lock:
+            self.samples.clear()
+
+
+LATENCY = LatencyStats().load()
+
+
+def record_latency(stage, seconds):
+    """Record one stage timing. Never raises; metrics must not break a task."""
+    try:
+        LATENCY.record(stage, seconds)
+    except Exception:
+        pass
+
+
+def format_latency_report(stats=None):
+    """The text --stats prints: one line per stage, with the budget verdict."""
+    summary = (stats or LATENCY).summary()
+    if not summary:
+        return "No latency samples yet. Run a command, then check again."
+    lines = [f"{'stage':<8}{'count':>7}{'p50':>10}{'p95':>10}{'max':>10}  budget"]
+    for stage, data in summary.items():
+        budget = LATENCY_BUDGETS.get(stage)
+        if budget is None:
+            verdict = "no budget"
+        elif data["p95"] <= budget:
+            verdict = f"ok (<= {budget:.1f}s)"
+        else:
+            verdict = f"OVER {budget:.1f}s"
+        lines.append(
+            f"{stage:<8}{data['count']:>7}{data['p50']:>9.3f}s"
+            f"{data['p95']:>9.3f}s{data['max']:>9.3f}s  {verdict}")
+    return "\n".join(lines)
+
+
+# ============================================================
 # 2. LOGGING
 # ============================================================
 
@@ -6996,7 +7119,9 @@ def _voice_listener_session():
                             pass
 
                         set_voice_state("TRANSCRIBING")
+                        _stt_started = time.time()
                         command = transcribe(audio, recognizer)
+                        record_latency("stt", time.time() - _stt_started)
 
                     # Handle the command after the listening lock is released.
                     # A chat reply can take seconds, and holding the lock for
@@ -9250,7 +9375,9 @@ class TaskEngine:
         log_event("PROGRESS", "Told the user the task is being planned.")
 
         state.status = TaskStatus.PLANNING
+        _plan_started = time.time()
         plan = create_plan(command)
+        record_latency("plan", time.time() - _plan_started)
 
         if not plan or not plan.get("steps"):
             state.status = TaskStatus.FAILED
@@ -12360,6 +12487,38 @@ def run_self_test() -> int:
     check("load_dotenv never overrides a real environment variable",
           os.environ.get("QWEN_AGENT_SELFTEST_DOTENV") == "from-shell")
     os.environ.pop("QWEN_AGENT_SELFTEST_DOTENV", None)
+
+    # Latency metrics: bounded samples, a durable file, and an honest report.
+    check("percentile uses the nearest rank",
+          _percentile([1, 2, 3, 4], 0.5) == 2
+          and _percentile([1, 2, 3, 4], 0.95) == 4
+          and _percentile([], 0.5) == 0.0)
+
+    _stats_path = os.path.join(_selftest_log_root, "latency.json")
+    _stats = LatencyStats(path=_stats_path, max_samples=3)
+    for _value in (0.1, 0.2, 0.3, 0.4):
+        _stats.record("task", _value)
+    check("latency samples are bounded",
+          _stats.samples["task"] == [0.2, 0.3, 0.4], str(_stats.samples))
+    _stats.record("task", "not a number")
+    check("a bad latency sample is ignored, not fatal",
+          _stats.samples["task"] == [0.2, 0.3, 0.4])
+
+    _stats.save()
+    _reloaded = LatencyStats(path=_stats_path, max_samples=3).load()
+    check("latency samples survive a save/load",
+          _reloaded.samples["task"] == [0.2, 0.3, 0.4])
+    _task_summary = _reloaded.summary()["task"]
+    check("latency summary reports p50 and p95",
+          _task_summary["count"] == 3
+          and _task_summary["p50"] == 0.3
+          and _task_summary["p95"] == 0.4)
+    check("latency report names each stage and its budget",
+          "task" in format_latency_report(_reloaded)
+          and "2.5s" in format_latency_report(_reloaded))
+    check("an empty latency report is honest",
+          "No latency samples" in format_latency_report(
+              LatencyStats(path=_stats_path + ".empty")))
 
     # 15. the environment check command is wired and self consistent
     import inspect as _inspect2
@@ -17010,6 +17169,7 @@ def main() -> int:
         print(redact_command(command))
 
         try:
+            _task_started = time.time()
             run_qwen_action(command, interruption_event=stop_event)
         except KeyboardInterrupt:
             log_event("TASK", "Agent stopped by keyboard.")
@@ -17017,6 +17177,9 @@ def main() -> int:
         except Exception as error:
             # The agent must survive any failure and go back to listening.
             _report_task_error(error)
+        finally:
+            record_latency("task", time.time() - _task_started)
+            LATENCY.save()
 
         finish_current_task()
         if listener_is_unhealthy():
@@ -17042,6 +17205,14 @@ def cli(argv=None) -> int:
         return run_self_test()
     if "--check" in args or "--doctor" in args:
         return run_doctor()
+    if "--stats" in args:
+        if "--reset" in args:
+            LATENCY.clear()
+            LATENCY.save()
+            print("Latency samples cleared.")
+            return 0
+        print(format_latency_report())
+        return 0
     try:
         return main()
     except KeyboardInterrupt:

@@ -6,6 +6,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Latency metrics: speech-to-text, planning and whole-task durations are
+  recorded per command, and `--stats` prints p50/p95/max per stage next to its
+  budget (`--stats --reset` clears them). Samples are bounded and stored in
+  `logs/latency.json`.
+
 ## [1.0.0] - 2026-12-11
 
 First portable release. The agent plans with Groq, sees the screen with Groq
