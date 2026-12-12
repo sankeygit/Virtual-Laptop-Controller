@@ -23,6 +23,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   next / previous, volume up / down / mute, and `kholo` / `band karo` /
   `switch karo` for any app. Media keys are app-agnostic. "Play X" opens a
   YouTube search for X.
+- Multitasking: while a task runs, media/volume controls and job commands
+  answer immediately instead of queueing. `"what are you doing"` lists the
+  running task and queue, `"cancel job N"` drops a queued command, and an
+  `urgent ...` prefix jumps to the front.
 
 ## [1.0.0] - 2026-12-11
 

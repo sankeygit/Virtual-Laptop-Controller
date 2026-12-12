@@ -199,6 +199,17 @@ media keys drive whichever player is in front (browser, Spotify, VLC):
 "play arijit singh"                    opens a YouTube search for it
 ```
 
+**Multitasking.** While a task is working, three things still answer
+immediately instead of waiting in the queue: questions, media/volume controls
+(they press global keys, never the mouse), and job commands. Everything that
+touches the mouse or keyboard is queued and runs in order.
+
+```
+"what are you doing" / "kya kar rahe ho"     speaks the running task and queue
+"cancel job 2" / "job 2 cancel karo"          drops that queued command
+"urgent open calculator"                     jumps to the front of the queue
+```
+
 ## Speed: what does not need a model
 
 Two paths deliberately bypass the planner, the vision model and the screen

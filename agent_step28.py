@@ -6301,6 +6301,119 @@ def expand_file_followup(command):
     return command
 
 
+def describe_pending_jobs() -> str:
+    """The running task and the queue, in words meant to be heard."""
+    with command_lock:
+        active = latest_command if task_active else None
+        queued = list(pending_commands)
+    parts = []
+    if active:
+        parts.append(f"Running {active}.")
+    elif task_active:
+        parts.append("A task is running.")
+    if queued:
+        parts.append("Waiting: " + "; ".join(
+            f"{index}. {item}" for index, item in enumerate(queued, start=1))
+            + ".")
+    return " ".join(parts) or "Nothing is running and nothing is waiting."
+
+
+def cancel_pending_job(number) -> str:
+    """Cancel one queued command by its 1-based position, and say what happened."""
+    try:
+        index = int(number)
+    except (TypeError, ValueError):
+        return "I did not understand which job to cancel."
+
+    with command_lock:
+        queued = list(pending_commands)
+        if index < 1 or index > len(queued):
+            if task_active and index == 1:
+                return "Job 1 is already running. Say stop to end it."
+            return f"There is no job {index} in the queue."
+        removed = queued[index - 1]
+        pending_commands.clear()
+        pending_commands.extend(queued[:index - 1] + queued[index:])
+
+    log_event("VOICE", f"Cancelled queued job {index}: {redact_command(removed)}")
+    return f"Cancelled job {index}: {removed}."
+
+
+JOB_CANCEL_PATTERNS = (
+    r"^(?:cancel|kill|drop)\s+(?:job|task)\s+(\d+)$",
+    r"^(?:job|task)\s+(\d+)\s+(?:ko\s+)?(?:cancel|hatao|hata\s+do)"
+    r"(?:\s+karo)?$",
+)
+
+JOB_STATUS_PATTERNS = (
+    r"^(?:what are you doing|what(?:'s| is) running|status|queue|jobs|"
+    r"pending|kya kar rahe ho|kya chal raha hai)$",
+)
+
+
+def handle_job_request(command):
+    """Answer a status or cancel request about the job queue, or return None."""
+    text = " ".join(str(command or "").lower().split()).strip(" .!?")
+    if not text:
+        return None
+
+    for pattern in JOB_CANCEL_PATTERNS:
+        match = re.match(pattern, text)
+        if match:
+            return cancel_pending_job(match.group(1))
+
+    for pattern in JOB_STATUS_PATTERNS:
+        if re.match(pattern, text):
+            # With no work at all, "status" is an ordinary sentence, so it is
+            # left to the rest of the agent rather than answered with a lie.
+            if not task_active and not pending_commands:
+                return None
+            return describe_pending_jobs()
+    return None
+
+
+# "urgent ..." is a real request to go first, not a new kind of command: the
+# words stay in the command and the planner still sees them.
+PRIORITY_HINTS = ("urgent", "jaldi", "abhi", "right now", "pehle")
+
+
+def is_priority_command(command) -> bool:
+    text = " ".join(str(command or "").lower().split())
+    return any(re.search(rf"\b{re.escape(hint)}\b", text)
+               for hint in PRIORITY_HINTS)
+
+
+INSTANT_CONTROL_KINDS = ("media", "volume")
+
+
+def run_instant_control(command) -> bool:
+    """
+    Run a media or volume intent now, even during a task.
+
+    These only press Windows media keys; they never take the mouse or type
+    into a window, so they cannot fight a running task for the desktop. That
+    is what makes them an instant lane rather than queue work. A run that
+    wants a confirmation is left to the main loop, where a prompt can be
+    answered.
+    """
+    try:
+        intent = parse_direct_intent(command)
+    except Exception:
+        return False
+    if not intent or intent[0] not in INSTANT_CONTROL_KINDS:
+        return False
+    if CONFIRM_EVERY_ACTION and not SKIP_CONFIRMATION:
+        return False
+
+    engine = TaskEngine()
+    engine.state = TaskState(command=command)
+    try:
+        return bool(engine._try_direct(command))
+    except Exception as error:
+        log_event("DIRECT", f"instant control failed: {redact(error)}")
+        return False
+
+
 def submit_latest_command(command):
     """
     Handle wake/sleep mode and route the utterance.
@@ -6426,6 +6539,18 @@ def submit_latest_command(command):
         # interrupt one, so no command event is set here.
         return
 
+    # Job status and cancellation are answered immediately, during a task.
+    job_reply = handle_job_request(command)
+    if job_reply:
+        print(f"\n{job_reply}")
+        speak(job_reply)
+        return
+
+    # Media and volume controls press global keys, never the mouse, so they
+    # run now instead of waiting behind the running task.
+    if run_instant_control(command):
+        return
+
     # Stage 2: the microphone is always listening, so this is the last
     # point where a stray sound can be stopped from becoming a task. It
     # runs after the wake, sleep, stop and question paths, which must never
@@ -6490,7 +6615,12 @@ def submit_latest_command(command):
                 dropped = pending_commands.popleft()
                 log_event("VOICE", "Pending queue full; dropped the oldest "
                                    f"command: {redact_command(dropped)}")
-            pending_commands.append(command)
+            if is_priority_command(command):
+                pending_commands.appendleft(command)
+                log_event("VOICE", "Urgent command placed first in the queue: "
+                                   f"{redact_command(command)}")
+            else:
+                pending_commands.append(command)
             log_event("VOICE", "Command queued behind the running task: "
                                f"{redact_command(command)}")
             queued = True
@@ -15231,6 +15361,53 @@ def run_self_test() -> int:
         typed_command_event.clear()
         globals()["latest_command"] = None
         pending_commands.clear()
+        globals()["task_active"] = False
+
+        # ---- Layer B: instant lane, job manager, priority ----
+        globals()["agent_awake"] = True
+        _saved_volume_up = globals()["volume_up"]
+        _instant_calls = []
+        globals()["volume_up"] = lambda: _instant_calls.append("up")
+        try:
+            globals()["task_active"] = True
+            globals()["latest_command"] = None
+            pending_commands.clear()
+            submit_latest_command("volume up")
+            check("a volume command runs during a task, not behind it",
+                  _instant_calls == ["up"] and not pending_commands,
+                  f"{_instant_calls} {list(pending_commands)}")
+        finally:
+            globals()["volume_up"] = _saved_volume_up
+            globals()["task_active"] = False
+
+        globals()["task_active"] = True
+        globals()["latest_command"] = "long running thing"
+        pending_commands.clear()
+        pending_commands.extend(["open notepad", "open paint"])
+        _status = describe_pending_jobs()
+        check("pending jobs are described",
+              "long running thing" in _status
+              and "1. open notepad" in _status
+              and "2. open paint" in _status, _status)
+        _cancel_reply = handle_job_request("cancel job 1")
+        check("a queued job can be cancelled by number",
+              "Cancelled job 1" in _cancel_reply
+              and list(pending_commands) == ["open paint"], _cancel_reply)
+        check("an unknown job is reported, not silently ignored",
+              "no job 9" in (handle_job_request("cancel job 9") or "").lower())
+        check("a Hinglish cancel request works too",
+              "Cancelled job 1" in (handle_job_request("job 1 cancel karo") or ""))
+        globals()["latest_command"] = None
+        pending_commands.clear()
+
+        submit_latest_command("open notepad")
+        submit_latest_command("urgent open calculator")
+        check("an urgent command jumps the queue",
+              list(pending_commands)[:2]
+              == ["urgent open calculator", "open notepad"],
+              str(list(pending_commands)))
+        pending_commands.clear()
+        globals()["latest_command"] = None
         globals()["task_active"] = False
     finally:
         globals()["speak"] = _saved_voice["speak"]
