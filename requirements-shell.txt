@@ -1,0 +1,6 @@
+# Optional tray icon for running the assistant hidden.
+#
+# With it, a pythonw launch still has a control surface: mute, stop, the
+# opt-in "Start at login" toggle, and quit. Without it the agent runs
+# unchanged and hotkeys remain the only controls.
+pystray==0.19.5

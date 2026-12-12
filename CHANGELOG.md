@@ -27,6 +27,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   answer immediately instead of queueing. `"what are you doing"` lists the
   running task and queue, `"cancel job N"` drops a queued command, and an
   `urgent ...` prefix jumps to the front.
+- Assistant shell: a single-instance mutex, a listening-thread watchdog, and
+  an optional tray icon (mute, stop, opt-in start-at-login, quit) via
+  `requirements-shell.txt`.
+- Audit trail: one JSON line per executed action in `logs/audit.jsonl`, with
+  dictated text redacted (`QWEN_AGENT_AUDIT=0` disables it).
+- Undo: `"undo the delete"` restores the last item the agent moved to the
+  Recycle Bin.
 
 ## [1.0.0] - 2026-12-11
 

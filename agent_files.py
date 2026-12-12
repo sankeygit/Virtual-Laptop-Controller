@@ -380,7 +380,10 @@ def delete_path(path, permanent=None):
         return False
 
     if not permanent:
-        return _recycle(path)
+        recycled = _recycle(path)
+        if recycled:
+            _remember_deleted(path)
+        return recycled
 
     try:
         if os.path.isdir(path):
@@ -426,6 +429,72 @@ def _recycle(path):
         return result == 0 and not operation.fAnyOperationsAborted
     except Exception:
         return False
+
+
+# ---- undo ------------------------------------------------------------------
+# The Recycle Bin is reversible, so the agent remembers the last item it put
+# there and can put it back. One item is enough: "undo the delete" is about the
+# mistake just made, not a history.
+
+_last_deleted = {"path": "", "at": 0.0}
+
+
+def _remember_deleted(path):
+    _last_deleted["path"] = os.path.abspath(path)
+    _last_deleted["at"] = time.time()
+
+
+def last_deleted_path():
+    """The path of the last recycled item, or "" if there is none."""
+    return _last_deleted["path"]
+
+
+def _recycle_bin_folder():
+    """The Recycle Bin as a Shell folder, for restoring an item."""
+    import win32com.client
+    return win32com.client.Dispatch("Shell.Application").NameSpace(10)
+
+
+def restore_last_deleted():
+    """
+    Restore the last item this agent put in the Recycle Bin.
+
+    Returns (ok, spoken_reason). The item is matched by name and confirmed by
+    the file reappearing at its original path, so a same-named file elsewhere
+    in the bin is never silently restored in its place.
+    """
+    path = _last_deleted["path"]
+    if not path:
+        return False, "Nothing has been deleted in this session."
+    name = os.path.basename(path.rstrip("\\/"))
+    if os.path.exists(path):
+        _last_deleted["path"] = ""
+        return True, f"{path} is already back."
+
+    try:
+        folder = _recycle_bin_folder()
+        items = list(folder.Items()) if folder is not None else []
+    except Exception as error:
+        return False, f"The Recycle Bin could not be read: {error}"
+
+    for item in items:
+        try:
+            if str(item.Name).lower() != name.lower():
+                continue
+            for verb in item.Verbs():
+                label = str(getattr(verb, "Name", "") or "")
+                label = label.replace("&", "").strip().lower()
+                if "restore" not in label and "undelete" not in label:
+                    continue
+                verb.DoIt()
+                time.sleep(0.5)
+                if os.path.exists(path):
+                    _last_deleted["path"] = ""
+                    return True, f"Restored {path}."
+                break
+        except Exception:
+            continue
+    return False, f"I could not find {name} in the Recycle Bin."
 
 
 def copy_into(source, destination_folder, new_name=None, overwrite=False):
@@ -775,6 +844,12 @@ def handle_delete_path(path=None, **_):
     return delete_path(path)
 
 
+def handle_restore_deleted(**_):
+    ok, reason = restore_last_deleted()
+    print(reason)
+    return ok
+
+
 def handle_copy_to_folder(source=None, destination=None, new_name=None, **_):
     result = copy_into(source, destination, new_name)
     return f"copied to {result}" if result else "the copy did not happen"
@@ -869,6 +944,13 @@ def register(register_spec, register_handler):
                   "Bin by default, not erased).",
     })
     register_handler("DELETE_PATH", handle_delete_path)
+
+    register_spec({
+        "name": "RESTORE_DELETED", "example": "", "params": (),
+        "expect": "The last item this agent moved to the Recycle Bin is back "
+                  "at its original path.",
+    })
+    register_handler("RESTORE_DELETED", handle_restore_deleted)
 
     register_spec({
         "name": "COPY_TO_FOLDER",

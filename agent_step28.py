@@ -482,6 +482,16 @@ DIRECT_PLAY_PATTERNS = (
     r"^(?:please\s+)?(.+?)\s+(?:gaana|song|video)\s+(?:chalao|bajao|play\s+karo)$",
 )
 
+# "undo the delete" is explicit on purpose: a bare "undo" could mean the
+# editor's undo, and restoring the wrong item from the Recycle Bin is a
+# surprise nobody wants.
+DIRECT_RESTORE_PATTERNS = (
+    r"^(?:please\s+)?(?:undo|restore)\s+(?:the\s+)?(?:last\s+)?"
+    r"(?:delete|deleted(?:\s+(?:file|item|folder))?)$",
+    r"^(?:please\s+)?(?:delete|deletion)\s+undo(?:\s+karo)?$",
+    r"^(?:hata\s+hua|delete\s+kiya)\s+(?:file\s+)?(?:wapas|wapis)\s+(?:lao|do)$",
+)
+
 # "open youtube.com", "go to https://example.com", "visit www.bbc.co.uk"
 # Only a string that really looks like a host is accepted, so "open youtube"
 # still falls through to the app/planner paths rather than becoming a URL.
@@ -571,6 +581,10 @@ def parse_direct_intent(command: str):
     for pattern, kind in DIRECT_VOLUME_PATTERNS:
         if re.match(pattern, text):
             return ("volume", kind)
+
+    for pattern in DIRECT_RESTORE_PATTERNS:
+        if re.match(pattern, text):
+            return ("restore_last", "")
 
     # URL and search shapes come first: "open youtube.com" would otherwise be
     # read as an attempt to open an application called "youtube.com". The URL
@@ -1378,6 +1392,56 @@ def redact_action_payload(text):
     """Hide a model answer's TEXT parameter while keeping the action shape."""
     return ACTION_PAYLOAD_LINE.sub(
         lambda match: f"{match.group(1)}[REDACTED]", str(text))
+
+
+# ---- audit trail -----------------------------------------------------------
+# One JSON line per executed action: the durable record of what the agent
+# actually did, not what it planned. It carries the same redaction as the
+# console log, so a dictated password or typed payload never lands here.
+AUDIT_LOG_FILE = os.path.join(LOG_DIR, "audit.jsonl")
+AUDIT_ENABLED = os.environ.get(
+    "QWEN_AGENT_AUDIT", "1").strip().lower() not in ("0", "off", "false", "no")
+_audit_lock = threading.Lock()
+
+
+def _audit_params(action_name, params):
+    """Parameters safe to persist: sensitive text is replaced by its length."""
+    sensitive = SENSITIVE_TEXT_PARAMS.get(action_name, ())
+    safe = {}
+    for key, value in (params or {}).items():
+        if key in sensitive:
+            safe[key] = _redacted_value(value)
+        else:
+            safe[key] = redact(value)
+    return safe
+
+
+def audit_event(action_name, params=None, ok=None, note=""):
+    """Append one action to the audit trail. Never raises."""
+    if not AUDIT_ENABLED:
+        return
+    try:
+        entry = {
+            "at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "action": str(action_name),
+            "params": _audit_params(action_name, params),
+            "ok": ok,
+            "note": redact(note)[:200],
+        }
+        line = json.dumps(entry, ensure_ascii=False)
+        with _audit_lock:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            if (os.path.isfile(AUDIT_LOG_FILE)
+                    and os.path.getsize(AUDIT_LOG_FILE) >= LOG_MAX_BYTES):
+                for index in range(LOG_BACKUPS, 0, -1):
+                    source = (AUDIT_LOG_FILE if index == 1
+                              else f"{AUDIT_LOG_FILE}.{index - 1}")
+                    if os.path.exists(source):
+                        os.replace(source, f"{AUDIT_LOG_FILE}.{index}")
+            with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception:
+        pass
 
 
 def _open_rotating(path, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUPS):
@@ -3679,13 +3743,16 @@ def execute_action(action, **kwargs):
         return False
 
     try:
-        return handler(**kwargs)
+        result = handler(**kwargs)
+        audit_event(action, kwargs, ok=True)
+        return result
     except Exception as error:
         detail = redact(error)
         if action in SENSITIVE_TEXT_PARAMS:
             # The exception text can quote the payload. The action name and
             # failure are the useful diagnostic; the text itself is not.
             detail = "the text-entry action failed"
+        audit_event(action, kwargs, ok=False, note=detail)
         print(f"Action {action} failed: {detail}")
         return False
 
@@ -9222,6 +9289,23 @@ class TaskEngine:
         self._direct_finish(message)
         return True
 
+    def _direct_restore_last(self) -> bool:
+        """Put back the last item this agent moved to the Recycle Bin."""
+        try:
+            import agent_files
+        except Exception as error:
+            log_event("DIRECT", f"undo unavailable: {redact(error)}")
+            return False
+
+        self._direct_begin("Restore the last deleted item", "RESTORE_DELETED")
+        ok, reason = agent_files.restore_last_deleted()
+        if not ok:
+            log_event("DIRECT", reason)
+            self.state.total_actions -= 1
+            return False
+        self._direct_finish(reason)
+        return True
+
     def _try_file_followup(self, command: str) -> bool:
         """
         Open the file or folder the last lookup found ("open it", "khol do").
@@ -9296,6 +9380,8 @@ class TaskEngine:
             return self._direct_media(value)
         if kind == "volume":
             return self._direct_volume(value)
+        if kind == "restore_last":
+            return self._direct_restore_last()
         if kind == "open_app":
             return self._direct_open_app(value)
         if kind == "close_window":
@@ -9362,6 +9448,7 @@ class TaskEngine:
         state = self.state
         state.status = TaskStatus.COMPLETED
         state.last_action_result = detail or message
+        audit_event(state.last_action or "DIRECT", {}, ok=True, note=message)
         log_event("DIRECT", message)
         speak(message)
         print(f"\n{message}")
@@ -12622,6 +12709,43 @@ def run_self_test() -> int:
             globals()["open_file"] = _saved_open_file
             globals()["speak"] = _saved_speak
         _assistant_check.remember_found("")
+
+        # Undo: the last recycled item is restored, and only that one.
+        _restore_target = os.path.join(_file_root, "restore-me.txt")
+        with open(_restore_target, "w", encoding="utf-8") as _handle:
+            _handle.write("back")
+        _files_check._last_deleted["path"] = _restore_target
+        os.remove(_restore_target)  # it is "in the bin" now
+
+        class _FakeVerb:
+            Name = "&Restore"
+
+            def DoIt(self):
+                with open(_restore_target, "w", encoding="utf-8") as _handle:
+                    _handle.write("back")
+
+        class _FakeItem:
+            Name = "restore-me.txt"
+
+            def Verbs(self):
+                return [_FakeVerb()]
+
+        class _FakeBin:
+            def Items(self):
+                return [_FakeItem()]
+
+        _saved_bin = _files_check._recycle_bin_folder
+        _files_check._recycle_bin_folder = lambda: _FakeBin()
+        try:
+            _restored, _why = _files_check.restore_last_deleted()
+        finally:
+            _files_check._recycle_bin_folder = _saved_bin
+            _files_check._last_deleted["path"] = ""
+        check("undo restores the last recycled item",
+              _restored and os.path.isfile(_restore_target)
+              and _why.startswith("Restored"), _why)
+        check("undo with nothing deleted is honest",
+              _files_check.restore_last_deleted()[0] is False)
     finally:
         _shutil_check.rmtree(_file_root, ignore_errors=True)
 
@@ -12901,6 +13025,51 @@ def run_self_test() -> int:
     check("an empty latency report is honest",
           "No latency samples" in format_latency_report(
               LatencyStats(path=_stats_path + ".empty")))
+
+    # The audit trail is durable, redacted, and records the outcome.
+    _saved_audit_file = globals()["AUDIT_LOG_FILE"]
+    globals()["AUDIT_LOG_FILE"] = os.path.join(_selftest_log_root, "audit.jsonl")
+    try:
+        audit_event("TYPE", {"TEXT": "hunter2 secret"}, ok=True)
+        audit_event("DELETE_PATH", {"PATH": r"C:\Users\LENOVO\old.txt"},
+                    ok=False, note="denied")
+        with open(AUDIT_LOG_FILE, encoding="utf-8") as _handle:
+            _audit_lines = _handle.read().splitlines()
+        _audit_entries = [json.loads(line) for line in _audit_lines]
+        check("the audit trail redacts dictated text",
+              len(_audit_entries) == 2
+              and "hunter2" not in _audit_lines[0]
+              and _audit_entries[0]["params"]["TEXT"].startswith("<redacted"))
+        check("the audit trail records the outcome",
+              _audit_entries[1]["action"] == "DELETE_PATH"
+              and _audit_entries[1]["ok"] is False)
+    finally:
+        globals()["AUDIT_LOG_FILE"] = _saved_audit_file
+
+    # One process per session: a second copy is refused by a named mutex.
+    _instance_name = f"QwenSelftest_{os.getpid()}"
+    _first_ok, _ = acquire_single_instance(_instance_name)
+    _second_ok, _second_reason = acquire_single_instance(_instance_name)
+    check("a second copy is refused",
+          _first_ok is True and _second_ok is False
+          and "already running" in _second_reason, _second_reason)
+
+    # The tray is optional; without pystray it must degrade to nothing.
+    import agent_tray as _tray_check
+    check("the tray path is optional and self-describing",
+          isinstance(_tray_check.available(), bool)
+          and _tray_check.startup_shortcut_path().endswith(".lnk")
+          and "Startup" in _tray_check.startup_shortcut_path())
+    _saved_pystray = sys.modules.get("pystray")
+    sys.modules["pystray"] = None
+    try:
+        check("the tray degrades to nothing without pystray",
+              _tray_check.start() is None)
+    finally:
+        if _saved_pystray is None:
+            sys.modules.pop("pystray", None)
+        else:
+            sys.modules["pystray"] = _saved_pystray
 
     # 15. the environment check command is wired and self consistent
     import inspect as _inspect2
@@ -17337,6 +17506,24 @@ def run_doctor() -> int:
         record("virtual desktop", False,
                f"Win32 display metrics unavailable: {redact(error)[:60]}")
 
+    # --- tray and audit ---
+    # Both are optional, so an absent tray is reported without failing the run.
+    print()
+    print("--- tray and audit ---")
+    try:
+        import agent_tray
+        record("tray icon", True,
+               ("available" if agent_tray.available()
+                else "pystray is not installed (optional): pip install "
+                     "-r requirements-shell.txt"))
+        record("start at login", True,
+               ("enabled" if agent_tray.start_at_login_enabled()
+                else "not enabled (opt-in)"))
+    except Exception as error:
+        record("tray icon", True, f"unavailable, optional: {redact(error)[:60]}")
+    record("audit trail", True,
+           f"{'enabled' if AUDIT_ENABLED else 'disabled'} -> {AUDIT_LOG_FILE}")
+
     # --- action registry ---
     # A green credential and a loaded model still leave the agent useless if
     # the action table is not wired, so check the wiring here too.
@@ -17528,8 +17715,41 @@ def _report_task_error(error) -> None:
         speak("Something went wrong, but I'm still listening.")
 
 
+def acquire_single_instance(name="QwenComputerAgent_SingleInstance"):
+    """
+    Hold a named Windows mutex for the life of the process.
+
+    Returns (ok, reason). ok is False only when another copy already owns the
+    mutex. If the check itself fails (no ctypes, no kernel32), the agent is
+    allowed to start rather than being refused by a broken guard.
+    """
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                         ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            return True, ""
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            return False, "another copy is already running"
+        return True, ""
+    except Exception:
+        return True, ""
+
+
 def main() -> int:
     init_logging()
+
+    # A second copy would fight the first for the microphone, the hotkeys and
+    # the tray icon. One process per user session is the whole rule.
+    _instanced, _instance_reason = acquire_single_instance()
+    if not _instanced:
+        log_event("TASK", f"Not starting a second copy: {_instance_reason}.")
+        print("Qwen Computer Agent is already running. Use its tray icon, "
+              "or press Ctrl+F8 to stop it.")
+        return 1
 
     log_banner("QWEN COMPUTER AGENT")
     print(QUEUE_MODE_BANNER)
@@ -17597,8 +17817,35 @@ def main() -> int:
     # Real system-wide hotkeys, independent of the microphone.
     start_global_hotkeys()
 
+    # The tray icon is the control surface when the agent runs hidden. It is
+    # optional: without pystray the agent runs exactly as before.
+    try:
+        import agent_tray
+        if agent_tray.start({
+                "mute": lambda: hotkey_toggle_mic("tray"),
+                "stop": lambda: hotkey_stop_and_sleep("tray"),
+                "quit": lambda: hotkey_shutdown("tray"),
+                "start_at_login": lambda enabled: agent_tray.set_start_at_login(
+                    enabled, PROJECT_DIR),
+        }) is not None:
+            log_event("TASK", "Tray icon is running.")
+        else:
+            log_event("TASK", "Tray icon unavailable; hotkeys still control "
+                              "the agent.")
+    except Exception as error:
+        log_event("TASK", f"Tray icon unavailable: {redact(error)}")
+
     unhealthy_queue_cleared = False
     while not shutdown_event.is_set():
+        # Watchdog: a listener thread that died must be rebuilt, otherwise the
+        # agent waits forever for a microphone nobody is reading.
+        if not shutdown_event.is_set() and not listener_thread.is_alive():
+            log_event("VOICE", "The listening thread stopped; the watchdog "
+                               "is restarting it.")
+            listener_thread = threading.Thread(target=voice_listener,
+                                               daemon=True)
+            listener_thread.start()
+
         if listener_is_unhealthy():
             # A dead listener must not leave a healthy-looking prompt behind.
             # Keep the process alive for hotkeys and typed input, but never
@@ -17653,6 +17900,12 @@ def main() -> int:
             hotkey_listener.stop()
         except Exception:
             pass
+
+    try:
+        import agent_tray
+        agent_tray.stop()
+    except Exception:
+        pass
 
     log_event("TASK", "Agent stopped.")
     return 0

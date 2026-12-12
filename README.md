@@ -56,6 +56,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Local
 | `requirements-uia.txt` | Six control-level `UIA_*` actions | `pip install -r requirements-uia.txt` |
 | `requirements-wake.txt` | On-device "hey jarvis" wake word | `pip install -r requirements-wake.txt` |
 | `requirements-vad.txt` | WebRTC voice activity detector (Silero needs `requirements-local.txt`) | `pip install -r requirements-vad.txt` |
+| `requirements-shell.txt` | Tray icon for running hidden | `pip install -r requirements-shell.txt` |
 
 None of the extras is required. Nothing breaks without them. `--check` reports
 what is present and what is missing.
@@ -209,6 +210,15 @@ touches the mouse or keyboard is queued and runs in order.
 "cancel job 2" / "job 2 cancel karo"          drops that queued command
 "urgent open calculator"                     jumps to the front of the queue
 ```
+
+**Tray icon (optional).** With `requirements-shell.txt` installed, a tray icon
+provides the controls when the agent runs hidden: mute, stop, an opt-in
+"Start at login" toggle, and quit. Only one copy can run at a time; a second
+launch exits with a message. A watchdog restarts the listening thread if it
+ever stops.
+
+**Undo.** Deleting moves items to the Recycle Bin, and `"undo the delete"`
+(or `"hata hua file wapas lao"`) restores the last item the agent deleted.
 
 ## Speed: what does not need a model
 
@@ -440,6 +450,7 @@ engine here, but it is never what decides silence.
 | `QWEN_AGENT_STDIN` | `1` | Read typed commands from the console as a fallback for a dead microphone. `0` disables it. |
 | `QWEN_AGENT_PERMANENT_DELETE` | `0` | **Unsafe override.** `DELETE_FILE` / `DELETE_PATH` move items to the Recycle Bin by default; set `1` to erase permanently. |
 | `QWEN_AGENT_GOOGLE_FALLBACK` | `0` | **Opt-in.** Allow the unofficial, unencrypted Google speech endpoint when Whisper fails. Off by default. |
+| `QWEN_AGENT_AUDIT` | `1` | Write one JSON line per executed action to `logs/audit.jsonl` (params redacted). `0` disables it. |
 | `QWEN_AGENT_CONFIRM_ALL` | off | Ask before *every* action, not just sensitive ones. This includes the local fast paths (open/close/focus an app, open a URL, web search). |
 | `QWEN_AGENT_SKIP_CONFIRMATION` | off | **Unsafe testing override.** Disable all confirmation prompts, including sensitive actions and terminal/Run-dialog input. Takes precedence over `QWEN_AGENT_CONFIRM_ALL` if both are set. |
 
@@ -641,6 +652,7 @@ The agent drives your real desktop, so it is deliberately conservative:
 | `logs/agent_<timestamp>.log` | Session-wide events. |
 | `logs/tasks/<timestamp>_<goal>.log` | One full transcript per task. |
 | `logs/latency.json` | Bounded stage timings behind `--stats`. |
+| `logs/audit.jsonl` | One JSON line per executed action, with sensitive parameters redacted. |
 
 Both live under `QWEN_AGENT_LOG_DIR`. The daily log rotates at
 `QWEN_AGENT_LOG_MAX_BYTES` and keeps `QWEN_AGENT_LOG_BACKUPS` older files; task
@@ -670,6 +682,7 @@ logged, and a `TYPE` failure reports the action without quoting the text.
 | `agent_apps.py` | The direct app fast path: a registry of 75 launchable applications and window/process confirmation. Contributes no action of its own — it reuses `OPEN_APP`. |
 | `agent_assistant.py` | Instant answers answered from the machine, with no model call. |
 | `agent_speech.py` | Speech output via Windows SAPI: a background queue, barge-in, and the lock that stops the agent hearing itself. |
+| `agent_tray.py` | Optional tray icon: mute, stop, opt-in start-at-login toggle, quit. |
 
 Packaging and delivery live alongside the code: `pyproject.toml` (package
 metadata and the `qwen-agent` entry point), `install.ps1`, `start-at-login.ps1`,

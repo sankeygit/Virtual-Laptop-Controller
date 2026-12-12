@@ -54,6 +54,7 @@ py-modules = [
   "agent_hotkeys",
   "agent_speech",
   "agent_state",
+  "agent_tray",
   "agent_uia",
   "agent_vad",
   "agent_wakeword",
